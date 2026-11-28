@@ -1,0 +1,1503 @@
+//! The Glare process: single instance, tray icon, Alt+Space, the glass window and its event loop,
+//! plus the background workers (search, icons). Rendering happens only when something changed.
+
+use super::capture::{self, Live, WM_APP_FRAME};
+use super::editor::Editor;
+use super::gfx::{GlassConsts, Gfx};
+use super::view::{self, Fonts, Frame, HitMap, Line, Painter, Theme};
+use crate::config::{self, Config};
+use crate::search::complete;
+use crate::search::engine::Engine;
+use crate::search::result::*;
+use crate::search::store::Store;
+use crate::win::{actions, apps::AppsProvider, files, icons, import, install, layouts, prewarm, settings, util};
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_APP_SHOW: u32 = WM_APP + 1;
+const WM_APP_RESULTS: u32 = WM_APP + 3;
+const WM_APP_ICON: u32 = WM_APP + 4;
+const WM_APP_TRAY: u32 = WM_APP + 5;
+const WM_APP_RELOAD: u32 = WM_APP + 6;
+
+const T_ANIM: usize = 1;
+const T_CARET: usize = 2;
+const T_TRIM: usize = 3;
+const T_STARTUP: usize = 4;
+const HOTKEY_ID: i32 = 1;
+const CLASS: PCWSTR = w!("GlareWindow");
+
+// ------------------------------------------------------------------ logging
+
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let p = config::data_dir().join("glare.log");
+    if std::fs::metadata(&p).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&p);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "[{}] {}", crate::search::store::now(), msg);
+    }
+}
+
+// ------------------------------------------------------------------ worker messages
+
+struct SearchReq {
+    gen: u64,
+    raw: String,
+    filter: Filter,
+    cancel: Arc<AtomicBool>,
+}
+
+struct SearchResp {
+    gen: u64,
+    results: Vec<SearchResult>,
+    ghost: Option<String>,
+    norm: String,
+}
+
+struct IconReq {
+    key: String,
+    parsing: String,
+    size: i32,
+    thumb: bool,
+}
+
+struct IconResp {
+    key: String,
+    px: Option<icons::Pixels>,
+}
+
+// ------------------------------------------------------------------ state
+
+struct App {
+    hwnd: HWND,
+    cfg: Config,
+    engine: Arc<Engine>,
+    store: Arc<Store>,
+    apps: Arc<AppsProvider>,
+    gfx: Option<Gfx>,
+    fonts: Option<Fonts>,
+    theme: Theme,
+
+    editor: Editor,
+    ghost: Option<String>,
+    filter: Filter,
+    results: Vec<SearchResult>,
+    lines: Vec<Line>,
+    selected: usize,
+    hover: Option<usize>,
+    scroll: f32,
+    text_scroll: f32,
+    norm: String,
+
+    gen: u64,
+    cancel: Arc<AtomicBool>,
+    req_tx: Sender<SearchReq>,
+    resp_rx: Receiver<SearchResp>,
+    icon_tx: Sender<IconReq>,
+    icon_rx: Receiver<IconResp>,
+
+    visible: bool,
+    opened_at: Instant,
+    opacity: f32,
+    panel_anim: f32,
+    anim_running: bool,
+    caret_on: bool,
+
+    icons: HashMap<String, Option<ID2D1Bitmap1>>,
+    icon_pending: HashSet<String>,
+    preview_for: String,
+    preview_image_key: Option<String>,
+    preview_lines: Vec<String>,
+    preview_meta: String,
+    status: String,
+
+    hit: HitMap,
+    live: Option<Live>,
+    win: RECT,
+    scale: f32,
+    region_h: i32,
+    hotkey_ok: bool,
+}
+
+static mut APP: *mut App = std::ptr::null_mut();
+
+#[allow(static_mut_refs)]
+fn app() -> Option<&'static mut App> {
+    unsafe { APP.as_mut() }
+}
+
+// ------------------------------------------------------------------ entry
+
+pub fn run() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    util::com_init_sta();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(a) = args.iter().find(|a| a.starts_with("--selftest")) {
+        let out = a.strip_prefix("--selftest=").map(str::to_string).unwrap_or_else(|| format!("{}\\glare-selftest.txt", std::env::var("TEMP").unwrap_or(".".into())));
+        std::process::exit(self_test(&out));
+    }
+    let background = args.iter().any(|a| a == "--background");
+
+    // single instance: tell the running one to show itself
+    unsafe {
+        let _m = CreateMutexW(None, true, w!("Local\\Glare.Singleton"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                if !background {
+                    let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(0), LPARAM(0));
+                }
+            }
+            return;
+        }
+        std::mem::forget(_m);
+    }
+
+    if install::ensure_installed(&args.join(" ")) {
+        return;
+    }
+
+    let cfg = Config::load();
+    layouts::install_from_system();
+    let offset = local_utc_offset();
+    let store = Arc::new(Store::open(&config::data_dir().join("glare.db"), offset).unwrap_or_else(|_| Store::in_memory()));
+
+    let apps = AppsProvider::new();
+    let mut engine = Engine::new(store.clone());
+    engine.add(apps.clone());
+    engine.add(settings::SettingsProvider::new());
+    engine.add(files::RecentProvider::new());
+    engine.add(files::FilesProvider::new(cfg.excluded_paths.clone(), cfg.max_file_results));
+    let engine = Arc::new(engine);
+
+    prewarm::start();
+    capture::request_borderless();
+
+    let hwnd = create_window();
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    }
+
+    // workers
+    let (req_tx, req_rx) = unbounded::<SearchReq>();
+    let (resp_tx, resp_rx) = unbounded::<SearchResp>();
+    spawn_search_worker(engine.clone(), store.clone(), req_rx, resp_tx, hwnd);
+    let (icon_tx, icon_req_rx) = unbounded::<IconReq>();
+    let (icon_resp_tx, icon_rx) = unbounded::<IconResp>();
+    spawn_icon_worker(icon_req_rx, icon_resp_tx, hwnd);
+
+    let scale = 1.0;
+    let theme = read_theme();
+    let mut a = Box::new(App {
+        hwnd,
+        cfg,
+        engine,
+        store: store.clone(),
+        apps: apps.clone(),
+        gfx: None,
+        fonts: None,
+        theme,
+        editor: Editor::default(),
+        ghost: None,
+        filter: Filter::None,
+        results: Vec::new(),
+        lines: Vec::new(),
+        selected: 0,
+        hover: None,
+        scroll: 0.0,
+        text_scroll: 0.0,
+        norm: String::new(),
+        gen: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
+        req_tx,
+        resp_rx,
+        icon_tx,
+        icon_rx,
+        visible: false,
+        opened_at: Instant::now(),
+        opacity: 0.0,
+        panel_anim: 0.0,
+        anim_running: false,
+        caret_on: true,
+        icons: HashMap::new(),
+        icon_pending: HashSet::new(),
+        preview_for: String::new(),
+        preview_image_key: None,
+        preview_lines: Vec::new(),
+        preview_meta: String::new(),
+        status: String::new(),
+        hit: HitMap { rows: vec![], chips: vec![] },
+        live: None,
+        win: RECT::default(),
+        scale,
+        region_h: -1,
+        hotkey_ok: false,
+    });
+    unsafe { APP = &mut *a };
+
+    let a = app().unwrap();
+    a.register_hotkey();
+    add_tray_icon(hwnd);
+
+    // background: app list, then imports of Windows' own history
+    let hwnd_val = hwnd.0 as isize;
+    let st = store.clone();
+    let ap = apps.clone();
+    apps.refresh_if_stale(Duration::ZERO, move || {
+        if st.meta("imported_userassist").is_none() {
+            let n = import::import_userassist(&st, &ap.apps());
+            st.set_meta("imported_userassist", &n.to_string());
+        }
+        import::import_typed_history(&st);
+        st.maintenance();
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd_val as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+        }
+    });
+    unsafe {
+        SetTimer(Some(hwnd), T_STARTUP, 45_000, None);
+    }
+
+    if !background {
+        a.show();
+    }
+    if !a.hotkey_ok {
+        util::message_box(
+            &format!("{} is already used by another app (probably Flow Launcher).\n\nGlare is running in the tray. Quit the other app, then pick \"Reload settings\" from Glare's tray menu — or change \"hotkey\" in the settings file.", a.cfg.hotkey),
+            "Glare",
+        );
+    }
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    remove_tray_icon(hwnd);
+}
+
+/// `glare.exe --selftest=report.txt`: exercises graphics (shaders, glass, text) and every provider
+/// without showing anything. Used by CI on a GPU-less runner (falls back to WARP).
+fn self_test(out: &str) -> i32 {
+    use std::fmt::Write as _;
+    let mut r = String::new();
+    let mut ok = true;
+    let mut check = |name: &str, pass: bool, detail: String, r: &mut String| {
+        let _ = writeln!(r, "[{}] {name}: {detail}", if pass { "PASS" } else { "FAIL" });
+        if !pass {
+            ok = false;
+        }
+    };
+
+    layouts::install_from_system();
+    let sc = super::gfx::compile_check();
+    check("shaders compile", sc.is_ok(), format!("{sc:?}"), &mut r);
+    let hwnd = create_window();
+    let (wd, hd) = view::window_size_dip();
+    let t = Instant::now();
+    match Gfx::new(hwnd, wd as u32, hd as u32, 1.0) {
+        Ok(g) => {
+            check("graphics", true, format!("device + shaders in {:?}", t.elapsed()), &mut r);
+            let px = vec![128u8; (g.width * g.height * 4) as usize];
+            g.upload_backdrop(&px, g.width, g.height);
+            g.blur_backdrop(1.3);
+            let mut k = GlassConsts::default();
+            let b = view::bar_rect();
+            k.bar = [b.left, b.top, b.right - b.left, b.bottom - b.top];
+            k.radii = [29.0, 26.0, 1.0, 1.0];
+            k.params = [26.0, 22.0, 0.7, 0.6];
+            k.params2 = [g.width as f32, g.height as f32, 0.0, 1.0];
+            k.params3 = [0.3, 26.0, 1.25, 1.0];
+            g.draw_glass(&k);
+            let fonts = Fonts::new(&g.dwrite);
+            unsafe {
+                g.d2d.BeginDraw();
+                let p = Painter::new(&g.d2d, &g.dwrite, &fonts, Theme::new(true, (0.0, 0.47, 0.84)));
+                let ed = Editor::default();
+                let icons = HashMap::new();
+                let f = Frame {
+                    editor: &ed,
+                    ghost: None,
+                    caret_on: true,
+                    filter: Filter::None,
+                    results: &[],
+                    lines: &[],
+                    selected: 0,
+                    hover: None,
+                    scroll: 0.0,
+                    panel_h: 0.0,
+                    text_scroll: 0.0,
+                    icons: &icons,
+                    preview_image: None,
+                    preview_lines: &[],
+                    preview_meta: "",
+                    status: "",
+                };
+                view::draw(&p, &f);
+                let end = g.d2d.EndDraw(None, None);
+                check("direct2d frame", end.is_ok(), format!("{end:?}"), &mut r);
+            }
+            g.present();
+        }
+        // build machines have no desktop/GPU: report, don't fail (shaders are checked above)
+        Err(e) => {
+            let _ = writeln!(r, "[WARN] graphics device unavailable here: {e:?}");
+        }
+    }
+
+    let store = Arc::new(Store::in_memory());
+    let apps = AppsProvider::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    apps.refresh_if_stale(Duration::ZERO, move || {
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(60));
+    let n_apps = apps.apps().len();
+    check("apps", n_apps > 5, format!("{n_apps} Start menu apps"), &mut r);
+    let sp = settings::SettingsProvider::new();
+    std::thread::sleep(Duration::from_secs(8));
+    check("settings", sp.count() > 80, format!("{} settings/control panel entries", sp.count()), &mut r);
+
+    let mut engine = Engine::new(store.clone());
+    engine.add(apps.clone());
+    engine.add(sp);
+    engine.add(files::RecentProvider::new());
+    engine.add(files::FilesProvider::new(vec![], 12));
+    let cancel = AtomicBool::new(false);
+    for (q, expect) in [("notepad", "Notepad"), ("2+2*3", "8"), ("5 km to mi", "3.1"), ("mouse", ""), ("hklm\\software", "HKEY_LOCAL_MACHINE\\software"), ("C:\\Windows\\", "")] {
+        let qq = Query::parse(q, Filter::None);
+        let t = Instant::now();
+        let mut all = engine.search(&qq, false, &cancel);
+        all.extend(engine.search(&qq, true, &cancel));
+        let res = engine.rank(&qq, all);
+        let top = res.first().map(|x| x.title.clone()).unwrap_or_default();
+        let pass = !res.is_empty() && (expect.is_empty() || top.starts_with(expect));
+        check(&format!("search '{q}'"), pass, format!("{} results in {:?}, top = {top}", res.len(), t.elapsed()), &mut r);
+    }
+    let qq = Query::parse("spo", Filter::None);
+    let g = complete::complete(&qq.text, Some("Spotify"), &store);
+    check("tab completion", g.as_deref() == Some("tify"), format!("{g:?}"), &mut r);
+    let n = import::import_typed_history(&store);
+    check("history import", true, format!("{n} typed entries"), &mut r);
+    let mut mem = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, std::mem::size_of_val(&mem) as u32);
+    }
+    let _ = writeln!(r, "[INFO] working set {:.1} MB, private {:.1} MB", mem.WorkingSetSize as f64 / 1048576.0, mem.PagefileUsage as f64 / 1048576.0);
+    let _ = std::fs::write(out, &r);
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn local_utc_offset() -> i64 {
+    use windows::Win32::System::Time::*;
+    unsafe {
+        let mut tz = TIME_ZONE_INFORMATION::default();
+        let r = GetTimeZoneInformation(&mut tz);
+        let bias = tz.Bias + if r == 2 { tz.DaylightBias } else { tz.StandardBias };
+        -(bias as i64) * 60
+    }
+}
+
+fn create_window() -> HWND {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let (w, h) = view::window_size_dip();
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            CLASS,
+            w!("Glare"),
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .expect("window")
+    }
+}
+
+// ------------------------------------------------------------------ workers
+
+fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<SearchReq>, tx: Sender<SearchResp>, hwnd: HWND) {
+    let hv = hwnd.0 as isize;
+    std::thread::Builder::new()
+        .name("glare-search".into())
+        .spawn(move || {
+            util::com_init_mta();
+            while let Ok(mut req) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    req = newer;
+                }
+                let q = Query::parse(&req.raw, req.filter);
+                let fast = engine.search(&q, false, &req.cancel);
+                if req.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let post = |results: Vec<SearchResult>| {
+                    let top = results.first().and_then(|r| r.completion.clone());
+                    let ghost = if q.text.is_empty() || !req.raw.trim_end().ends_with(q.text.as_str()) || req.raw.ends_with(' ') {
+                        None
+                    } else {
+                        complete::complete(&q.text, top.as_deref(), &store)
+                    };
+                    let _ = tx.send(SearchResp { gen: req.gen, results, ghost, norm: q.norm.clone() });
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
+                    }
+                };
+                let ranked = engine.rank(&q, fast.clone());
+                post(ranked);
+                if engine.has_slow(&q) {
+                    // debounce: only hit the index once typing pauses
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_millis(110) {
+                        if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
+                        continue;
+                    }
+                    let slow = engine.search(&q, true, &req.cancel);
+                    if req.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let mut all = fast;
+                    all.extend(slow);
+                    post(engine.rank(&q, all));
+                }
+            }
+        })
+        .ok();
+}
+
+fn spawn_icon_worker(rx: Receiver<IconReq>, tx: Sender<IconResp>, hwnd: HWND) {
+    let hv = hwnd.0 as isize;
+    std::thread::Builder::new()
+        .name("glare-icons".into())
+        .spawn(move || {
+            util::com_init_sta();
+            while let Ok(r) = rx.recv() {
+                let px = icons::load(&r.parsing, r.size, r.thumb);
+                let _ = tx.send(IconResp { key: r.key, px });
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_ICON, WPARAM(0), LPARAM(0));
+                }
+            }
+        })
+        .ok();
+}
+
+// ------------------------------------------------------------------ theme
+
+fn reg_dword(root: windows::Win32::System::Registry::HKEY, path: &str, name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::*;
+    let mut v = 0u32;
+    let mut size = 4u32;
+    unsafe {
+        RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut size))
+            .ok()
+            .map(|_| v)
+            .ok()
+    }
+}
+
+fn read_theme() -> Theme {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    let light = reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme").unwrap_or(0) == 1;
+    // AccentColor is ABGR
+    let accent = reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor")
+        .map(|c| ((c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0))
+        .unwrap_or((0.0, 0.47, 0.84));
+    Theme::new(!light, accent)
+}
+
+// ------------------------------------------------------------------ App behaviour
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+impl App {
+    fn register_hotkey(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+        }
+        let (mods, vk) = parse_hotkey(&self.cfg.hotkey);
+        self.hotkey_ok = unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID, mods | MOD_NOREPEAT, vk).is_ok() };
+    }
+
+    fn px(&self, v: f32) -> f32 {
+        v * self.scale
+    }
+
+    fn ensure_gfx(&mut self, w: u32, h: u32) {
+        match &mut self.gfx {
+            Some(g) => {
+                if g.resize(w, h, self.scale).is_err() {
+                    self.gfx = None;
+                }
+            }
+            None => {}
+        }
+        if self.gfx.is_none() {
+            match Gfx::new(self.hwnd, w, h, self.scale) {
+                Ok(g) => {
+                    if self.fonts.is_none() {
+                        self.fonts = Some(Fonts::new(&g.dwrite));
+                    }
+                    self.icons.clear();
+                    self.icon_pending.clear();
+                    self.gfx = Some(g);
+                }
+                Err(e) => log(&format!("graphics init failed: {e:?}")),
+            }
+        }
+    }
+
+    fn show(&mut self) {
+        if self.visible {
+            return;
+        }
+        unsafe {
+            // monitor under the mouse
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            self.scale = dx as f32 / 96.0;
+            let (wd, hd) = view::window_size_dip();
+            let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
+            let work = mi.rcWork;
+            let x = work.left + ((work.right - work.left) - w) / 2;
+            let y = (work.top + ((work.bottom - work.top) as f32 * 0.20) as i32 - (view::MARGIN * self.scale) as i32).max(work.top);
+            self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+            self.ensure_gfx(w as u32, h as u32);
+
+            // what's behind us, before we appear
+            if let (Some(g), Some(px)) = (&self.gfx, capture::snapshot(x, y, w, h)) {
+                g.upload_backdrop(&px, w as u32, h as u32);
+                g.blur_backdrop(self.cfg.blur / 14.0);
+            }
+            self.theme = read_theme();
+            self.editor.select_all();
+            self.visible = true;
+            self.opened_at = Instant::now();
+            self.opacity = 0.0;
+            self.caret_on = true;
+            self.region_h = -1;
+            if let Some(g) = &self.gfx {
+                g.set_opacity(0.0);
+            }
+            self.render();
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+            if self.cfg.live_backdrop {
+                if let Some(g) = &self.gfx {
+                    match Live::start(&g.dxgi_device, mon, (mi.rcMonitor.left, mi.rcMonitor.top), self.hwnd) {
+                        Ok(l) => self.live = Some(l),
+                        Err(e) => log(&format!("live capture unavailable: {e:?}")),
+                    }
+                }
+            }
+            KillTimer(Some(self.hwnd), T_TRIM).ok();
+            SetTimer(Some(self.hwnd), T_CARET, 530, None);
+            self.start_anim();
+        }
+        let apps = self.apps.clone();
+        let hv = self.hwnd.0 as isize;
+        apps.refresh_if_stale(Duration::from_secs(600), move || unsafe {
+            let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+        });
+        self.search();
+    }
+
+    fn hide(&mut self) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        self.live = None;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = KillTimer(Some(self.hwnd), T_CARET);
+            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            SetTimer(Some(self.hwnd), T_TRIM, 1500, None);
+        }
+        self.anim_running = false;
+        self.panel_anim = 0.0;
+        self.preview_image_key = None;
+    }
+
+    /// After hiding: give RAM back (thumbnails, working set).
+    fn trim(&mut self) {
+        self.icons.retain(|k, _| !k.starts_with("thumb|"));
+        if self.icons.len() > 300 {
+            self.icons.clear();
+        }
+        unsafe {
+            let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+
+    fn start_anim(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
+            }
+        }
+    }
+
+    fn tick_anim(&mut self) {
+        let t = self.opened_at.elapsed().as_secs_f32();
+        self.opacity = ease_out(t / 0.13);
+        if let Some(g) = &self.gfx {
+            g.set_opacity(self.opacity);
+        }
+        let target = if self.results.is_empty() { 0.0 } else { 1.0 };
+        let step = 0.016 / 0.16;
+        if self.panel_anim < target {
+            self.panel_anim = (self.panel_anim + step).min(target);
+        } else if self.panel_anim > target {
+            self.panel_anim = (self.panel_anim - step * 1.5).max(target);
+        }
+        let done = self.opacity >= 1.0 && (self.panel_anim - target).abs() < 0.001;
+        self.render();
+        if done {
+            self.anim_running = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            }
+        }
+    }
+
+    // ---------------- search ----------------
+
+    fn search(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.gen += 1;
+        let _ = self.req_tx.send(SearchReq { gen: self.gen, raw: self.editor.text(), filter: self.filter, cancel: self.cancel.clone() });
+    }
+
+    fn on_results(&mut self) {
+        let mut latest = None;
+        while let Ok(r) = self.resp_rx.try_recv() {
+            if r.gen == self.gen {
+                latest = Some(r);
+            }
+        }
+        let Some(r) = latest else { return };
+        let prev_key = self.results.get(self.selected).map(|x| x.key.clone());
+        self.results = r.results;
+        self.ghost = r.ghost;
+        self.norm = r.norm;
+        self.lines = view::lines(&self.results);
+        // keep the selection on the same item while results stream in, else top
+        self.selected = prev_key
+            .and_then(|k| self.results.iter().position(|x| x.key == k))
+            .filter(|_| self.selected != 0)
+            .unwrap_or(0);
+        if self.selected == 0 {
+            self.scroll = 0.0;
+        }
+        self.request_icons();
+        self.update_preview();
+        // likely pick -> warm it up
+        if let Some(top) = self.results.first() {
+            if top.final_score >= 0.85 {
+                if let Some(p) = &top.prewarm {
+                    prewarm::request(p);
+                }
+            }
+        }
+        self.start_anim();
+        self.render();
+    }
+
+    fn request_icons(&mut self) {
+        let size = (32.0 * self.scale).round() as i32;
+        for r in &self.results {
+            if let Some(k) = view::icon_key(&r.icon) {
+                if !self.icons.contains_key(&k) && self.icon_pending.insert(k.clone()) {
+                    let _ = self.icon_tx.send(IconReq { key: k.clone(), parsing: k, size, thumb: false });
+                }
+            }
+        }
+    }
+
+    fn on_icons(&mut self) {
+        let mut changed = false;
+        while let Ok(r) = self.icon_rx.try_recv() {
+            self.icon_pending.remove(&r.key);
+            let bmp = match (&self.gfx, r.px) {
+                (Some(g), Some(px)) => view::make_bitmap(&g.d2d, px.width, px.height, &px.data),
+                _ => None,
+            };
+            self.icons.insert(r.key, bmp);
+            changed = true;
+        }
+        if changed && self.visible {
+            self.render();
+        }
+    }
+
+    // ---------------- preview ----------------
+
+    fn update_preview(&mut self) {
+        let Some(r) = self.results.get(self.selected) else {
+            self.preview_for.clear();
+            return;
+        };
+        if self.preview_for == r.key {
+            return;
+        }
+        self.preview_for = r.key.clone();
+        self.preview_lines.clear();
+        self.preview_meta.clear();
+        self.preview_image_key = None;
+        let r = r.clone();
+        match &r.preview {
+            Preview::App { exe } => {
+                let (count, last) = self.store.launch_count(&r.key);
+                let mut m = String::new();
+                if count >= 1.0 {
+                    m.push_str(&format!("Opened {} times · last {}\n", count.round(), ago(last)));
+                }
+                m.push_str(exe.as_deref().map(util::short_home).as_deref().unwrap_or("Microsoft Store app"));
+                self.preview_meta = m;
+            }
+            Preview::File { path } | Preview::Folder { path } => {
+                let mut path = path.clone();
+                if path.to_lowercase().ends_with(".lnk") {
+                    if let Some(t) = actions::resolve_lnk(&path) {
+                        path = t;
+                    }
+                }
+                let md = std::fs::metadata(&path);
+                let mut m = String::new();
+                if let Ok(md) = &md {
+                    if md.is_file() {
+                        m.push_str(&format!("{} · ", human_size(md.len())));
+                    }
+                    if let Ok(t) = md.modified() {
+                        let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                        m.push_str(&format!("modified {}\n", ago(secs)));
+                    }
+                }
+                m.push_str(&util::short_home(&path));
+                self.preview_meta = m;
+                if md.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+                    if let Ok(rd) = std::fs::read_dir(&path) {
+                        let mut names: Vec<String> = rd.flatten().take(200).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+                        names.sort_by_key(|n| n.to_lowercase());
+                        self.preview_lines = names.into_iter().take(14).map(|n| format!("  {n}")).collect();
+                    }
+                } else if is_text_file(&path) {
+                    if let Ok(mut f) = std::fs::File::open(&path) {
+                        use std::io::Read;
+                        let mut buf = vec![0u8; 16 * 1024];
+                        let n = f.read(&mut buf).unwrap_or(0);
+                        let s = String::from_utf8_lossy(&buf[..n]);
+                        self.preview_lines = s.lines().take(40).map(|l| l.replace('\t', "    ").chars().take(120).collect()).collect();
+                    }
+                } else {
+                    // real thumbnail (photos, videos, PDFs, documents)
+                    let key = format!("thumb|{path}");
+                    if !self.icons.contains_key(&key) && self.icon_pending.insert(key.clone()) {
+                        let size = (260.0 * self.scale).round() as i32;
+                        let _ = self.icon_tx.send(IconReq { key: key.clone(), parsing: path.clone(), size, thumb: true });
+                    }
+                    self.preview_image_key = Some(key);
+                }
+            }
+            _ => {}
+        }
+        if let Some(p) = &r.prewarm {
+            if r.category == Category::Applications || r.category == Category::TopHit {
+                prewarm::request(p);
+            }
+        }
+    }
+
+    // ---------------- rendering ----------------
+
+    fn render(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let Some(g) = &self.gfx else { return };
+        let Some(fonts) = &self.fonts else { return };
+        let s = self.scale;
+        let panel_h = view::PANEL_H * ease_out(self.panel_anim);
+        let bar = view::bar_rect();
+        let pr = view::panel_rect(panel_h);
+        let tint_amt = self.cfg.glass_tint.clamp(0.0, 1.0);
+        let k = GlassConsts {
+            bar: [bar.left * s, bar.top * s, (bar.right - bar.left) * s, (bar.bottom - bar.top) * s],
+            panel: [pr.left * s, pr.top * s, (pr.right - pr.left) * s, if panel_h < 1.0 { 0.0 } else { panel_h * s }],
+            radii: [view::BAR_H / 2.0 * s, 26.0 * s, ease_out(self.panel_anim), 1.0],
+            tint: [
+                self.theme.tint[0],
+                self.theme.tint[1],
+                self.theme.tint[2],
+                if self.theme.dark { 0.05 + 0.6 * tint_amt } else { 0.12 + 0.62 * tint_amt },
+            ],
+            params: [self.cfg.refraction * s, 22.0 * s, 0.55 + 0.45 * tint_amt, if self.theme.dark { 0.55 } else { 0.8 }],
+            params2: [g.width as f32, g.height as f32, if self.cfg.show_borders { 1.0 } else { 0.0 }, if self.theme.dark { 1.0 } else { 0.0 }],
+            params3: [if self.theme.dark { 0.38 } else { 0.18 }, 26.0 * s, 1.25, s],
+            _pad: [0.0; 4],
+        };
+        g.draw_glass(&k);
+
+        // keep the caret visible in a long query
+        let area = view::text_area();
+        let aw = area.right - area.left - 24.0;
+        let cx = view::caret_x_for(&g.dwrite, fonts, &self.editor.text(), self.editor.utf16_index(self.editor.caret));
+        if cx - self.text_scroll > aw {
+            self.text_scroll = cx - aw;
+        } else if cx < self.text_scroll {
+            self.text_scroll = cx;
+        }
+
+        let preview_image = self.preview_image_key.as_ref().and_then(|k| self.icons.get(k)).and_then(|b| b.as_ref());
+        let frame = Frame {
+            editor: &self.editor,
+            ghost: self.ghost.as_deref(),
+            caret_on: self.caret_on,
+            filter: self.filter,
+            results: &self.results,
+            lines: &self.lines,
+            selected: self.selected,
+            hover: self.hover,
+            scroll: self.scroll,
+            panel_h,
+            text_scroll: self.text_scroll,
+            icons: &self.icons,
+            preview_image,
+            preview_lines: &self.preview_lines,
+            preview_meta: &self.preview_meta,
+            status: &self.status,
+        };
+        unsafe {
+            g.d2d.BeginDraw();
+            let p = Painter::new(&g.d2d, &g.dwrite, fonts, self.theme);
+            self.hit = view::draw(&p, &frame);
+            if g.d2d.EndDraw(None, None).is_err() {
+                self.gfx = None; // device lost: rebuilt on next show
+                return;
+            }
+        }
+        g.present();
+        self.update_region(panel_h);
+    }
+
+    /// Clicks outside the glass go to the windows underneath.
+    fn update_region(&mut self, panel_h: f32) {
+        let h = panel_h.round() as i32;
+        if h == self.region_h {
+            return;
+        }
+        self.region_h = h;
+        let s = self.scale;
+        let pad = 18.0;
+        let b = view::bar_rect();
+        unsafe {
+            let rgn = CreateRoundRectRgn(
+                ((b.left - pad) * s) as i32,
+                ((b.top - pad) * s) as i32,
+                ((b.right + pad) * s) as i32,
+                ((b.bottom + pad) * s) as i32,
+                ((view::BAR_H + pad) * s) as i32,
+                ((view::BAR_H + pad) * s) as i32,
+            );
+            if h > 4 {
+                let p = view::panel_rect(panel_h);
+                let r2 = CreateRoundRectRgn(
+                    ((p.left - pad) * s) as i32,
+                    ((p.top - pad / 2.0) * s) as i32,
+                    ((p.right + pad) * s) as i32,
+                    ((p.bottom + pad + 8.0) * s) as i32,
+                    (60.0 * s) as i32,
+                    (60.0 * s) as i32,
+                );
+                CombineRgn(Some(rgn), Some(rgn), Some(r2), RGN_OR);
+                let _ = DeleteObject(r2.into());
+            }
+            SetWindowRgn(self.hwnd, Some(rgn), true); // the system owns rgn now
+        }
+    }
+
+    fn on_frame(&mut self) {
+        let (Some(live), Some(g)) = (&self.live, &self.gfx) else { return };
+        if let Some(tex) = live.latest() {
+            let (ox, oy) = live.origin;
+            g.copy_backdrop_from(&tex, (self.win.left - ox).max(0) as u32, (self.win.top - oy).max(0) as u32);
+            g.blur_backdrop(self.cfg.blur / 14.0);
+            self.render();
+        }
+    }
+
+    // ---------------- input ----------------
+
+    fn edited(&mut self) {
+        self.caret_on = true;
+        self.selected = 0;
+        self.ghost = None;
+        self.search();
+        self.render();
+    }
+
+    fn move_sel(&mut self, delta: i32) {
+        if self.results.is_empty() {
+            return;
+        }
+        let n = self.results.len() as i32;
+        self.selected = (self.selected as i32 + delta).clamp(0, n - 1) as usize;
+        self.ensure_visible();
+        self.update_preview();
+        self.render();
+    }
+
+    fn ensure_visible(&mut self) {
+        if let Some((y, h)) = view::row_y(&self.lines, self.selected) {
+            let view_h = view::PANEL_H - 12.0;
+            // include the section header above the first row of a section
+            let top = if self.selected == 0 { 0.0 } else { y - view::HEADER_H.min(y) * 0.0 };
+            if top < self.scroll {
+                self.scroll = (y - view::HEADER_H).max(0.0);
+            } else if y + h > self.scroll + view_h {
+                self.scroll = y + h - view_h;
+            }
+        }
+    }
+
+    fn execute(&mut self, ctrl: bool, shift: bool) {
+        let Some(r) = self.results.get(self.selected).cloned() else { return };
+        match &r.action {
+            Action::SetQuery(s) => {
+                self.editor.set(s);
+                self.edited();
+                return;
+            }
+            Action::AskAi(_) => return,
+            _ => {}
+        }
+        let text = self.editor.text();
+        if r.learnable {
+            self.store.record_pick(&r.key, &r.title, r.reveal.as_deref().or(r.prewarm.as_deref()), &self.norm);
+        }
+        if text.trim().chars().count() >= 2 && r.category != Category::Answer {
+            self.store.add_history(text.trim(), "glare", None, 1.0);
+        }
+        self.hide();
+        if ctrl && !shift {
+            let target = r.reveal.clone().or_else(|| match &r.action {
+                Action::Open(p) => Some(p.clone()),
+                Action::LaunchApp { exe, .. } => exe.clone(),
+                _ => None,
+            });
+            if let Some(t) = target {
+                actions::reveal_path(&t);
+                return;
+            }
+        }
+        if let Action::Copy(c) = &r.action {
+            if let Ok(v) = c.parse::<f64>() {
+                crate::search::math::set_ans(v);
+            }
+        }
+        actions::execute(&r.action, &actions::Mods { ctrl, admin: ctrl && shift }, &self.cfg);
+    }
+
+    fn key_down(&mut self, vk: u16) -> bool {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        match VIRTUAL_KEY(vk) {
+            VK_ESCAPE => {
+                if !self.editor.is_empty() {
+                    self.editor.set("");
+                    self.edited();
+                } else if self.filter != Filter::None {
+                    self.filter = Filter::None;
+                    self.edited();
+                } else {
+                    self.hide();
+                }
+            }
+            VK_RETURN => self.execute(ctrl, shift),
+            VK_UP => self.move_sel(-1),
+            VK_DOWN => self.move_sel(1),
+            VK_PRIOR => self.move_sel(-8),
+            VK_NEXT => self.move_sel(8),
+            VK_TAB => {
+                if let Some(g) = self.ghost.take() {
+                    self.editor.end(false);
+                    self.editor.insert(&g);
+                    self.edited();
+                } else if shift {
+                    self.move_sel(-1);
+                } else {
+                    self.move_sel(1);
+                }
+            }
+            VK_RIGHT => {
+                if self.editor.at_end() && self.ghost.is_some() && !shift {
+                    // accept the next word of the ghost
+                    let g = self.ghost.clone().unwrap();
+                    let lead = g.len() - g.trim_start().len();
+                    let word_end = g[lead..].find(' ').map(|i| i + lead + 1).unwrap_or(g.len());
+                    self.editor.insert(&g[..word_end]);
+                    self.edited();
+                } else {
+                    self.editor.right(ctrl, shift);
+                    self.caret_on = true;
+                    self.render();
+                }
+            }
+            VK_LEFT => {
+                self.editor.left(ctrl, shift);
+                self.caret_on = true;
+                self.render();
+            }
+            VK_HOME => {
+                self.editor.home(shift);
+                self.render();
+            }
+            VK_END => {
+                self.editor.end(shift);
+                self.render();
+            }
+            VK_BACK => {
+                if self.editor.is_empty() && self.filter != Filter::None {
+                    self.filter = Filter::None;
+                } else {
+                    self.editor.backspace(ctrl);
+                }
+                self.edited();
+            }
+            VK_DELETE => {
+                if shift {
+                    // forget a history entry
+                    if let Some(r) = self.results.get(self.selected) {
+                        if let Some(h) = r.key.strip_prefix("hist:") {
+                            self.store.delete_history(h);
+                            self.search();
+                            return true;
+                        }
+                    }
+                }
+                self.editor.delete(ctrl);
+                self.edited();
+            }
+            k if ctrl && k.0 == 'A' as u16 => {
+                self.editor.select_all();
+                self.render();
+            }
+            k if ctrl && k.0 == 'C' as u16 => {
+                if self.editor.has_selection() {
+                    util::set_clipboard_text(&self.editor.selected_text());
+                } else if let Some(r) = self.results.get(self.selected) {
+                    util::set_clipboard_text(r.copy.as_deref().unwrap_or(&r.title));
+                    self.hide();
+                }
+            }
+            k if ctrl && k.0 == 'X' as u16 => {
+                if self.editor.has_selection() {
+                    util::set_clipboard_text(&self.editor.selected_text());
+                    self.editor.backspace(false);
+                    self.edited();
+                }
+            }
+            k if ctrl && k.0 == 'V' as u16 => {
+                if let Some(t) = util::get_clipboard_text() {
+                    self.editor.insert(&t);
+                    self.edited();
+                }
+            }
+            k if ctrl && (0x31..=0x34).contains(&k.0) => {
+                let f = view::CHIPS[(k.0 - 0x31) as usize].0;
+                self.filter = if self.filter == f { Filter::None } else { f };
+                self.edited();
+            }
+            k if ctrl && k.0 == 0xBC => {
+                // Ctrl+, : settings
+                self.hide();
+                util::shell_open(&Config::path().to_string_lossy(), None, None);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn char_input(&mut self, c: u32) {
+        if c < 0x20 || c == 0x7F {
+            return;
+        }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+        if ctrl && !alt {
+            return; // AltGr = Ctrl+Alt still types
+        }
+        if let Some(ch) = char::from_u32(c) {
+            self.editor.insert(&ch.to_string());
+            self.edited();
+        }
+    }
+
+    fn mouse_down(&mut self, x: f32, y: f32, double: bool) {
+        let pt = |r: &D2D_RECT_F| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        if let Some((_, f)) = self.hit.chips.iter().find(|(r, _)| pt(r)).cloned() {
+            self.filter = if self.filter == f { Filter::None } else { f };
+            self.edited();
+            return;
+        }
+        if let Some((_, i)) = self.hit.rows.iter().find(|(r, _)| pt(r)).cloned() {
+            if self.selected == i || double {
+                self.selected = i;
+                self.execute(false, false);
+            } else {
+                self.selected = i;
+                self.update_preview();
+                self.render();
+            }
+            return;
+        }
+        let ta = view::text_area();
+        if pt(&ta) {
+            if let (Some(g), Some(f)) = (&self.gfx, &self.fonts) {
+                let text = self.editor.text();
+                let u = view::hit_text(&g.dwrite, f, &text, x - ta.left + self.text_scroll);
+                self.editor.caret = self.editor.char_index_from_utf16(u);
+                self.editor.anchor = self.editor.caret;
+                self.caret_on = true;
+                self.render();
+            }
+            return;
+        }
+        let panel = view::panel_rect(view::PANEL_H * ease_out(self.panel_anim));
+        if !pt(&view::bar_rect()) && !(self.panel_anim > 0.05 && pt(&panel)) {
+            self.hide();
+        }
+    }
+
+    fn mouse_move(&mut self, x: f32, y: f32) {
+        let h = self.hit.rows.iter().find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(|(_, i)| *i);
+        if h != self.hover {
+            self.hover = h;
+            self.render();
+        }
+    }
+
+    fn wheel(&mut self, delta: i16) {
+        let max = (view::content_height(&self.lines) - view::PANEL_H).max(0.0);
+        self.scroll = (self.scroll - delta as f32 / 120.0 * view::ROW_H * 1.5).clamp(0.0, max);
+        self.render();
+    }
+
+    fn tray_menu(&mut self) {
+        unsafe {
+            let m = CreatePopupMenu().unwrap();
+            let auto = install::autostart_enabled();
+            let _ = AppendMenuW(m, MF_STRING, 1, w!("Open Glare\tAlt+Space"));
+            let _ = AppendMenuW(m, MF_STRING, 2, w!("Settings file"));
+            let _ = AppendMenuW(m, MF_STRING, 3, w!("Reload settings"));
+            let _ = AppendMenuW(m, MF_STRING, 4, w!("Re-import Windows history"));
+            let _ = AppendMenuW(m, MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, 5, w!("Start with Windows"));
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(m, MF_STRING, 9, w!("Quit Glare"));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, self.hwnd, None);
+            let _ = DestroyMenu(m);
+            match cmd.0 {
+                1 => self.show(),
+                2 => {
+                    util::shell_open(&Config::path().to_string_lossy(), None, None);
+                }
+                3 => {
+                    self.cfg = Config::load();
+                    self.register_hotkey();
+                    if !self.hotkey_ok {
+                        util::message_box(&format!("{} is still taken by another app.", self.cfg.hotkey), "Glare");
+                    }
+                }
+                4 => {
+                    let n = import::import_userassist(&self.store, &self.apps.apps());
+                    let h = import::import_typed_history(&self.store);
+                    util::message_box(&format!("Imported launch history for {n} apps and {h} new searches."), "Glare");
+                }
+                5 => install::set_autostart(!auto),
+                9 => PostQuitMessage(0),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn parse_hotkey(s: &str) -> (HOT_KEY_MODIFIERS, u32) {
+    let mut mods = HOT_KEY_MODIFIERS(0);
+    let mut vk = VK_SPACE.0 as u32;
+    for part in s.split('+').map(|p| p.trim().to_lowercase()) {
+        match part.as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "windows" => mods |= MOD_WIN,
+            "space" => vk = VK_SPACE.0 as u32,
+            k if k.len() == 1 => vk = k.to_uppercase().chars().next().unwrap() as u32,
+            k if k.starts_with('f') && k[1..].parse::<u32>().is_ok() => vk = 0x70 + k[1..].parse::<u32>().unwrap() - 1,
+            _ => {}
+        }
+    }
+    (mods, vk)
+}
+
+fn ago(ts: i64) -> String {
+    if ts <= 0 {
+        return "never".into();
+    }
+    let d = crate::search::store::now() - ts;
+    match d {
+        d if d < 60 => "just now".into(),
+        d if d < 3600 => format!("{} min ago", d / 60),
+        d if d < 86400 => format!("{} h ago", d / 3600),
+        d if d < 86400 * 30 => format!("{} days ago", d / 86400),
+        d => format!("{} months ago", d / (86400 * 30)),
+    }
+}
+
+fn human_size(b: u64) -> String {
+    let f = b as f64;
+    match b {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1 << 20 => format!("{:.0} KB", f / 1024.0),
+        b if b < 1 << 30 => format!("{:.1} MB", f / 1048576.0),
+        _ => format!("{:.2} GB", f / 1073741824.0),
+    }
+}
+
+fn is_text_file(p: &str) -> bool {
+    let ext = std::path::Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    matches!(
+        ext.as_str(),
+        "txt" | "md" | "log" | "json" | "xml" | "csv" | "ini" | "toml" | "yaml" | "yml" | "rs" | "cs" | "py" | "js" | "ts" | "kt" | "java"
+            | "c" | "cpp" | "h" | "ps1" | "bat" | "cmd" | "html" | "css" | "sql" | "sh" | "gradle" | "properties" | "cfg" | "conf"
+    )
+}
+
+// ------------------------------------------------------------------ tray
+
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        ..Default::default()
+    };
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        nid.hIcon = LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).unwrap_or_default();
+    }
+    let tip: Vec<u16> = "Glare — Alt+Space".encode_utf16().collect();
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    nid
+}
+
+fn add_tray_icon(hwnd: HWND) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd));
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
+    }
+}
+
+// ------------------------------------------------------------------ window procedure
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(a) = app() else { return DefWindowProcW(hwnd, msg, wp, lp) };
+    let scale = a.scale;
+    let xy = |lp: LPARAM| -> (f32, f32) {
+        let x = (lp.0 & 0xFFFF) as i16 as f32;
+        let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+        (x / scale, y / scale)
+    };
+    match msg {
+        WM_HOTKEY => {
+            if a.visible {
+                a.hide();
+            } else {
+                a.show();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHOW => {
+            a.show();
+            LRESULT(0)
+        }
+        WM_APP_RESULTS => {
+            a.on_results();
+            LRESULT(0)
+        }
+        WM_APP_ICON => {
+            a.on_icons();
+            LRESULT(0)
+        }
+        WM_APP_FRAME => {
+            a.on_frame();
+            LRESULT(0)
+        }
+        WM_APP_RELOAD => {
+            if a.visible {
+                a.search();
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            match (lp.0 & 0xFFFF) as u32 {
+                WM_LBUTTONUP => a.show(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => a.tray_menu(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wp.0 {
+                T_ANIM => a.tick_anim(),
+                T_CARET => {
+                    a.caret_on = !a.caret_on;
+                    a.render();
+                }
+                T_TRIM => {
+                    let _ = KillTimer(Some(hwnd), T_TRIM);
+                    a.trim();
+                }
+                T_STARTUP => {
+                    let _ = KillTimer(Some(hwnd), T_STARTUP);
+                    for l in a.store.top_launched(a.cfg.prewarm_top_apps, "app:") {
+                        if let Some(p) = l.path {
+                            prewarm::request(&p);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                a.hide();
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if a.key_down(wp.0 as u16) {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_SYSKEYDOWN => {
+            if wp.0 as u16 == VK_F4.0 {
+                a.hide();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SYSCHAR => LRESULT(0), // no beep on Alt+Space while focused
+        WM_CHAR => {
+            a.char_input(wp.0 as u32);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            a.mouse_down(x, y, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = xy(lp);
+            a.mouse_down(x, y, true);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = xy(lp);
+            a.mouse_move(x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            a.wheel(((wp.0 >> 16) & 0xFFFF) as i16);
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let (x, y) = ((pt.x - a.win.left) as f32 / scale, (pt.y - a.win.top) as f32 / scale);
+            let ta = view::text_area();
+            let cur = if x >= ta.left && x <= ta.right && y >= ta.top && y <= ta.bottom { IDC_IBEAM } else { IDC_ARROW };
+            SetCursor(LoadCursorW(None, cur).ok());
+            LRESULT(1)
+        }
+        WM_CLOSE => {
+            a.hide();
+            LRESULT(0)
+        }
+        WM_DPICHANGED => LRESULT(0),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[allow(dead_code)]
+fn _keep(_: &Mutex<()>) {}

@@ -27,6 +27,7 @@ impl Engine {
         let mut e = Engine { store: store.clone(), providers: Vec::new() };
         e.add(Arc::new(MathProvider));
         e.add(Arc::new(HistoryProvider { store }));
+        e.add(Arc::new(WebProvider));
         e
     }
 
@@ -276,6 +277,47 @@ fn history_row(h: &str, source: &str, cat: Category, score: f64) -> SearchResult
         .action(action)
         .completion(h)
         .not_learnable()
+}
+
+/// "Search the web for …" (only when you pick it — nothing is sent while typing) and typed URLs.
+pub struct WebProvider;
+
+impl Provider for WebProvider {
+    fn name(&self) -> &'static str {
+        "web"
+    }
+    fn accepts(&self, q: &Query) -> bool {
+        q.filter == Filter::None && matches!(q.prefix.as_deref(), None | Some("web")) && !q.is_empty()
+    }
+    fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+        let mut out = Vec::new();
+        let t = q.text.trim();
+        let looks_url = !t.contains(' ')
+            && t.contains('.')
+            && t.rsplit('.').next().map(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic() || c == '/')).unwrap_or(false)
+            && !t.contains('\\');
+        if looks_url {
+            let url = if t.starts_with("http://") || t.starts_with("https://") { t.to_string() } else { format!("https://{t}") };
+            out.push(
+                SearchResult::new(format!("url:{}", url.to_lowercase()), t, Category::Web)
+                    .sub("Open website")
+                    .score(0.7)
+                    .icon(Icon::Glyph('\u{E774}'))
+                    .action(Action::Run { target: url.clone(), args: None })
+                    .copy(url),
+            );
+        }
+        out.push(
+            SearchResult::new(format!("web:{}", q.norm), t, Category::Web)
+                .sub("Search the web")
+                .score(0.05)
+                .icon(Icon::Glyph('\u{E721}'))
+                .action(Action::WebSearch(t.to_string()))
+                .copy(t)
+                .not_learnable(),
+        );
+        out
+    }
 }
 
 #[cfg(test)]

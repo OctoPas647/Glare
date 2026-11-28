@@ -13,11 +13,19 @@ name = "glare"
 path = "src/main.rs"
 
 [dependencies]
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = "0.43"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 parking_lot = "0.13"
 crossbeam-channel = "0.5"
+
+[features]
+default = ["bundled-sqlite"]
+# Compile SQLite into the exe (normal builds). Disable only for cross-checking from Linux.
+bundled-sqlite = ["rusqlite/bundled"]
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.3.1"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
@@ -30,6 +38,7 @@ features = [
     "Graphics_DirectX_Direct3D11",
     "Storage",
     "Storage_Search",
+    "Storage_Streams",
     "Storage_FileProperties",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -44,11 +53,13 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Environment",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -56,6 +67,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",

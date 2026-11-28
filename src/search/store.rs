@@ -289,6 +289,10 @@ impl Store {
             .unwrap_or_default()
     }
 
+    pub fn has_history(&self, q: &str) -> bool {
+        self.db.lock().query_row("SELECT 1 FROM history WHERE query=?1", [q], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
     pub fn delete_history(&self, q: &str) {
         let _ = self.db.lock().execute("DELETE FROM history WHERE query=?1", [q]);
     }

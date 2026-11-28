@@ -1,0 +1,440 @@
+//! Direct3D 11 + DirectComposition + Direct2D/DirectWrite on one premultiplied-alpha swap chain.
+//! The glass is drawn with HLSL (see shaders.hlsl), text/icons with Direct2D on top.
+
+use windows::core::{Interface, PCSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D::Fxc::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+
+const SHADERS: &str = include_str!("shaders.hlsl");
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GlassConsts {
+    pub bar: [f32; 4],
+    pub panel: [f32; 4],
+    pub radii: [f32; 4],
+    pub tint: [f32; 4],
+    pub params: [f32; 4],
+    pub params2: [f32; 4],
+    pub params3: [f32; 4],
+    pub _pad: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BlurConsts {
+    dir: [f32; 2],
+    _pad: [f32; 2],
+}
+
+pub struct Tex {
+    pub tex: ID3D11Texture2D,
+    pub srv: ID3D11ShaderResourceView,
+    pub rtv: Option<ID3D11RenderTargetView>,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub struct Gfx {
+    pub device: ID3D11Device,
+    pub ctx: ID3D11DeviceContext,
+    pub dxgi_device: IDXGIDevice,
+    dcomp: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    effect: IDCompositionEffectGroup,
+    swap: IDXGISwapChain1,
+    back_rtv: Option<ID3D11RenderTargetView>,
+    pub d2d: ID2D1DeviceContext,
+    pub d2d_factory: ID2D1Factory1,
+    pub dwrite: IDWriteFactory,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    vs: ID3D11VertexShader,
+    blur_ps: ID3D11PixelShader,
+    glass_ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    blur_cb: ID3D11Buffer,
+    glass_cb: ID3D11Buffer,
+    /// full-res capture of what's behind the window
+    pub sharp: Option<Tex>,
+    blur_a: Option<Tex>,
+    blur_b: Option<Tex>,
+}
+
+fn compile(entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    let entry = std::ffi::CString::new(entry).unwrap();
+    let target = std::ffi::CString::new(target).unwrap();
+    let mut code = None;
+    let mut errors = None;
+    unsafe {
+        let r = D3DCompile(
+            SHADERS.as_ptr() as _,
+            SHADERS.len(),
+            PCSTR(b"glare.hlsl\0".as_ptr()),
+            None,
+            None,
+            PCSTR(entry.as_ptr() as _),
+            PCSTR(target.as_ptr() as _),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        );
+        if let Err(e) = r {
+            if let Some(err) = errors {
+                let msg = std::slice::from_raw_parts(err.GetBufferPointer() as *const u8, err.GetBufferSize());
+                crate::ui::app::log(&format!("shader {}: {}", entry.to_string_lossy(), String::from_utf8_lossy(msg)));
+            }
+            return Err(e);
+        }
+        let code = code.unwrap();
+        Ok(std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()).to_vec())
+    }
+}
+
+/// Compile every shader (no GPU needed). Used by the self-test.
+pub fn compile_check() -> Result<(), String> {
+    for (e, t) in [("VS", "vs_4_0"), ("BlurPS", "ps_4_0"), ("GlassPS", "ps_4_0")] {
+        compile(e, t).map_err(|err| format!("{e}: {err:?} (details in glare.log)"))?;
+    }
+    Ok(())
+}
+
+impl Gfx {
+    pub fn new(hwnd: HWND, width: u32, height: u32, scale: f32) -> windows::core::Result<Gfx> {
+        unsafe {
+            let mut device = None;
+            let mut ctx = None;
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
+            let mut r = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            );
+            if r.is_err() {
+                // no usable GPU: WARP software rasterizer
+                r = D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                );
+            }
+            r?;
+            let device: ID3D11Device = device.unwrap();
+            let ctx: ID3D11DeviceContext = ctx.unwrap();
+            let dxgi_device: IDXGIDevice = device.cast()?;
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            let swap = factory.CreateSwapChainForComposition(&device, &desc, None)?;
+
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            let effect = dcomp.CreateEffectGroup()?;
+            visual.SetEffect(&effect)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let d2d = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            // shaders
+            let vs_code = compile("VS", "vs_4_0")?;
+            let blur_code = compile("BlurPS", "ps_4_0")?;
+            let glass_code = compile("GlassPS", "ps_4_0")?;
+            let mut vs = None;
+            device.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
+            let mut blur_ps = None;
+            device.CreatePixelShader(&blur_code, None, Some(&mut blur_ps))?;
+            let mut glass_ps = None;
+            device.CreatePixelShader(&glass_code, None, Some(&mut glass_ps))?;
+
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler = None;
+            device.CreateSamplerState(&sd, Some(&mut sampler))?;
+
+            // glass output is premultiplied; we draw it onto a cleared target, so plain copy blend
+            let mut bd = D3D11_BLEND_DESC::default();
+            bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: false.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_ZERO,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_ZERO,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend = None;
+            device.CreateBlendState(&bd, Some(&mut blend))?;
+
+            let cb = |size: usize| -> windows::core::Result<ID3D11Buffer> {
+                let d = D3D11_BUFFER_DESC {
+                    ByteWidth: size as u32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                };
+                let mut b = None;
+                device.CreateBuffer(&d, None, Some(&mut b))?;
+                Ok(b.unwrap())
+            };
+            let blur_cb = cb(std::mem::size_of::<BlurConsts>())?;
+            let glass_cb = cb(std::mem::size_of::<GlassConsts>())?;
+
+            let mut g = Gfx {
+                device,
+                ctx,
+                dxgi_device,
+                dcomp,
+                _target: target,
+                _visual: visual,
+                effect,
+                swap,
+                back_rtv: None,
+                d2d,
+                d2d_factory,
+                dwrite,
+                width,
+                height,
+                scale,
+                vs: vs.unwrap(),
+                blur_ps: blur_ps.unwrap(),
+                glass_ps: glass_ps.unwrap(),
+                sampler: sampler.unwrap(),
+                blend: blend.unwrap(),
+                blur_cb,
+                glass_cb,
+                sharp: None,
+                blur_a: None,
+                blur_b: None,
+            };
+            g.bind_targets()?;
+            g.make_backdrop_textures()?;
+            Ok(g)
+        }
+    }
+
+    fn bind_targets(&mut self) -> windows::core::Result<()> {
+        unsafe {
+            self.d2d.SetTarget(None);
+            self.back_rtv = None;
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let mut rtv = None;
+            self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+            self.back_rtv = rtv;
+            let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0 * self.scale,
+                dpiY: 96.0 * self.scale,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let bmp = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            self.d2d.SetTarget(&bmp);
+            self.d2d.SetDpi(96.0 * self.scale, 96.0 * self.scale);
+            self.d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> windows::core::Result<()> {
+        if width == self.width && height == self.height && (scale - self.scale).abs() < 0.001 {
+            return Ok(());
+        }
+        unsafe {
+            self.d2d.SetTarget(None);
+            self.back_rtv = None;
+            self.ctx.ClearState();
+            self.swap.ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        self.width = width;
+        self.height = height;
+        self.scale = scale;
+        self.bind_targets()?;
+        self.make_backdrop_textures()
+    }
+
+    fn tex(&self, w: u32, h: u32, render_target: bool) -> windows::core::Result<Tex> {
+        unsafe {
+            let d = D3D11_TEXTURE2D_DESC {
+                Width: w.max(1),
+                Height: h.max(1),
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | if render_target { D3D11_BIND_RENDER_TARGET.0 } else { 0 }) as u32,
+                ..Default::default()
+            };
+            let mut tex = None;
+            self.device.CreateTexture2D(&d, None, Some(&mut tex))?;
+            let tex = tex.unwrap();
+            let mut srv = None;
+            self.device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+            let rtv = if render_target {
+                let mut r = None;
+                self.device.CreateRenderTargetView(&tex, None, Some(&mut r))?;
+                r
+            } else {
+                None
+            };
+            Ok(Tex { tex, srv: srv.unwrap(), rtv, w, h })
+        }
+    }
+
+    fn make_backdrop_textures(&mut self) -> windows::core::Result<()> {
+        self.sharp = Some(self.tex(self.width, self.height, false)?);
+        let (hw, hh) = ((self.width / 2).max(1), (self.height / 2).max(1));
+        self.blur_a = Some(self.tex(hw, hh, true)?);
+        self.blur_b = Some(self.tex(hw, hh, true)?);
+        Ok(())
+    }
+
+    /// Upload CPU pixels (BGRA, top-down) of what's behind the window.
+    pub fn upload_backdrop(&self, bgra: &[u8], w: u32, h: u32) {
+        if let Some(s) = &self.sharp {
+            if w == s.w && h == s.h {
+                unsafe { self.ctx.UpdateSubresource(&s.tex, 0, None, bgra.as_ptr() as _, w * 4, 0) };
+            }
+        }
+    }
+
+    /// Copy a region of a GPU texture (e.g. a screen capture frame) into the backdrop.
+    pub fn copy_backdrop_from(&self, src: &ID3D11Texture2D, left: u32, top: u32) {
+        if let Some(s) = &self.sharp {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src.GetDesc(&mut d) };
+            let right = (left + s.w).min(d.Width);
+            let bottom = (top + s.h).min(d.Height);
+            if right <= left || bottom <= top {
+                return;
+            }
+            let b = D3D11_BOX { left, top, front: 0, right, bottom, back: 1 };
+            unsafe { self.ctx.CopySubresourceRegion(&s.tex, 0, 0, 0, 0, src, 0, Some(&b)) };
+        }
+    }
+
+    fn fullscreen(&self, rtv: &ID3D11RenderTargetView, w: u32, h: u32, ps: &ID3D11PixelShader) {
+        unsafe {
+            let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.IASetInputLayout(None);
+            self.ctx.VSSetShader(&self.vs, None);
+            self.ctx.PSSetShader(ps, None);
+            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.ctx.Draw(3, 0);
+        }
+    }
+
+    /// Two-pass Gaussian blur of the sharp backdrop into blur_b (half resolution).
+    pub fn blur_backdrop(&self, spread: f32) {
+        let (Some(s), Some(a), Some(b)) = (&self.sharp, &self.blur_a, &self.blur_b) else { return };
+        unsafe {
+            let unbind: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            // horizontal: sharp -> a
+            let c = BlurConsts { dir: [spread / a.w as f32, 0.0], _pad: [0.0; 2] };
+            self.ctx.UpdateSubresource(&self.blur_cb, 0, None, &c as *const _ as _, 0, 0);
+            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.blur_cb.clone())]));
+            self.ctx.PSSetShaderResources(0, Some(&[Some(s.srv.clone()), None]));
+            self.fullscreen(a.rtv.as_ref().unwrap(), a.w, a.h, &self.blur_ps);
+            self.ctx.PSSetShaderResources(0, Some(&unbind));
+            // vertical: a -> b
+            let c = BlurConsts { dir: [0.0, spread / a.h as f32], _pad: [0.0; 2] };
+            self.ctx.UpdateSubresource(&self.blur_cb, 0, None, &c as *const _ as _, 0, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[Some(a.srv.clone()), None]));
+            self.fullscreen(b.rtv.as_ref().unwrap(), b.w, b.h, &self.blur_ps);
+            self.ctx.PSSetShaderResources(0, Some(&unbind));
+            // second, wider round for a creamier blur
+            let c = BlurConsts { dir: [spread * 1.8 / a.w as f32, 0.0], _pad: [0.0; 2] };
+            self.ctx.UpdateSubresource(&self.blur_cb, 0, None, &c as *const _ as _, 0, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[Some(b.srv.clone()), None]));
+            self.fullscreen(a.rtv.as_ref().unwrap(), a.w, a.h, &self.blur_ps);
+            self.ctx.PSSetShaderResources(0, Some(&unbind));
+            let c = BlurConsts { dir: [0.0, spread * 1.8 / a.h as f32], _pad: [0.0; 2] };
+            self.ctx.UpdateSubresource(&self.blur_cb, 0, None, &c as *const _ as _, 0, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[Some(a.srv.clone()), None]));
+            self.fullscreen(b.rtv.as_ref().unwrap(), b.w, b.h, &self.blur_ps);
+            self.ctx.PSSetShaderResources(0, Some(&unbind));
+        }
+    }
+
+    /// Clear to transparent and draw the glass shapes.
+    pub fn draw_glass(&self, k: &GlassConsts) {
+        let (Some(s), Some(b), Some(rtv)) = (&self.sharp, &self.blur_b, &self.back_rtv) else { return };
+        unsafe {
+            self.ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
+            self.ctx.UpdateSubresource(&self.glass_cb, 0, None, k as *const _ as _, 0, 0);
+            self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.glass_cb.clone())]));
+            self.ctx.PSSetShaderResources(0, Some(&[Some(b.srv.clone()), Some(s.srv.clone())]));
+            self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+            self.fullscreen(rtv, self.width, self.height, &self.glass_ps);
+            let unbind: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            self.ctx.PSSetShaderResources(0, Some(&unbind));
+        }
+    }
+
+    /// Whole-window opacity (open/close fade), applied by the compositor for free.
+    pub fn set_opacity(&self, v: f32) {
+        unsafe {
+            let _ = self.effect.SetOpacity2(v.clamp(0.0, 1.0));
+            let _ = self.dcomp.Commit();
+        }
+    }
+
+    pub fn present(&self) {
+        unsafe {
+            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+        }
+    }
+}

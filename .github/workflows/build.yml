@@ -1,0 +1,65 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # installs Rust and turns compiler errors into annotations
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache: true
+
+      - name: Unit tests (search core)
+        run: cargo test --lib --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Self-test (shaders, glass frame, providers)
+        id: selftest
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target\release\glare.exe -ArgumentList "--selftest=$PWD\selftest.txt" -Wait -PassThru
+          if (Test-Path "$env:LOCALAPPDATA\Glare\glare.log") { "`n--- glare.log ---" | Add-Content selftest.txt; Get-Content "$env:LOCALAPPDATA\Glare\glare.log" | Add-Content selftest.txt }
+          Get-Content selftest.txt
+          foreach ($line in Get-Content selftest.txt) { if ($line -like '`[FAIL`]*') { "::warning title=self-test::$line" } }
+          "passed=$(if ($p.ExitCode -eq 0) {'true'} else {'false'})" >> $env:GITHUB_OUTPUT
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\glare.exe dist\Glare.exe
+          Copy-Item selftest.txt dist\selftest.txt
+          "::notice title=size::Glare.exe is {0:N2} MB" -f ((Get-Item dist\Glare.exe).Length / 1MB)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glare
+          path: dist/
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: Glare 0.1.${{ github.run_number }}${{ steps.selftest.outputs.passed != 'true' && ' (self-test failed)' || '' }}
+          prerelease: ${{ steps.selftest.outputs.passed != 'true' }}
+          make_latest: ${{ steps.selftest.outputs.passed == 'true' }}
+          body: |
+            Automatic build of ${{ github.sha }}.
+            Download **Glare.exe** and run it once: it installs itself to `%LOCALAPPDATA%\Programs\Glare` and lives in the tray. Press **Alt+Space**.
+            Self-test report: selftest.txt
+          files: |
+            dist/Glare.exe
+            dist/selftest.txt
