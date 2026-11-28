@@ -307,6 +307,15 @@ pub struct Frame<'a> {
     pub preview_lines: &'a [String],
     pub preview_meta: &'a str,
     pub status: &'a str,
+    pub placeholder: &'a str,
+    /// live PowerShell output / AI chat shown in the preview area
+    pub stream: Option<StreamInfo<'a>>,
+}
+
+pub struct StreamInfo<'a> {
+    pub text: &'a str,
+    pub running: bool,
+    pub chat: bool,
 }
 
 pub struct HitMap {
@@ -361,7 +370,7 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
     let text_rect = D2D_RECT_F { left: x0, top: ta.top, right: ta.right, bottom: ta.bottom };
     p.clip(text_rect);
     if text.is_empty() {
-        p.text("Search or Ask", &p.fonts.query, D2D_RECT_F { left: x0, top: ta.top + 13.0, right: ta.right, bottom: ta.bottom }, th.text3);
+        p.text(f.placeholder, &p.fonts.query, D2D_RECT_F { left: x0, top: ta.top + 13.0, right: ta.right, bottom: ta.bottom }, th.text3);
         if f.caret_on {
             p.fill(D2D_RECT_F { left: x0, top: ta.top + 16.0, right: x0 + 1.6, bottom: ta.bottom - 16.0 }, th.accent);
         }
@@ -451,9 +460,13 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
     // separator
     p.fill(D2D_RECT_F { left: panel.left + LIST_W + 6.0, top: panel.top + 14.0, right: panel.left + LIST_W + 7.0, bottom: panel.bottom - 14.0 }, th.line);
 
-    // ---------- preview ----------
-    if let Some(sel) = f.results.get(f.selected) {
-        let pv = D2D_RECT_F { left: panel.left + LIST_W + 22.0, top: panel.top + 18.0, right: panel.right - 22.0, bottom: panel.bottom - 16.0 };
+    // ---------- preview / live output ----------
+    let pv = D2D_RECT_F { left: panel.left + LIST_W + 22.0, top: panel.top + 18.0, right: panel.right - 22.0, bottom: panel.bottom - 30.0 };
+    if let Some(s) = &f.stream {
+        p.clip(D2D_RECT_F { left: pv.left - 4.0, top: panel.top + 8.0, right: panel.right, bottom: pv.bottom });
+        draw_stream(p, s, pv);
+        p.unclip();
+    } else if let Some(sel) = f.results.get(f.selected) {
         p.clip(D2D_RECT_F { left: pv.left - 4.0, top: panel.top, right: panel.right, bottom: panel.bottom });
         draw_preview(p, f, sel, pv);
         p.unclip();
@@ -462,6 +475,34 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
         p.text(f.status, &p.fonts.sub, D2D_RECT_F { left: panel.left + LIST_W + 22.0, top: panel.bottom - 24.0, right: panel.right - 16.0, bottom: panel.bottom - 4.0 }, th.text3);
     }
     hit
+}
+
+/// Streamed text, pinned to the bottom like a terminal (newest output visible).
+fn draw_stream(p: &Painter, s: &StreamInfo, pv: D2D_RECT_F) {
+    let th = p.theme;
+    let font = if s.chat { &p.fonts.p_body } else { &p.fonts.p_mono };
+    let mut text = s.text.to_string();
+    if s.running {
+        text.push_str(if s.chat { " ▍" } else { "▍" });
+    }
+    if text.trim().is_empty() {
+        p.text(if s.chat { "…" } else { "(no output yet)" }, &p.fonts.p_body, pv, th.text3);
+        return;
+    }
+    let w = pv.right - pv.left;
+    // only lay out the tail: keeps long outputs cheap
+    let tail_start = text.len().saturating_sub(12_000);
+    let tail_start = (tail_start..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+    let tail = &text[tail_start..];
+    if let Some(l) = p.layout(tail, font, w, 100_000.0) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut m);
+        }
+        let box_h = pv.bottom - pv.top;
+        let y = if m.height > box_h { pv.bottom - m.height } else { pv.top };
+        p.draw_layout(&l, pv.left, y, th.text);
+    }
 }
 
 fn caret_x(l: &IDWriteTextLayout, pos: u32) -> f32 {

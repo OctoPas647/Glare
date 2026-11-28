@@ -1,11 +1,19 @@
-//! Windows integration: providers, shell actions, icons, imports.
+//! Windows integration: providers, shell actions, icons, imports, clipboard, system, AI, updates.
 pub mod actions;
+pub mod ai;
 pub mod apps;
+pub mod browser;
+pub mod clipboard;
+pub mod command;
 pub mod files;
+pub mod http;
 pub mod icons;
 pub mod import;
 pub mod install;
 pub mod layouts;
+pub mod live;
 pub mod prewarm;
 pub mod settings;
+pub mod system;
+pub mod update;
 pub mod util;

@@ -29,7 +29,8 @@ pub fn execute(action: &Action, mods: &Mods, cfg: &Config) -> bool {
             super::settings::open_regedit_at(k);
             true
         }
-        Action::AskAi(_) | Action::SetQuery(_) | Action::None => false,
+        // handled by the UI (they stream output or need its state)
+        _ => false,
     }
 }
 

@@ -80,7 +80,7 @@ impl Engine {
             if let Some((i, best)) = results
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.learnable && !matches!(r.category, Category::Answer | Category::Web | Category::History))
+                .filter(|(_, r)| r.learnable && !matches!(r.category, Category::Answer | Category::Web | Category::History | Category::Command | Category::Ai | Category::Clipboard))
                 .max_by(|a, b| a.1.final_score.total_cmp(&b.1.final_score))
             {
                 if best.final_score >= 0.75 {
@@ -108,6 +108,10 @@ impl Engine {
                     Category::Suggested => 8,
                     Category::Recent | Category::History => 4,
                     Category::Web => 4,
+                    Category::Clipboard => 3,
+                    Category::Browser => 4,
+                    Category::Actions => 5,
+                    Category::Ai | Category::Command => 2,
                     _ => 5,
                 }
             };

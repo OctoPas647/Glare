@@ -10,7 +10,9 @@ use crate::search::complete;
 use crate::search::engine::Engine;
 use crate::search::result::*;
 use crate::search::store::Store;
-use crate::win::{actions, apps::AppsProvider, files, icons, import, install, layouts, prewarm, settings, util};
+use crate::search::extra::{AiRowProvider, ClipboardProvider, CommandProvider};
+use crate::search::quick::QuickProvider;
+use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, files, icons, import, install, layouts, live, prewarm, settings, system, update, util};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +41,24 @@ const T_ANIM: usize = 1;
 const T_CARET: usize = 2;
 const T_TRIM: usize = 3;
 const T_STARTUP: usize = 4;
+const T_REMIND: usize = 5;
+const T_AI: usize = 6;
+const T_UPDATE: usize = 7;
+const WM_APP_UPDATE: u32 = WM_APP + 8;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
+
+static UPDATE_FOUND: Mutex<Option<update::Update>> = Mutex::new(None);
+
+/// Live output shown in the preview area (PowerShell or an AI chat).
+struct StreamView {
+    key: String,
+    text: String,
+    status: String,
+    running: bool,
+    chat: bool,
+    answer_start: usize,
+}
 const HOTKEY_ID: i32 = 1;
 const CLASS: PCWSTR = w!("GlareWindow");
 
@@ -133,6 +153,17 @@ struct App {
     scale: f32,
     region_h: i32,
     hotkey_ok: bool,
+
+    runner: Arc<command::Runner>,
+    out_tx: Sender<command::Out>,
+    out_rx: Receiver<command::Out>,
+    out_gen: u64,
+    stream: Option<StreamView>,
+    chat: Vec<ai::Msg>,
+    pending_confirm: Option<String>,
+    prev_foreground: isize,
+    update: Option<update::Update>,
+    browser: Arc<browser::BrowserProvider>,
 }
 
 static mut APP: *mut App = std::ptr::null_mut();
@@ -185,6 +216,13 @@ pub fn run() {
     engine.add(settings::SettingsProvider::new());
     engine.add(files::RecentProvider::new());
     engine.add(files::FilesProvider::new(cfg.excluded_paths.clone(), cfg.max_file_results));
+    engine.add(Arc::new(QuickProvider { quick_keys: cfg.quick_keys.clone(), utc_offset: offset, notes_path: system::notes_path(), store: store.clone() }));
+    engine.add(Arc::new(ClipboardProvider { store: store.clone() }));
+    engine.add(Arc::new(CommandProvider));
+    engine.add(Arc::new(AiRowProvider));
+    engine.add(Arc::new(live::LiveProvider::new(cfg.default_city.clone(), cfg.default_currency.clone())));
+    let browser = browser::BrowserProvider::new();
+    engine.add(browser.clone());
     let engine = Arc::new(engine);
 
     prewarm::start();
@@ -205,6 +243,9 @@ pub fn run() {
 
     let scale = 1.0;
     let theme = read_theme();
+    let (out_tx, out_rx) = unbounded::<command::Out>();
+    clipboard::start_listening(hwnd);
+    clipboard::prune(&store);
     let mut a = Box::new(App {
         hwnd,
         cfg,
@@ -248,6 +289,16 @@ pub fn run() {
         scale,
         region_h: -1,
         hotkey_ok: false,
+        runner: command::Runner::new(),
+        out_tx,
+        out_rx,
+        out_gen: 0,
+        stream: None,
+        chat: Vec::new(),
+        pending_confirm: None,
+        prev_foreground: 0,
+        update: None,
+        browser,
     });
     unsafe { APP = &mut *a };
 
@@ -272,6 +323,9 @@ pub fn run() {
     });
     unsafe {
         SetTimer(Some(hwnd), T_STARTUP, 45_000, None);
+        SetTimer(Some(hwnd), T_REMIND, 5_000, None);
+        SetTimer(Some(hwnd), T_AI, 60_000, None);
+        SetTimer(Some(hwnd), T_UPDATE, 90_000, None);
     }
 
     if !background {
@@ -292,6 +346,10 @@ pub fn run() {
         }
     }
     remove_tray_icon(hwnd);
+    if let Some(a) = app() {
+        a.runner.stop();
+    }
+    ai::shutdown();
 }
 
 /// `glare.exe --selftest=report.txt`: exercises graphics (shaders, glass, text) and every provider
@@ -350,6 +408,8 @@ fn self_test(out: &str) -> i32 {
                     preview_lines: &[],
                     preview_meta: "",
                     status: "",
+                    placeholder: "Search or Ask",
+                    stream: Some(view::StreamInfo { text: "self-test output\nline 2", running: true, chat: false }),
                 };
                 view::draw(&p, &f);
                 let end = g.d2d.EndDraw(None, None);
@@ -381,6 +441,15 @@ fn self_test(out: &str) -> i32 {
     engine.add(sp);
     engine.add(files::RecentProvider::new());
     engine.add(files::FilesProvider::new(vec![], 12));
+    engine.add(Arc::new(QuickProvider { quick_keys: Config::default().quick_keys, utc_offset: 7200, notes_path: system::notes_path(), store: store.clone() }));
+    engine.add(Arc::new(ClipboardProvider { store: store.clone() }));
+    engine.add(Arc::new(CommandProvider));
+    engine.add(Arc::new(AiRowProvider));
+    engine.add(Arc::new(live::LiveProvider::new("Sofia".into(), "EUR".into())));
+    let br = browser::BrowserProvider::new();
+    br.load_now();
+    let _ = writeln!(r, "[INFO] browsers: {} bookmarks/history entries", br.count());
+    engine.add(br);
     let cancel = AtomicBool::new(false);
     for (q, expect) in [("notepad", "Notepad"), ("2+2*3", "8"), ("5 km to mi", "3.1"), ("mouse", ""), ("hklm\\software", "HKEY_LOCAL_MACHINE\\software"), ("C:\\Windows\\", "")] {
         let qq = Query::parse(q, Filter::None);
@@ -397,6 +466,73 @@ fn self_test(out: &str) -> i32 {
     check("tab completion", g.as_deref() == Some("tify"), format!("{g:?}"), &mut r);
     let n = import::import_typed_history(&store);
     check("history import", true, format!("{n} typed entries"), &mut r);
+
+    // build 2/3 pieces
+    for (q, expect) in [
+        ("timer 5m", "Start a 5 min timer"),
+        ("remind me in 10 min to stretch", "Remind me"),
+        ("lock", "Lock PC"),
+        ("downloads", "Downloads"),
+        ("command: Get-Date", "Get-Date"),
+        ("ai: hello", "hello"),
+        ("yt cats", "yt: cats"),
+        ("weather sofia", ""),
+        ("100 usd to eur", ""),
+        ("define serendipity", "serendipity"),
+        ("time in tokyo", ""),
+    ] {
+        let qq = Query::parse(q, Filter::None);
+        let t = Instant::now();
+        let mut all = engine.search(&qq, false, &cancel);
+        all.extend(engine.search(&qq, true, &cancel));
+        let res = engine.rank(&qq, all);
+        let top = res.first().map(|x| format!("{} | {}", x.title, x.subtitle)).unwrap_or_default();
+        let pass = res.first().map(|x| expect.is_empty() || x.title.starts_with(expect)).unwrap_or(false);
+        check(&format!("search '{q}'"), pass, format!("{} results in {:?}, top = {top}", res.len(), t.elapsed()), &mut r);
+    }
+    let qq = Query::parse("anything", Filter::Actions);
+    let n_actions = engine.search(&Query::parse("", Filter::Actions), false, &cancel).len();
+    let _ = qq;
+    check("actions list (Ctrl+3)", n_actions > 20, format!("{n_actions} actions"), &mut r);
+
+    let t = Instant::now();
+    let resp = crate::win::http::get("https://api.github.com/repos/OctoPas647/glare", 8000);
+    check("https (WinHTTP)", resp.as_ref().map(|x| x.status == 200).unwrap_or(false), format!("{:?} in {:?}", resp.map(|x| x.status), t.elapsed()), &mut r);
+
+    util::set_clipboard_text("glare self-test clip");
+    clipboard::capture(&store);
+    let clips = store.clips(Some("self-test"), 5);
+    check("clipboard capture", clips.len() == 1, format!("{} clip(s)", clips.len()), &mut r);
+    let qq = Query::parse("", Filter::Clipboard);
+    let res = engine.search(&qq, false, &cancel);
+    check("clipboard list (Ctrl+4)", !res.is_empty(), format!("{} rows", res.len()), &mut r);
+
+    let (tx, rx) = unbounded::<command::Out>();
+    let runner = command::Runner::new();
+    let t = Instant::now();
+    runner.run("Write-Output (6*7); Set-Location $env:TEMP", command::Sink { tx, hwnd: hwnd.0 as isize, gen: 1 });
+    let mut cmd_out = String::new();
+    let mut done = String::new();
+    while t.elapsed() < Duration::from_secs(60) {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(command::Out::Text(_, s)) => cmd_out.push_str(&s),
+            Ok(command::Out::Done(_, s)) => {
+                done = s;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let cwd = runner.cwd.lock().clone();
+    check(
+        "command: PowerShell",
+        cmd_out.contains("42") && cwd.to_lowercase().contains("temp"),
+        format!("{} → {:?}, cwd now {cwd}, {done}, {:?}", command::shell_exe(), cmd_out.trim(), t.elapsed()),
+        &mut r,
+    );
+    let _ = writeln!(r, "[INFO] local AI at default endpoint: {}", if ai::is_up(&Config::default()) { "up" } else { "not running (expected here)" });
+    let _ = writeln!(r, "[INFO] update check: {:?} (this build {})", update::check().map(|u| u.name), update::version());
+    let _ = writeln!(r, "[INFO] notes file: {}", system::notes_path());
     let mut mem = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
     unsafe {
         let _ = windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, std::mem::size_of_val(&mem) as u32);
@@ -472,7 +608,9 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                 }
                 let post = |results: Vec<SearchResult>| {
                     let top = results.first().and_then(|r| r.completion.clone());
-                    let ghost = if q.text.is_empty() || !req.raw.trim_end().ends_with(q.text.as_str()) || req.raw.ends_with(' ') {
+                    let ghost = if q.prefix.is_some() {
+                        if q.text.is_empty() { None } else { complete::complete(req.raw.trim_start(), None, &store) }
+                    } else if q.text.is_empty() || !req.raw.trim_end().ends_with(q.text.as_str()) || req.raw.ends_with(' ') {
                         None
                     } else {
                         complete::complete(&q.text, top.as_deref(), &store)
@@ -593,7 +731,12 @@ impl App {
         if self.visible {
             return;
         }
+        self.browser.refresh_if_stale();
         unsafe {
+            let fg = GetForegroundWindow();
+            if fg != self.hwnd {
+                self.prev_foreground = fg.0 as isize;
+            }
             // monitor under the mouse
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -694,7 +837,7 @@ impl App {
         if let Some(g) = &self.gfx {
             g.set_opacity(self.opacity);
         }
-        let target = if self.results.is_empty() { 0.0 } else { 1.0 };
+        let target = if self.results.is_empty() && self.stream.is_none() { 0.0 } else { 1.0 };
         let step = 0.016 / 0.16;
         if self.panel_anim < target {
             self.panel_anim = (self.panel_anim + step).min(target);
@@ -917,7 +1060,13 @@ impl App {
             preview_image,
             preview_lines: &self.preview_lines,
             preview_meta: &self.preview_meta,
-            status: &self.status,
+            status: if self.status.is_empty() { self.stream.as_ref().map(|s| s.status.as_str()).unwrap_or("") } else { &self.status },
+            placeholder: if self.stream.as_ref().map(|s| s.chat).unwrap_or(false) { "Ask a follow-up…" } else { "Search or Ask" },
+            stream: self.stream.as_ref().filter(|s| s.chat || self.results.get(self.selected).map(|r| r.key == s.key).unwrap_or(false)).map(|s| view::StreamInfo {
+                text: &s.text,
+                running: s.running,
+                chat: s.chat,
+            }),
         };
         unsafe {
             g.d2d.BeginDraw();
@@ -981,6 +1130,8 @@ impl App {
     // ---------------- input ----------------
 
     fn edited(&mut self) {
+        self.pending_confirm = None;
+        self.status.clear();
         self.caret_on = true;
         self.selected = 0;
         self.ghost = None;
@@ -1013,17 +1164,98 @@ impl App {
     }
 
     fn execute(&mut self, ctrl: bool, shift: bool) {
+        // in an AI chat, Enter sends a follow-up
+        if self.stream.as_ref().map(|s| s.chat && !s.running).unwrap_or(false) && !ctrl {
+            let t = self.editor.text();
+            if !t.trim().is_empty() {
+                self.ask_ai(t.trim().trim_start_matches("ai:").trim());
+            }
+            return;
+        }
         let Some(r) = self.results.get(self.selected).cloned() else { return };
+        if r.confirm && self.pending_confirm.as_deref() != Some(r.key.as_str()) {
+            self.pending_confirm = Some(r.key.clone());
+            self.status = format!("Press Enter again to run “{}”", r.title);
+            self.render();
+            return;
+        }
+        self.pending_confirm = None;
+        self.status.clear();
+        let text = self.editor.text();
         match &r.action {
             Action::SetQuery(s) => {
                 self.editor.set(s);
                 self.edited();
                 return;
             }
-            Action::AskAi(_) => return,
+            Action::AskAi(q) => {
+                let q = q.clone();
+                self.ask_ai(&q);
+                return;
+            }
+            Action::RunCommand(cmd) => {
+                self.store.add_history(text.trim(), "command", None, 1.0);
+                if ctrl {
+                    self.runner.run_in_terminal(cmd, shift);
+                    self.hide();
+                } else {
+                    let sink = self.start_stream(&r.key, false);
+                    self.runner.run(cmd, sink);
+                    self.render();
+                }
+                return;
+            }
+            Action::PasteClip(id) => {
+                if let Some(c) = self.store.clip(*id) {
+                    clipboard::restore(&c);
+                    let prev = HWND(self.prev_foreground as _);
+                    self.hide();
+                    if !ctrl {
+                        clipboard::paste_into(prev);
+                    }
+                }
+                return;
+            }
+            Action::Timer { secs, label } => {
+                self.store.add_reminder(crate::search::store::now() + *secs as i64, label);
+                system::notify(self.hwnd, "Timer started", &format!("{label} — I'll tell you when it's done."));
+                self.hide();
+                return;
+            }
+            Action::Remind { due, text } => {
+                self.store.add_reminder(*due, text);
+                system::notify(self.hwnd, "Reminder set", &format!("{} at {}", text, crate::search::quick::fmt_clock(*due, system::local_offset())));
+                self.hide();
+                return;
+            }
+            Action::CancelReminder(id) => {
+                self.store.delete_reminder(*id);
+                self.search();
+                return;
+            }
+            Action::System(id) => {
+                let id = id.clone();
+                self.hide();
+                let hv = self.hwnd.0 as isize;
+                std::thread::spawn(move || match system::run(&id) {
+                    Ok(m) if !m.is_empty() => system::notify(HWND(hv as _), "Glare", &m),
+                    Err(e) => system::notify(HWND(hv as _), "Glare", &e),
+                    _ => {}
+                });
+                return;
+            }
+            Action::Note(t) => {
+                let ok = system::add_note(t);
+                system::notify(self.hwnd, if ok { "Note saved" } else { "Couldn't save the note" }, t);
+                self.hide();
+                return;
+            }
+            Action::InstallUpdate => {
+                self.install_update();
+                return;
+            }
             _ => {}
         }
-        let text = self.editor.text();
         if r.learnable {
             self.store.record_pick(&r.key, &r.title, r.reveal.as_deref().or(r.prewarm.as_deref()), &self.norm);
         }
@@ -1050,12 +1282,112 @@ impl App {
         actions::execute(&r.action, &actions::Mods { ctrl, admin: ctrl && shift }, &self.cfg);
     }
 
+    fn start_stream(&mut self, key: &str, chat: bool) -> command::Sink {
+        self.out_gen += 1;
+        let keep = if chat { self.stream.take().filter(|s| s.chat).map(|s| s.text).unwrap_or_default() } else { String::new() };
+        self.stream = Some(StreamView { key: key.to_string(), text: keep.clone(), status: String::new(), running: true, chat, answer_start: keep.len() });
+        self.start_anim();
+        command::Sink { tx: self.out_tx.clone(), hwnd: self.hwnd.0 as isize, gen: self.out_gen }
+    }
+
+    fn ask_ai(&mut self, q: &str) {
+        if q.trim().is_empty() {
+            return;
+        }
+        self.chat.push(ai::Msg { role: "user", content: q.to_string() });
+        let sink = self.start_stream("ai:ask", true);
+        if let Some(s) = &mut self.stream {
+            if !s.text.is_empty() {
+                s.text.push_str("\n\n");
+            }
+            s.text.push_str(&format!("› {q}\n\n"));
+            s.answer_start = s.text.len();
+        }
+        self.editor.set("");
+        self.ghost = None;
+        ai::CANCEL.store(false, Ordering::Relaxed);
+        let cfg = self.cfg.clone();
+        let history = self.chat.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = ai::chat(&cfg, &history, &sink) {
+                sink.done(format!("⚠ {e}"));
+            }
+        });
+        self.search();
+        self.render();
+    }
+
+    fn on_output(&mut self) {
+        let mut changed = false;
+        while let Ok(o) = self.out_rx.try_recv() {
+            let Some(s) = &mut self.stream else { continue };
+            match o {
+                command::Out::Text(g, t) if g == self.out_gen => {
+                    s.text.push_str(&t);
+                    if s.text.len() > 300_000 {
+                        let cut = s.text.len() - 200_000;
+                        let cut = (cut..s.text.len()).find(|i| s.text.is_char_boundary(*i)).unwrap_or(cut);
+                        s.text.drain(..cut);
+                        s.answer_start = s.answer_start.saturating_sub(cut);
+                    }
+                }
+                command::Out::Status(g, t) if g == self.out_gen => s.status = t,
+                command::Out::Done(g, t) if g == self.out_gen => {
+                    s.running = false;
+                    s.status = t;
+                    if s.chat {
+                        let answer = s.text.get(s.answer_start..).unwrap_or("").trim().to_string();
+                        if !answer.is_empty() {
+                            self.chat.push(ai::Msg { role: "assistant", content: answer });
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            changed = true;
+        }
+        if changed && self.visible {
+            self.render();
+        }
+    }
+
+    fn check_reminders(&mut self) {
+        let now = crate::search::store::now();
+        for (id, due, text) in self.store.reminders() {
+            if due <= now {
+                system::notify(self.hwnd, "⏰ Glare", &text);
+                self.store.delete_reminder(id);
+            }
+        }
+    }
+
+    fn install_update(&mut self) {
+        let Some(u) = self.update.clone() else { return };
+        self.hide();
+        system::notify(self.hwnd, "Updating Glare", &format!("Downloading {}…", u.name));
+        let hv = self.hwnd.0 as isize;
+        std::thread::spawn(move || match update::install(&u) {
+            Ok(()) => unsafe {
+                let _ = PostMessageW(Some(HWND(hv as _)), WM_CLOSE + 0x1000, WPARAM(0), LPARAM(0));
+            },
+            Err(e) => system::notify(HWND(hv as _), "Update failed", &e),
+        });
+    }
+
     fn key_down(&mut self, vk: u16) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => {
-                if !self.editor.is_empty() {
+                if self.stream.as_ref().map(|s| s.running).unwrap_or(false) {
+                    self.runner.stop();
+                    ai::CANCEL.store(true, Ordering::Relaxed);
+                } else if self.stream.is_some() {
+                    self.stream = None;
+                    self.chat.clear();
+                    self.start_anim();
+                    self.render();
+                } else if !self.editor.is_empty() {
                     self.editor.set("");
                     self.edited();
                 } else if self.filter != Filter::None {
@@ -1125,10 +1457,25 @@ impl App {
                             self.search();
                             return true;
                         }
+                        if let Some(id) = r.key.strip_prefix("clip:").and_then(|i| i.parse::<i64>().ok()) {
+                            if let Some(f) = self.store.delete_clip(id) {
+                                let _ = std::fs::remove_file(f);
+                            }
+                            self.search();
+                            return true;
+                        }
                     }
                 }
                 self.editor.delete(ctrl);
                 self.edited();
+            }
+            k if ctrl && k.0 == 'P' as u16 => {
+                // pin / unpin a clipboard item
+                if let Some(id) = self.results.get(self.selected).and_then(|r| r.key.strip_prefix("clip:")).and_then(|i| i.parse::<i64>().ok()) {
+                    let pinned = self.store.clip(id).map(|c| c.pinned).unwrap_or(false);
+                    self.store.pin_clip(id, !pinned);
+                    self.search();
+                }
             }
             k if ctrl && k.0 == 'A' as u16 => {
                 self.editor.select_all();
@@ -1244,6 +1591,12 @@ impl App {
             let _ = AppendMenuW(m, MF_STRING, 3, w!("Reload settings"));
             let _ = AppendMenuW(m, MF_STRING, 4, w!("Re-import Windows history"));
             let _ = AppendMenuW(m, MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, 5, w!("Start with Windows"));
+            let _ = AppendMenuW(m, MF_STRING, 6, w!("Clear clipboard history"));
+            if let Some(u) = &self.update {
+                let _ = AppendMenuW(m, MF_STRING, 7, &HSTRING::from(format!("Install update: {}", u.name)));
+            } else {
+                let _ = AppendMenuW(m, MF_STRING, 8, &HSTRING::from(format!("Check for updates (you have {})", update::version())));
+            }
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(m, MF_STRING, 9, w!("Quit Glare"));
             let mut pt = POINT::default();
@@ -1269,11 +1622,29 @@ impl App {
                     util::message_box(&format!("Imported launch history for {n} apps and {h} new searches."), "Glare");
                 }
                 5 => install::set_autostart(!auto),
+                6 => {
+                    for f in self.store.prune_clips(-1, 0) {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+                7 => self.install_update(),
+                8 => spawn_update_check(self.hwnd, true),
                 9 => PostQuitMessage(0),
                 _ => {}
             }
         }
     }
+}
+
+fn spawn_update_check(hwnd: HWND, manual: bool) {
+    let hv = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let u = update::check();
+        *UPDATE_FOUND.lock() = u;
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_UPDATE, WPARAM(manual as usize), LPARAM(0));
+        }
+    });
 }
 
 fn parse_hotkey(s: &str) -> (HOT_KEY_MODIFIERS, u32) {
@@ -1394,6 +1765,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.on_frame();
             LRESULT(0)
         }
+        WM_CLIPBOARDUPDATE => {
+            clipboard::capture(&a.store);
+            LRESULT(0)
+        }
+        command::WM_APP_OUTPUT => {
+            a.on_output();
+            LRESULT(0)
+        }
+        WM_APP_UPDATE => {
+            let found = UPDATE_FOUND.lock().take();
+            match found {
+                Some(u) => {
+                    system::notify(hwnd, "Glare update available", &format!("{} — click to install, or use the tray menu.", u.name));
+                    a.update = Some(u);
+                }
+                None if wp.0 == 1 => system::notify(hwnd, "Glare", &format!("You're on the newest version ({}).", update::version())),
+                None => {}
+            }
+            LRESULT(0)
+        }
+        m if m == WM_CLOSE + 0x1000 => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
         WM_APP_RELOAD => {
             if a.visible {
                 a.search();
@@ -1403,6 +1798,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_TRAY => {
             match (lp.0 & 0xFFFF) as u32 {
                 WM_LBUTTONUP => a.show(),
+                NIN_BALLOONUSERCLICK => {
+                    if a.update.is_some() {
+                        a.install_update();
+                    }
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => a.tray_menu(),
                 _ => {}
             }
@@ -1418,6 +1818,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_TRIM => {
                     let _ = KillTimer(Some(hwnd), T_TRIM);
                     a.trim();
+                }
+                T_REMIND => a.check_reminders(),
+                T_AI => ai::stop_if_idle(&a.cfg),
+                T_UPDATE => {
+                    let _ = SetTimer(Some(hwnd), T_UPDATE, 24 * 3600 * 1000, None);
+                    spawn_update_check(hwnd, false);
                 }
                 T_STARTUP => {
                     let _ = KillTimer(Some(hwnd), T_STARTUP);

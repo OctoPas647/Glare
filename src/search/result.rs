@@ -4,16 +4,20 @@
 pub enum Category {
     TopHit,
     Answer,
+    Command,
     Suggested,
     Recent,
     Applications,
+    Actions,
     Settings,
+    Clipboard,
     Documents,
     Folders,
     Images,
     Videos,
     Music,
     OtherFiles,
+    Browser,
     History,
     Web,
     Ai,
@@ -24,6 +28,10 @@ impl Category {
         match self {
             Category::TopHit => "Top Hit",
             Category::Answer => "Answer",
+            Category::Command => "PowerShell",
+            Category::Actions => "Actions",
+            Category::Clipboard => "Clipboard",
+            Category::Browser => "Bookmarks & History",
             Category::Suggested => "Suggestions",
             Category::Recent => "Recent",
             Category::Applications => "Applications",
@@ -65,6 +73,23 @@ pub enum Action {
     AskAi(String),
     /// Replace the query text (e.g. history row).
     SetQuery(String),
+    /// Clipboard history item: paste into the app you came from / only copy.
+    PasteClip(i64),
+    CopyClip(i64),
+    /// Start a countdown timer.
+    Timer { secs: u64, label: String },
+    /// Reminder at a unix time.
+    Remind { due: i64, text: String },
+    CancelReminder(i64),
+    /// System control by id: lock, sleep, restart, shutdown, signout, vol_up, vol_down, mute, play, next, prev,
+    /// wifi_on, wifi_off, bt_on, bt_off, dark, light, empty_bin, screenshot
+    System(String),
+    /// Append a line to the notes file.
+    Note(String),
+    /// Run in a fresh PowerShell, output streamed into the panel.
+    RunCommand(String),
+    /// Download and install a newer Glare.
+    InstallUpdate,
     None,
 }
 
@@ -110,6 +135,8 @@ pub struct SearchResult {
     pub prewarm: Option<String>,
     /// Whether picking it should be learned (answers and web rows are not).
     pub learnable: bool,
+    /// Needs a second Enter (restart, shut down, risky PowerShell).
+    pub confirm: bool,
 }
 
 impl SearchResult {
@@ -129,6 +156,7 @@ impl SearchResult {
             preview: Preview::None,
             prewarm: None,
             learnable: true,
+            confirm: false,
         }
     }
     pub fn sub(mut self, s: impl Into<String>) -> Self {
@@ -165,6 +193,10 @@ impl SearchResult {
     }
     pub fn not_learnable(mut self) -> Self {
         self.learnable = false;
+        self
+    }
+    pub fn confirm(mut self) -> Self {
+        self.confirm = true;
         self
     }
 }

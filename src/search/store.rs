@@ -14,6 +14,10 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+pub fn now_millis() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
 fn decayed(count: f64, last: i64, now: i64) -> f64 {
     if last == 0 {
         count
@@ -33,6 +37,16 @@ pub struct Store {
     m: Mutex<Mirrors>,
     /// local UTC offset in seconds, for time-of-day suggestions
     utc_offset: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub id: i64,
+    pub kind: String, // text | files | image
+    pub text: String,
+    pub path: Option<String>,
+    pub ts: i64,
+    pub pinned: bool,
 }
 
 pub struct Launch {
@@ -301,6 +315,89 @@ impl Store {
         let _ = self.db.lock().execute("DELETE FROM history", []);
     }
 
+    // ---------- reminders & timers ----------
+
+    pub fn add_reminder(&self, due: i64, text: &str) -> i64 {
+        let db = self.db.lock();
+        let _ = db.execute("INSERT INTO reminders(due,text) VALUES(?1,?2)", params![due, text]);
+        db.last_insert_rowid()
+    }
+
+    pub fn reminders(&self) -> Vec<(i64, i64, String)> {
+        let db = self.db.lock();
+        let Ok(mut st) = db.prepare("SELECT id,due,text FROM reminders ORDER BY due") else { return vec![] };
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn delete_reminder(&self, id: i64) {
+        let _ = self.db.lock().execute("DELETE FROM reminders WHERE id=?1", [id]);
+    }
+
+    // ---------- clipboard history ----------
+
+    /// Adds a clip unless it equals the newest one; an older identical unpinned clip moves to the top.
+    pub fn add_clip(&self, kind: &str, text: &str, path: Option<&str>) {
+        let db = self.db.lock();
+        let last: Option<String> = db.query_row("SELECT text FROM clips ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).optional().ok().flatten();
+        if last.as_deref() == Some(text) {
+            return;
+        }
+        let _ = db.execute("DELETE FROM clips WHERE text=?1 AND pinned=0 AND kind=?2", params![text, kind]);
+        let _ = db.execute("INSERT INTO clips(kind,text,path,ts) VALUES(?1,?2,?3,?4)", params![kind, text, path, now()]);
+    }
+
+    pub fn clips(&self, filter: Option<&str>, n: usize) -> Vec<Clip> {
+        let db = self.db.lock();
+        let map = |r: &rusqlite::Row| -> rusqlite::Result<Clip> {
+            Ok(Clip { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)?, path: r.get(3)?, ts: r.get(4)?, pinned: r.get::<_, i64>(5)? == 1 })
+        };
+        let cols = "SELECT id,kind,text,path,ts,pinned FROM clips";
+        match filter.filter(|f| !f.trim().is_empty()) {
+            None => {
+                let Ok(mut st) = db.prepare(&format!("{cols} ORDER BY pinned DESC, id DESC LIMIT ?1")) else { return vec![] };
+                st.query_map([n as i64], map).map(|r| r.flatten().collect()).unwrap_or_default()
+            }
+            Some(f) => {
+                let Ok(mut st) = db.prepare(&format!("{cols} WHERE text LIKE ?1 ESCAPE '\\' ORDER BY pinned DESC, id DESC LIMIT ?2")) else { return vec![] };
+                st.query_map(params![format!("%{}%", escape_like(f)), n as i64], map).map(|r| r.flatten().collect()).unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn clip(&self, id: i64) -> Option<Clip> {
+        self.db
+            .lock()
+            .query_row("SELECT id,kind,text,path,ts,pinned FROM clips WHERE id=?1", [id], |r| {
+                Ok(Clip { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)?, path: r.get(3)?, ts: r.get(4)?, pinned: r.get::<_, i64>(5)? == 1 })
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn pin_clip(&self, id: i64, pin: bool) {
+        let _ = self.db.lock().execute("UPDATE clips SET pinned=?1 WHERE id=?2", params![pin as i64, id]);
+    }
+
+    pub fn delete_clip(&self, id: i64) -> Option<String> {
+        let c = self.clip(id);
+        let _ = self.db.lock().execute("DELETE FROM clips WHERE id=?1", [id]);
+        c.and_then(|c| c.path.filter(|_| c.kind == "image"))
+    }
+
+    /// Drop unpinned clips older than `days` or beyond `max`; returns image files to delete.
+    pub fn prune_clips(&self, days: i64, max: i64) -> Vec<String> {
+        let db = self.db.lock();
+        let cutoff = now() - days * 86400;
+        let cond = "pinned=0 AND (ts<?1 OR id NOT IN (SELECT id FROM clips ORDER BY id DESC LIMIT ?2))";
+        let files: Vec<String> = db
+            .prepare(&format!("SELECT path FROM clips WHERE kind='image' AND {cond}"))
+            .and_then(|mut st| st.query_map(params![cutoff, max], |r| r.get::<_, Option<String>>(0)).map(|r| r.flatten().flatten().collect()))
+            .unwrap_or_default();
+        let _ = db.execute(&format!("DELETE FROM clips WHERE {cond}"), params![cutoff, max]);
+        files
+    }
+
     // ---------- meta ----------
 
     pub fn meta(&self, k: &str) -> Option<String> {
@@ -338,5 +435,16 @@ mod tests {
         assert_eq!(s.learned_favorite("s").as_deref(), Some("app:spotify"));
         s.add_history("how to cook rice", "glare", None, 1.0);
         assert_eq!(s.history_completions("how to", 5), vec!["how to cook rice".to_string()]);
+        s.add_clip("text", "hello world", None);
+        s.add_clip("text", "second", None);
+        s.add_clip("text", "hello world", None);
+        let c = s.clips(None, 10);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].text, "hello world");
+        assert_eq!(s.clips(Some("sec"), 10).len(), 1);
+        let id = s.add_reminder(now() + 60, "tea");
+        assert_eq!(s.reminders().len(), 1);
+        s.delete_reminder(id);
+        assert!(s.reminders().is_empty());
     }
 }

@@ -26,6 +26,8 @@ jobs:
 
       - name: Build
         run: cargo build --release
+        env:
+          GLARE_BUILD: ${{ github.run_number }}
 
       - name: Self-test (shaders, glass frame, providers)
         id: selftest
