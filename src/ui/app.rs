@@ -604,12 +604,17 @@ fn self_test(out: &str) -> i32 {
                     let _ = writeln!(r, "[INFO] live capture unavailable here ({e:?}): Glare uses snapshot glass on such PCs");
                 }
             }
-            match Gfx::new(hwnd, wd as u32, hd as u32, 1.0, true) {
+            // its own window: DirectComposition allows one composition target per window
+            let hwnd_sw = create_window();
+            match Gfx::new(hwnd_sw, wd as u32, hd as u32, 1.0, true) {
                 Ok(sw) => {
-                    let end = draw_test_frame(&sw, &fonts, &sample_results(), false);
+                    let end = draw_test_frame(&sw, &fonts, &sample_results(), false).and_then(|_| sw.present());
                     check("software rendering (safe level)", end.is_ok() && sw.software, format!("{end:?}"), &mut r);
                 }
                 Err(e) => check("software rendering (safe level)", false, format!("{e:?}"), &mut r),
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd_sw);
             }
             let st = guard::state();
             let _ = writeln!(r, "[INFO] graphics level on this machine: {} {}", st.level.label(), st.reason);
