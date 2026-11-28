@@ -258,6 +258,11 @@ fn module_of(addr: usize) -> Option<(String, String, usize)> {
     }
 }
 
+/// The address is in Glare's own code (glare.exe), not a DLL.
+pub fn in_glare(addr: usize) -> bool {
+    module_of(addr).map(|(_, _, base)| base == own_base()).unwrap_or(false)
+}
+
 fn own_base() -> usize {
     unsafe { GetModuleHandleW(None).map(|h| h.0 as usize).unwrap_or(0) }
 }

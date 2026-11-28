@@ -218,7 +218,9 @@ fn on_fatal(error: &str, detail: &str, location: Option<&str>, stack: &[usize], 
     let now = crate::search::store::now();
     let mut st = load_file();
     let before = st.level;
-    let lowered = st.record_crash(&stage, format!("{error} {detail}").trim(), build(), now);
+    // only a crash outside Glare's code says something about the GPU/driver/capture
+    let outside_glare = exc.is_some() && !stack.first().map(|a| crash::in_glare(*a)).unwrap_or(false);
+    let lowered = st.record_crash(&stage, format!("{error} {detail}").trim(), outside_glare, build(), now);
     let opts = OPTS.get().copied().unwrap_or_default();
     let restart = opts.restart && st.may_restart(lowered, now);
     if restart {
@@ -277,6 +279,14 @@ fn restart_after_crash(show: bool) {
 /// Returns a message for the user when the level changed since the last run.
 pub fn init() -> Option<String> {
     let mut st = load_file();
+    let epoch = st.epoch;
+    let reset = st.migrate(build());
+    if st.epoch != epoch {
+        save_file(&st);
+    }
+    if reset {
+        log("graphics reset to Full: the old level came from a Glare bug fixed in this version");
+    }
     let left = std::fs::read_to_string(stage_path()).ok().filter(|s| !s.trim().is_empty());
     let left_live = live_path().exists();
     let _ = std::fs::remove_file(stage_path());
@@ -285,7 +295,7 @@ pub fn init() -> Option<String> {
     let stage = left.map(|s| s.trim().to_string()).or_else(|| left_live.then(|| "live:active".to_string()));
     if let Some(stage) = stage {
         let before = st.level;
-        let lowered = st.record_crash(&stage, "the previous run ended without a crash report", build(), crate::search::store::now());
+        let lowered = st.record_crash(&stage, "the previous run ended without a crash report", true, build(), crate::search::store::now());
         save_file(&st);
         log(&format!("previous run ended inside {stage} | graphics: {} -> {}", before.label(), st.level.label()));
         if lowered {

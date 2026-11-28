@@ -47,6 +47,31 @@ jobs:
           foreach ($line in Get-Content selftest.txt) { if ($line -like '`[FAIL`]*') { "::warning title=self-test::$line" } }
           "passed=$(if ($p.ExitCode -eq 0) {'true'} else {'false'})" >> $env:GITHUB_OUTPUT
 
+      - name: Show test (the real app opens the bar, searches, closes, reopens)
+        id: show
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Glare"
+          Remove-Item "$dir\graphics.json", "$dir\stage", "$dir\stage-live" -ErrorAction SilentlyContinue
+          Remove-Item "$dir\crashes" -Recurse -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath target\release\glare.exe -ArgumentList "--showtest" -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); $line = "[FAIL] show test: Glare hung" }
+          else {
+            $ok = Select-String -Path "$dir\glare.log" -Pattern 'showtest: ok' | Select-Object -Last 1
+            $report = Get-ChildItem "$dir\crashes\crash-*.txt" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($p.ExitCode -eq 0 -and $ok -and -not $report) {
+              $line = "[PASS] show test: $($ok.Line -replace '^\[\d+\] ', '')"
+            } else {
+              $fix = if ($report) { (Select-String -Path $report.FullName -Pattern '^(Fix here|Error)').Line -join ' | ' } else { '' }
+              $line = "[FAIL] show test: exit $($p.ExitCode) $fix"
+              if ($report) { Add-Content selftest.txt "`n--- crash report from the show test ---"; Add-Content selftest.txt (Get-Content $report.FullName -Raw) }
+            }
+          }
+          $line
+          Add-Content selftest.txt $line
+          if ($line -like '`[FAIL`]*') { "::warning title=show test::$line" }
+          "ok=$(if ($line -like '`[PASS`]*') {'true'} else {'false'})" >> $env:GITHUB_OUTPUT
+
       - name: Crash recovery test (crash in a graphics stage → logged, steps down, no dialog)
         id: crash
         shell: pwsh
@@ -104,9 +129,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.mm }}.${{ github.run_number }}
-          name: Glare ${{ steps.ver.outputs.mm }}.${{ github.run_number }}${{ (steps.selftest.outputs.passed != 'true' || steps.crash.outputs.ok != 'true') && ' (self-test failed)' || '' }}
-          prerelease: ${{ steps.selftest.outputs.passed != 'true' || steps.crash.outputs.ok != 'true' }}
-          make_latest: ${{ steps.selftest.outputs.passed == 'true' && steps.crash.outputs.ok == 'true' }}
+          name: Glare ${{ steps.ver.outputs.mm }}.${{ github.run_number }}${{ (steps.selftest.outputs.passed != 'true' || steps.show.outputs.ok != 'true' || steps.crash.outputs.ok != 'true') && ' (self-test failed)' || '' }}
+          prerelease: ${{ steps.selftest.outputs.passed != 'true' || steps.show.outputs.ok != 'true' || steps.crash.outputs.ok != 'true' }}
+          make_latest: ${{ steps.selftest.outputs.passed == 'true' && steps.show.outputs.ok == 'true' && steps.crash.outputs.ok == 'true' }}
           body: |
             Automatic build of ${{ github.sha }}.
             Download **Glare.exe** and run it once: it installs itself to `%LOCALAPPDATA%\Programs\Glare` and lives in the tray. Press **Alt+Space**.

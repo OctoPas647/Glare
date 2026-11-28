@@ -94,7 +94,15 @@ impl Snap {
                 let _ = DeleteObject(self.bmp.into());
             }
         }
-        *self = Snap::new();
+        // Reset field by field. `*self = Snap::new()` would drop the old value, which runs
+        // Drop → free → assign → drop … forever: the stack overflow that crashed every first
+        // open of the bar from 0.2 to 0.5.10.
+        self.dc = HDC::default();
+        self.bmp = HBITMAP::default();
+        self.old = HGDIOBJ::default();
+        self.bits = std::ptr::null_mut();
+        self.w = 0;
+        self.h = 0;
     }
 }
 

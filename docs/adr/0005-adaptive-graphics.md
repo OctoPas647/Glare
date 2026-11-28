@@ -51,3 +51,16 @@ GPU driver. That only happens with live capture (Full tier) on a real GPU.
 - A PC that can't run live glass ends up on snapshot glass after one crash instead of Glare being dead.
 - A real fix in a later version doesn't restore Full automatically; the tray item does.
 - glare.log is now the first place to look: every start logs the version, level and hotkey state.
+
+## Update (0.5.11): the real cause
+The first crash report from the owner's PC (ADR 0006) showed the actual crash: a stack overflow in
+`Snap::free` (src/ui/capture.rs). It reset itself with `*self = Snap::new()`, which drops the old
+value and so runs `Drop` → `free` → assign → … forever, on the first open of the bar. It was in
+Glare's own code since 0.2, not in the GPU driver; CI never opened the bar, so it never ran.
+- Fixed by resetting the fields one by one.
+- A crash in Glare's own code no longer lowers the graphics level (only crashes in a driver,
+  Windows graphics, screen capture or an overlay do); levels stored before this fix are reset
+  once (`GRAPHICS_EPOCH`).
+- CI now runs the real app (`--showtest`: open, search, move the selection, close, reopen) and
+  the self-test grabs/resizes/frees the snapshot buffer. Either crashing blocks the release.
+- The multithread protection from 0.4 stays: it is still required for live capture.

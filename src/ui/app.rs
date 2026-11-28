@@ -50,6 +50,9 @@ const T_AI: usize = 6;
 const T_UPDATE: usize = 7;
 /// retry the hotkey while another app holds it
 const T_HOTKEY: usize = 8;
+/// `--showtest`: drives the real app through open → search → close → reopen (CI)
+const T_SHOWTEST: usize = 9;
+static SHOWTEST_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WM_APP_UPDATE: u32 = WM_APP + 8;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const NIN_BALLOONUSERCLICK: u32 = 0x0405;
@@ -257,8 +260,10 @@ pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let selftest = args.iter().find(|a| a.starts_with("--selftest")).cloned();
     let crashtest = args.iter().any(|a| a == "--crashtest");
+    let showtest = args.iter().any(|a| a == "--showtest");
+    let testing = selftest.is_some() || crashtest || showtest;
     // crash log + graphics step-down + self-restart (see ui::guard)
-    guard::install(guard::Opts { restart: selftest.is_none() && !crashtest, quiet: selftest.is_some() || crashtest });
+    guard::install(guard::Opts { restart: !testing, quiet: testing });
     if crashtest {
         guard::crash_test();
     }
@@ -278,7 +283,7 @@ pub fn run() {
     // a new Glare.exe (Downloads, a manual update) replaces the one running in the tray, then
     // starts the installed copy. Done before taking the single-instance lock, so the installed
     // copy never finds the lock still held by this process.
-    if install::needs_install() {
+    if install::needs_install() && !showtest {
         quit_running_glare();
         let pass: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with("--recovered")).collect();
         if install::install_and_launch(&pass.join(" ")) {
@@ -476,6 +481,12 @@ pub fn run() {
     if show_now || (!background && recovered.is_none()) {
         a.show();
     }
+    if showtest {
+        log("showtest: started");
+        unsafe {
+            SetTimer(Some(hwnd), T_SHOWTEST, 700, None);
+        }
+    }
     if !a.hotkey_ok {
         // non-blocking: the old message box stopped Glare until you clicked OK
         system::notify(hwnd, "Glare is in the tray", &a.hotkey_message());
@@ -631,6 +642,15 @@ fn self_test(out: &str) -> i32 {
             }
             let st = guard::state();
             let _ = writeln!(r, "[INFO] graphics level on this machine: {} {}", st.level.label(), st.reason);
+
+            // the snapshot of what's behind the bar: grab, grab at a new size, free (0.2–0.5.10
+            // overflowed the stack here on the first open)
+            let mut snap = capture::Snap::new();
+            let a1 = snap.grab(0, 0, 640, 200).is_some();
+            let a2 = snap.grab(10, 10, 800, 320).is_some();
+            let a3 = snap.grab(10, 10, 800, 320).is_some();
+            drop(snap);
+            check("snapshot buffer (grab, resize, reuse, free)", a1 && a2 && a3, format!("{a1} {a2} {a3}"), &mut r);
 
             // a bug in one part is contained: report written, Glare keeps running
             let caught: Option<u32> = crate::catch::guarded("self-test", || panic!("contained panic (self-test)"));
@@ -1285,6 +1305,46 @@ impl App {
             }
         }
         log(&format!("hotkey {} is taken{}", self.cfg.hotkey, if self.hotkey_fallback { format!(", using {} until it's free", self.cfg.fallback_hotkey) } else { String::new() }));
+    }
+
+    /// `--showtest`: the real app, the way a person uses it. Each step runs on the UI thread like
+    /// real input; a crash anywhere ends the process with a crash report and CI fails.
+    fn showtest_step(&mut self) {
+        let step = SHOWTEST_STEP.fetch_add(1, Ordering::AcqRel);
+        log(&format!("showtest: step {step}"));
+        match step {
+            0 => {
+                if !self.visible {
+                    self.show();
+                }
+            }
+            1 => {
+                self.editor.set("notepad");
+                self.edited();
+            }
+            2 => {
+                self.move_sel(1);
+                self.render();
+            }
+            3 => {
+                self.editor.set("2+2*3");
+                self.edited();
+            }
+            4 => self.finish_hide(),
+            5 => self.show(), // reopen: snapshot buffer reused
+            6 => {
+                self.editor.set("settings");
+                self.edited();
+            }
+            7 => self.finish_hide(),
+            _ => {
+                log(&format!("showtest: ok (graphics {}, tier {:?}, {} results last search)", self.level.label(), self.tier, self.results.len()));
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_SHOWTEST);
+                    PostQuitMessage(0);
+                }
+            }
+        }
     }
 
     /// A notification that opens `path` when clicked.
@@ -3095,6 +3155,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 T_REMIND => a.check_reminders(),
                 T_AI => ai::stop_if_idle(&a.cfg),
                 T_HOTKEY => a.retry_hotkey(),
+                T_SHOWTEST => a.showtest_step(),
                 T_UPDATE => {
                     let _ = SetTimer(Some(hwnd), T_UPDATE, 24 * 3600 * 1000, None);
                     spawn_update_check(hwnd, false);

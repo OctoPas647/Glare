@@ -107,6 +107,7 @@ Tracked in the grilling session; each answer becomes a row above or an ADR in `d
 
 - **Version A (0.2)** — items 1–7: bar-only open, single-column List, selection echo, crisp icons + Peek, new calculator, Spotlight animations, performance tiers + flat memory.
 - **Version B (0.3)** — item 8: OpenRouter, Everything, WizTree, uninstall + Geek, Ctrl+K actions, Windows services/devices/system info/terminal.
+- **0.5.11 — the startup crash, found by the first crash report**: `Snap::free` recursed through `Drop` and overflowed the stack on every first open (since 0.2). Fixed; Glare bugs no longer lower the graphics level; CI runs the real app (`--showtest`).
 - **0.5 — crash reports** (ADR 0006): a report per crash naming the function + source line, module, GPU/driver, stacks; symbol table appended to Glare.exe; panics in one part are contained (report + keep running).
 - **0.4 — adaptive & crash-proof** (ADR 0005): fixes the startup crash on fast GPUs (0.3.7 died on the first open in Full tier), crash log + automatic graphics step-down + self-restart, hotkey takeover, install handoff, CI tests Full tier + live capture and crash recovery.
 

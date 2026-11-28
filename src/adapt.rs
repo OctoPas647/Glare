@@ -58,6 +58,11 @@ pub fn is_graphics_stage(stage: &str) -> bool {
     ["gfx", "show", "draw", "live", "present"].iter().any(|p| stage.starts_with(p))
 }
 
+/// Bumped when levels stored by older versions can't be trusted. 1: 0.2–0.5.10 crashed on every
+/// first open with a bug in Glare's own snapshot code (not the GPU), and 0.4–0.5.10 stepped the
+/// graphics down for it, so those levels are reset once.
+pub const GRAPHICS_EPOCH: u32 = 1;
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct GraphicsState {
@@ -74,6 +79,8 @@ pub struct GraphicsState {
     /// Newest crash report (full path), and whether the user has been told about it yet
     pub last_report: String,
     pub unseen_report: bool,
+    /// `GRAPHICS_EPOCH` this state was last checked against
+    pub epoch: u32,
 }
 
 /// Minimum time between two automatic restarts when a crash did not lower the level
@@ -82,10 +89,13 @@ pub const RESTART_COOLDOWN_SECS: i64 = 300;
 
 impl GraphicsState {
     /// Record a crash in `stage`. Returns true when the level went down.
-    pub fn record_crash(&mut self, stage: &str, detail: &str, build: u32, now: i64) -> bool {
+    /// `outside_glare`: the crash happened in another module (GPU driver, Windows graphics,
+    /// screen capture, an overlay) or is unknown. A crash in Glare's own code is a Glare bug,
+    /// not a sign the PC can't run the graphics, so it never lowers the level.
+    pub fn record_crash(&mut self, stage: &str, detail: &str, outside_glare: bool, build: u32, now: i64) -> bool {
         self.crashes += 1;
         self.last_crash = now;
-        if !is_graphics_stage(stage) {
+        if !is_graphics_stage(stage) || !outside_glare {
             return false;
         }
         let next = self.level.lower();
@@ -116,6 +126,17 @@ impl GraphicsState {
         lowered || now - self.last_restart > RESTART_COOLDOWN_SECS
     }
 
+    /// Levels from before `GRAPHICS_EPOCH` are reset once. Returns true when it reset.
+    pub fn migrate(&mut self, build: u32) -> bool {
+        if self.epoch >= GRAPHICS_EPOCH {
+            return false;
+        }
+        self.epoch = GRAPHICS_EPOCH;
+        let changed = self.level != Level::Full;
+        self.reset(build);
+        changed
+    }
+
     pub fn reset(&mut self, build: u32) {
         self.level = Level::Full;
         self.reason.clear();
@@ -138,14 +159,14 @@ mod tests {
     #[test]
     fn steps_down_one_level_per_graphics_crash() {
         let mut s = GraphicsState::default();
-        assert!(s.record_crash("draw:full", "0xC0000005 in nvwgf2umx.dll", 7, 100));
+        assert!(s.record_crash("draw:full", "0xC0000005 in nvwgf2umx.dll", true, 7, 100));
         assert_eq!(s.level, Level::Snapshot);
-        assert!(s.record_crash("show", "", 7, 200));
+        assert!(s.record_crash("show", "", true, 7, 200));
         assert_eq!(s.level, Level::Lite);
-        assert!(s.record_crash("live:frame", "", 7, 300));
+        assert!(s.record_crash("live:frame", "", true, 7, 300));
         assert_eq!(s.level, Level::Software);
         // bottom: stays, reports no progress
-        assert!(!s.record_crash("draw:lite", "", 7, 400));
+        assert!(!s.record_crash("draw:lite", "", true, 7, 400));
         assert_eq!(s.level, Level::Software);
         assert_eq!(s.crashes, 4);
     }
@@ -153,8 +174,8 @@ mod tests {
     #[test]
     fn non_graphics_crash_keeps_level() {
         let mut s = GraphicsState::default();
-        assert!(!s.record_crash("search", "panic", 1, 10));
-        assert!(!s.record_crash("", "panic", 1, 10));
+        assert!(!s.record_crash("search", "panic", true, 1, 10));
+        assert!(!s.record_crash("", "panic", true, 1, 10));
         assert_eq!(s.level, Level::Full);
         assert_eq!(s.crashes, 2);
     }
@@ -162,12 +183,12 @@ mod tests {
     #[test]
     fn restart_never_loops() {
         let mut s = GraphicsState::default();
-        let lowered = s.record_crash("draw:full", "", 1, 1000);
+        let lowered = s.record_crash("draw:full", "", true, 1, 1000);
         assert!(s.may_restart(lowered, 1000));
         s.last_restart = 1000;
         // at the bottom a repeating crash can't restart again within the cooldown
         s.level = Level::Software;
-        let lowered = s.record_crash("draw:lite", "", 1, 1010);
+        let lowered = s.record_crash("draw:lite", "", true, 1, 1010);
         assert!(!lowered);
         assert!(!s.may_restart(lowered, 1010));
         assert!(s.may_restart(false, 1000 + RESTART_COOLDOWN_SECS + 1));
@@ -184,12 +205,36 @@ mod tests {
     #[test]
     fn json_roundtrip_and_bad_input() {
         let mut s = GraphicsState::default();
-        s.record_crash("live:start", "x", 3, 5);
+        s.record_crash("live:start", "x", true, 3, 5);
         let back = GraphicsState::from_json(&s.to_json());
         assert_eq!(back, s);
         assert!(s.to_json().contains("\"snapshot\""));
         assert_eq!(GraphicsState::from_json("not json"), GraphicsState::default());
         assert_eq!(GraphicsState::from_json("{\"level\":\"lite\"}").level, Level::Lite);
+    }
+
+    #[test]
+    fn glare_bugs_never_lower_the_level() {
+        let mut s = GraphicsState::default();
+        // stack overflow in Glare's own snapshot code while opening: a bug, not the GPU
+        assert!(!s.record_crash("show", "exception 0xC00000FD (stack overflow)", false, 10, 1));
+        assert!(!s.record_crash("draw:full", "panic: index out of bounds", false, 10, 2));
+        assert_eq!(s.level, Level::Full);
+        assert_eq!(s.crashes, 2);
+    }
+
+    #[test]
+    fn old_levels_reset_once() {
+        // 0.5.10 on the owner's PC: stepped down to Software by the snapshot bug
+        let mut s = GraphicsState::from_json("{\"level\":\"software\",\"reason\":\"crash in show\"}");
+        assert_eq!(s.epoch, 0);
+        assert!(s.migrate(11));
+        assert_eq!(s.level, Level::Full);
+        assert_eq!(s.epoch, GRAPHICS_EPOCH);
+        // a later real driver crash is kept
+        s.record_crash("draw:full", "", true, 11, 5);
+        assert!(!s.migrate(12));
+        assert_eq!(s.level, Level::Snapshot);
     }
 
     #[test]
