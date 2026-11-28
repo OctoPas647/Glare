@@ -1,7 +1,8 @@
 # Glare
 
 A liquid-glass, Spotlight-style launcher for Windows 11, written in Rust and drawn natively with
-Direct3D 11 + DirectComposition + DirectWrite. Press **Alt+Space**.
+Direct3D 11 + DirectComposition + DirectWrite. Press **Alt+Space**: a glass bar pops up, and results
+grow underneath it in a single list as you type, just like Spotlight on macOS.
 
 ## Install
 
@@ -17,7 +18,10 @@ It copies itself to `%LOCALAPPDATA%\Programs\Glare`, adds a Start menu entry and
 | Registry | `HKLM\Software\Microsoft` opens Registry Editor at that key |
 | Files & folders | names **and contents**, from the Windows Search index; `docs:`, `pics:`, `music:`, `videos:`, `folders:` |
 | Paths | `C:\Users\`, `%appdata%`, `~\Downloads` list what's inside |
-| Calculator | `2^10`, `80 + 15%`, `15% of 80`, `sqrt(2)`, `sin(30°)`, `0xff to bin` |
+| Calculator | `2x2`, `5 times 3`, `what is 12*4`, `√16`, `3²`, `half of 80`, `20% off 50`, `80 + 15%`, `sin(30°)`, `0xff to bin` — the answer appears in the bar as you type (`= 4`) |
+| Exact numbers | `2^100`, `25!`, `1/3 + 1/6` (→ 0.5), `1/7` (shows the fraction too), `gcd(12, 18)` |
+| Equations | `2x+3=7` → x = 2, `x^2=9` → x = ±3, `x^2-2x-1=0` → 1 ± √2, `sin(x)=0.5`, `2+2=5` → False |
+| Dates & times | `days until christmas`, `days until 25 dec`, `how long until 18:00`, `days since 1 jan`, `now + 90 min`, `18:30 - 9:15`, `3 weeks from friday`, `2 days ago`, `what day is 25.12.2027`, `week number` |
 | Units | `5 km to mi`, `100f in c`, `2 cups in ml`, `1.5 gb to mb`, `60 mph` |
 | History | your Glare searches plus File Explorer search, Win+R and address-bar history |
 
@@ -27,11 +31,14 @@ Typed in the wrong keyboard layout? `ызщешан` still finds Spotify.
 
 | Key | Does |
 |-----|------|
-| Enter | open / run |
-| Ctrl+Enter | show in Explorer |
+| Enter | open / run (on an answer: copy it) |
+| Ctrl+Enter | show in Explorer (on an answer: open it in Windows Calculator) |
+| Ctrl+Shift+Enter on an answer | graph it in Desmos (copied, paste with Ctrl+V) |
+| Shift+Space / Ctrl+Y | Peek: big preview of the selection (QuickLook if you have it) |
+| ↑ on an empty bar | bring back your last search |
 | Ctrl+Shift+Enter | run as administrator |
-| Tab / → | accept the grey completion (all / next word) |
-| ↑ ↓, PgUp PgDn | move |
+| Tab / → | accept the grey completion (all / next word), or take the selected name into the box |
+| ↑ ↓, PgUp PgDn | move — the bar shows the selected name + its kind, like macOS |
 | Ctrl+1…4 | Applications / Files / Actions / Clipboard |
 | Ctrl+C | copy the result (path, answer) |
 | Shift+Delete | forget a history entry |
@@ -41,15 +48,24 @@ Typed in the wrong keyboard layout? `ызщешан` still finds Spotify.
 ## It learns
 
 Glare remembers which result you pick for which letters (so `s` becomes Spotify for you), how often and
-at what time of day you open apps (suggestions when the box is empty), and imports Windows' own launch
-counts on first run. Likely picks are **prewarmed** into the file cache so they open faster — this uses
+at what time of day you open apps, and imports Windows' own launch counts on first run. It uses this to
+rank results — the bar itself always opens empty, without suggestions. Likely picks are **prewarmed** into the file cache so they open faster — this uses
 standby memory only. Everything stays in `%LOCALAPPDATA%\Glare\glare.db`; nothing you type leaves the PC
 unless you pick "Search the web".
+
+## Fast on any PC
+
+Glare measures the PC once at start. On a strong PC the glass refracts a live view of what's behind it;
+on a weak one (no GPU, ≤ 4 GB RAM, dual-core — think 3rd-gen i3 with 2 GB) the backdrop is frozen when
+Glare opens and the blur is cheaper, so typing and animations stay smooth. Memory is allocated once and
+reused, so it stays flat while you use Glare (the self-test checks this on every build). Force a tier with
+`"performance": "full"` or `"lite"` in settings. Turning off Windows' *Animation effects* turns off Glare's
+animations too.
 
 ## Settings
 
 `%APPDATA%\Glare\settings.json` (tray → Settings file, or Ctrl+,): hotkey, `glass_tint` (0 = ultra-clear,
-1 = fully tinted), `refraction`, `blur`, `show_borders`, `live_backdrop`, excluded paths, and more.
+1 = fully tinted), `refraction`, `blur`, `show_borders`, `live_backdrop`, `performance`, excluded paths, and more.
 
 ## Actions, clipboard, PowerShell, AI (builds 2–3)
 

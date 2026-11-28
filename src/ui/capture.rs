@@ -17,18 +17,32 @@ use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// BGRA pixels of a screen rectangle (physical pixels).
-pub fn snapshot(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
-    unsafe {
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(mem, bmp.into());
-        let ok = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok();
-        SelectObject(mem, old);
-        let mut out = None;
-        if ok {
-            let mut bi = BITMAPINFO {
+/// Grabs what's behind the window into one DIB section that is allocated once and reused, so
+/// opening Glare never allocates a screen-sized buffer (no memory spike).
+pub struct Snap {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Snap {
+    pub fn new() -> Snap {
+        Snap { dc: HDC::default(), bmp: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), w: 0, h: 0 }
+    }
+
+    fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if self.w == w && self.h == h && !self.bits.is_null() {
+            return true;
+        }
+        self.free();
+        unsafe {
+            let screen = GetDC(None);
+            self.dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let bi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: w,
@@ -39,15 +53,54 @@ pub fn snapshot(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
                 },
                 ..Default::default()
             };
-            let mut data = vec![0u8; (w * h * 4) as usize];
-            if GetDIBits(mem, bmp, 0, h as u32, Some(data.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS) != 0 {
-                out = Some(data);
+            let mut bits = std::ptr::null_mut();
+            match CreateDIBSection(Some(self.dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) if !bits.is_null() => {
+                    self.bmp = b;
+                    self.bits = bits as *mut u8;
+                    self.old = SelectObject(self.dc, b.into());
+                    self.w = w;
+                    self.h = h;
+                    true
+                }
+                _ => false,
             }
         }
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        out
+    }
+
+    /// BGRA pixels (top-down) of a screen rectangle in physical pixels.
+    pub fn grab(&mut self, x: i32, y: i32, w: i32, h: i32) -> Option<&[u8]> {
+        if !self.ensure(w, h) {
+            return None;
+        }
+        unsafe {
+            let screen = GetDC(None);
+            let ok = BitBlt(self.dc, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok();
+            ReleaseDC(None, screen);
+            let _ = GdiFlush();
+            ok.then(|| std::slice::from_raw_parts(self.bits, (w * h * 4) as usize))
+        }
+    }
+
+    fn free(&mut self) {
+        unsafe {
+            if !self.dc.is_invalid() {
+                if !self.old.is_invalid() {
+                    SelectObject(self.dc, self.old);
+                }
+                let _ = DeleteDC(self.dc);
+            }
+            if !self.bmp.is_invalid() {
+                let _ = DeleteObject(self.bmp.into());
+            }
+        }
+        *self = Snap::new();
+    }
+}
+
+impl Drop for Snap {
+    fn drop(&mut self) {
+        self.free();
     }
 }
 
@@ -67,7 +120,7 @@ impl Live {
             let item: GraphicsCaptureItem = interop.CreateForMonitor(monitor)?;
             let insp = CreateDirect3D11DeviceFromDXGIDevice(dxgi)?;
             let device: IDirect3DDevice = insp.cast()?;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item.Size()?)?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, item.Size()?)?;
             let session = pool.CreateCaptureSession(&item)?;
             let _ = session.SetIsCursorCaptureEnabled(false);
             let _ = session.SetIsBorderRequired(false); // Windows 11: no yellow capture border

@@ -3,6 +3,7 @@
 
 use super::capture::{self, Live, WM_APP_FRAME};
 use super::editor::Editor;
+use super::anim::{ease_out, Spring};
 use super::gfx::{GlassConsts, Gfx};
 use super::view::{self, Fonts, Frame, HitMap, Line, Painter, Theme};
 use crate::config::{self, Config};
@@ -88,6 +89,8 @@ struct SearchResp {
     gen: u64,
     results: Vec<SearchResult>,
     ghost: Option<String>,
+    /// "= 4" shown right after the query
+    inline: Option<String>,
     norm: String,
 }
 
@@ -105,6 +108,21 @@ struct IconResp {
 
 // ------------------------------------------------------------------ state
 
+/// Performance tier (ADR 0003).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tier {
+    Full,
+    Lite,
+}
+
+/// The big preview card (when QuickLook isn't installed).
+struct Peek {
+    key: String,
+    meta: String,
+    lines: Vec<String>,
+    image_key: Option<String>,
+}
+
 struct App {
     hwnd: HWND,
     cfg: Config,
@@ -113,17 +131,25 @@ struct App {
     gfx: Option<Gfx>,
     fonts: Option<Fonts>,
     theme: Theme,
+    tier: Tier,
+    /// Windows' "Animation effects" is on
+    motion: bool,
 
     editor: Editor,
     ghost: Option<String>,
+    inline: Option<String>,
     filter: Filter,
     results: Vec<SearchResult>,
     lines: Vec<Line>,
     selected: usize,
     hover: Option<usize>,
-    scroll: f32,
     text_scroll: f32,
     norm: String,
+    last_query: String,
+    /// the user moved through the List (arrow keys / click): the bar echoes the selection
+    navigated: bool,
+    echo: Option<view::Echo>,
+    echo_prev: Option<view::Echo>,
 
     gen: u64,
     cancel: Arc<AtomicBool>,
@@ -133,26 +159,40 @@ struct App {
     icon_rx: Receiver<IconResp>,
 
     visible: bool,
+    closing: Option<Instant>,
     opened_at: Instant,
-    opacity: f32,
-    panel_anim: f32,
     anim_running: bool,
+    last_tick: Instant,
+    last_visual: (f32, f32),
     caret_on: bool,
+    // springs
+    open_s: Spring,
+    panel: Spring,
+    sel_y: Spring,
+    sel_h: Spring,
+    scroll: Spring,
+    chips: Spring,
+    echo_t: Spring,
+    content: Spring,
+    row_born: HashMap<String, Instant>,
+    row_anim: Vec<f32>,
 
     icons: HashMap<String, Option<ID2D1Bitmap1>>,
     icon_pending: HashSet<String>,
-    preview_for: String,
-    preview_image_key: Option<String>,
-    preview_lines: Vec<String>,
-    preview_meta: String,
+    peek: Option<Peek>,
+    quicklook: Option<String>,
     status: String,
 
     hit: HitMap,
     live: Option<Live>,
+    snap: capture::Snap,
     win: RECT,
     scale: f32,
     region_h: i32,
     hotkey_ok: bool,
+    mouse_in_bar: bool,
+    tracking_mouse: bool,
+    swallow_space: bool,
 
     runner: Arc<command::Runner>,
     out_tx: Sender<command::Out>,
@@ -241,11 +281,12 @@ pub fn run() {
     let (icon_resp_tx, icon_rx) = unbounded::<IconResp>();
     spawn_icon_worker(icon_req_rx, icon_resp_tx, hwnd);
 
-    let scale = 1.0;
+    let scale = primary_scale();
     let theme = read_theme();
     let (out_tx, out_rx) = unbounded::<command::Out>();
     clipboard::start_listening(hwnd);
     clipboard::prune(&store);
+    let motion = super::anim::system_animations_on();
     let mut a = Box::new(App {
         hwnd,
         cfg,
@@ -254,16 +295,22 @@ pub fn run() {
         gfx: None,
         fonts: None,
         theme,
+        tier: Tier::Full,
+        motion,
         editor: Editor::default(),
         ghost: None,
+        inline: None,
         filter: Filter::None,
         results: Vec::new(),
         lines: Vec::new(),
         selected: 0,
         hover: None,
-        scroll: 0.0,
         text_scroll: 0.0,
         norm: String::new(),
+        last_query: String::new(),
+        navigated: false,
+        echo: None,
+        echo_prev: None,
         gen: 0,
         cancel: Arc::new(AtomicBool::new(false)),
         req_tx,
@@ -271,24 +318,38 @@ pub fn run() {
         icon_tx,
         icon_rx,
         visible: false,
+        closing: None,
         opened_at: Instant::now(),
-        opacity: 0.0,
-        panel_anim: 0.0,
         anim_running: false,
+        last_tick: Instant::now(),
+        last_visual: (-1.0, -1.0),
         caret_on: true,
+        // Apple-like springs: response (s), damping ratio
+        open_s: Spring::new(1.0, 0.36, 0.68),
+        panel: Spring::new(0.0, 0.34, 0.86),
+        sel_y: Spring::new(0.0, 0.22, 0.88),
+        sel_h: Spring::new(0.0, 0.22, 0.9),
+        scroll: Spring::new(0.0, 0.28, 1.0),
+        chips: Spring::new(0.0, 0.24, 1.0),
+        echo_t: Spring::new(1.0, 0.2, 1.0),
+        content: Spring::new(1.0, 0.22, 1.0),
+        row_born: HashMap::new(),
+        row_anim: Vec::new(),
         icons: HashMap::new(),
         icon_pending: HashSet::new(),
-        preview_for: String::new(),
-        preview_image_key: None,
-        preview_lines: Vec::new(),
-        preview_meta: String::new(),
+        peek: None,
+        quicklook: find_quicklook(),
         status: String::new(),
         hit: HitMap { rows: vec![], chips: vec![] },
         live: None,
+        snap: capture::Snap::new(),
         win: RECT::default(),
         scale,
         region_h: -1,
         hotkey_ok: false,
+        mouse_in_bar: false,
+        tracking_mouse: false,
+        swallow_space: false,
         runner: command::Runner::new(),
         out_tx,
         out_rx,
@@ -305,6 +366,8 @@ pub fn run() {
     let a = app().unwrap();
     a.register_hotkey();
     add_tray_icon(hwnd);
+    // graphics are created once, up front, and reused: memory stays flat while you use Glare
+    a.init_graphics();
 
     // background: app list, then imports of Windows' own history
     let hwnd_val = hwnd.0 as isize;
@@ -371,51 +434,29 @@ fn self_test(out: &str) -> i32 {
     let hwnd = create_window();
     let (wd, hd) = view::window_size_dip();
     let t = Instant::now();
+    let mut gfx_fonts: Option<(Gfx, Fonts)> = None;
     match Gfx::new(hwnd, wd as u32, hd as u32, 1.0) {
-        Ok(g) => {
-            check("graphics", true, format!("device + shaders in {:?}", t.elapsed()), &mut r);
+        Ok(mut g) => {
+            check("graphics", true, format!("device + shaders in {:?}{}", t.elapsed(), if g.software { " (WARP, no GPU)" } else { "" }), &mut r);
             let px = vec![128u8; (g.width * g.height * 4) as usize];
             g.upload_backdrop(&px, g.width, g.height);
             g.blur_backdrop(1.3);
-            let mut k = GlassConsts::default();
-            let b = view::bar_rect();
-            k.bar = [b.left, b.top, b.right - b.left, b.bottom - b.top];
-            k.radii = [29.0, 26.0, 1.0, 1.0];
-            k.params = [26.0, 22.0, 0.7, 0.6];
-            k.params2 = [g.width as f32, g.height as f32, 0.0, 1.0];
-            k.params3 = [0.3, 26.0, 1.25, 1.0];
-            g.draw_glass(&k);
+            let k = test_glass(&g, true);
+            let ms = g.bench_glass(&k);
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+            let ram = total_ram_gb();
+            let lite = g.software || ms > 6.0 || ram <= 4.1 || threads <= 2;
+            let _ = writeln!(r, "[INFO] tier: {} (glass pass {ms:.2} ms, {}, {ram:.1} GB RAM, {threads} threads)", if lite { "Lite" } else { "Full" }, if g.software { "software" } else { "GPU" });
             let fonts = Fonts::new(&g.dwrite);
-            unsafe {
-                g.d2d.BeginDraw();
-                let p = Painter::new(&g.d2d, &g.dwrite, &fonts, Theme::new(true, (0.0, 0.47, 0.84)));
-                let ed = Editor::default();
-                let icons = HashMap::new();
-                let f = Frame {
-                    editor: &ed,
-                    ghost: None,
-                    caret_on: true,
-                    filter: Filter::None,
-                    results: &[],
-                    lines: &[],
-                    selected: 0,
-                    hover: None,
-                    scroll: 0.0,
-                    panel_h: 0.0,
-                    text_scroll: 0.0,
-                    icons: &icons,
-                    preview_image: None,
-                    preview_lines: &[],
-                    preview_meta: "",
-                    status: "",
-                    placeholder: "Search or Ask",
-                    stream: Some(view::StreamInfo { text: "self-test output\nline 2", running: true, chat: false }),
-                };
-                view::draw(&p, &f);
-                let end = g.d2d.EndDraw(None, None);
-                check("direct2d frame", end.is_ok(), format!("{end:?}"), &mut r);
-            }
+            let end = draw_test_frame(&g, &fonts, &sample_results(), true);
+            check("direct2d frame (list)", end.is_ok(), format!("{end:?}"), &mut r);
+            g.set_lite(true);
+            g.blur_backdrop(1.3);
+            let end = draw_test_frame(&g, &fonts, &sample_results(), false);
+            check("lite tier frame", end.is_ok(), format!("{end:?}"), &mut r);
+            g.set_lite(false);
             g.present();
+            gfx_fonts = Some((g, fonts));
         }
         // build machines have no desktop/GPU: report, don't fail (shaders are checked above)
         Err(e) => {
@@ -533,6 +574,33 @@ fn self_test(out: &str) -> i32 {
     let _ = writeln!(r, "[INFO] local AI at default endpoint: {}", if ai::is_up(&Config::default()) { "up" } else { "not running (expected here)" });
     let _ = writeln!(r, "[INFO] update check: {:?} (this build {})", update::check().map(|u| u.name), update::version());
     let _ = writeln!(r, "[INFO] notes file: {}", system::notes_path());
+
+    // flat memory: 50 rounds of searching + drawing must not grow the working set
+    let queries = ["spo", "2x2", "notepad", "days until christmas", "mouse", "x^2=9", "c:\\windows\\", "20% off 50"];
+    let mut samples = Vec::new();
+    for round in 0..50 {
+        for q in queries {
+            let qq = Query::parse(q, Filter::None);
+            let mut all = engine.search(&qq, false, &cancel);
+            if round % 10 == 0 {
+                all.extend(engine.search(&qq, true, &cancel));
+            }
+            let res = engine.rank(&qq, all);
+            if let Some((g, f)) = &gfx_fonts {
+                let _ = draw_test_frame(g, f, &res, round % 2 == 0);
+                g.present();
+            }
+        }
+        samples.push(working_set_mb());
+    }
+    let (first, last) = (samples[1], *samples.last().unwrap());
+    let peak = samples.iter().cloned().fold(0.0f64, f64::max);
+    let drift = last - first;
+    let _ = writeln!(
+        r,
+        "[{}] memory over 50 search+draw rounds: {first:.1} MB -> {last:.1} MB (peak {peak:.1} MB, drift {drift:+.1} MB)",
+        if drift < 6.0 { "PASS" } else { "WARN" }
+    );
     let mut mem = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
     unsafe {
         let _ = windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, std::mem::size_of_val(&mem) as u32);
@@ -543,6 +611,85 @@ fn self_test(out: &str) -> i32 {
         0
     } else {
         1
+    }
+}
+
+fn working_set_mb() -> f64 {
+    let mut mem = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, std::mem::size_of_val(&mem) as u32);
+    }
+    mem.WorkingSetSize as f64 / 1_048_576.0
+}
+
+fn test_glass(g: &Gfx, full: bool) -> GlassConsts {
+    let mut k = GlassConsts::default();
+    let b = view::bar_rect();
+    let p = view::panel_rect(300.0);
+    k.bar = [b.left, b.top, b.right - b.left, b.bottom - b.top];
+    k.panel = [p.left, p.top, p.right - p.left, 300.0];
+    k.radii = [28.0, 24.0, 1.0, 1.0];
+    k.params = [26.0, 22.0, 0.7, 0.6];
+    k.params2 = [g.width as f32, g.height as f32, 0.0, 1.0];
+    k.params3 = [0.3, 26.0, 1.25, 1.0];
+    k.quality = [if full { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+    k
+}
+
+fn sample_results() -> Vec<SearchResult> {
+    let mut v = vec![
+        SearchResult::new("calc:2x2", "4", Category::Answer).sub("2 × 2").icon(Icon::Glyph('\u{E8EF}')),
+        SearchResult::new("app:notepad", "Notepad", Category::TopHit).sub("Application").icon(Icon::Glyph('\u{E7C3}')),
+        SearchResult::new("file:c:\\x.txt", "x.txt", Category::Documents).sub("C:\\Users\\me\\Documents\\very\\long\\path\\to\\x.txt"),
+    ];
+    for i in 0..12 {
+        v.push(SearchResult::new(format!("set:{i}"), format!("Setting number {i}"), Category::Settings).sub("Settings"));
+    }
+    v
+}
+
+/// One full frame (glass + bar + list with echo/inline) like the app draws it.
+fn draw_test_frame(g: &Gfx, fonts: &Fonts, results: &[SearchResult], full: bool) -> windows::core::Result<()> {
+    let k = test_glass(g, full);
+    g.draw_glass(&k);
+    let lines = view::lines(results);
+    let anim: Vec<f32> = (0..results.len()).map(|i| if i % 3 == 0 { 0.5 } else { 1.0 }).collect();
+    let mut ed = Editor::default();
+    ed.set("2x2");
+    let icons = HashMap::new();
+    let echo = view::Echo { typed: "no".into(), name: "Notepad".into(), kind: "Application".into() };
+    let f = Frame {
+        editor: &ed,
+        ghost: None,
+        inline: Some("= 4"),
+        echo: if full { Some(&echo) } else { None },
+        echo_prev: None,
+        echo_t: 0.5,
+        caret_on: true,
+        filter: Filter::None,
+        results,
+        lines: &lines,
+        selected: 1.min(results.len().saturating_sub(1)),
+        sel_y: 60.0,
+        sel_h: view::ROW_H,
+        hover: Some(2),
+        scroll: 0.0,
+        panel_h: view::panel_height_for(&lines, results, false),
+        text_scroll: 0.0,
+        icons: &icons,
+        row_anim: &anim,
+        chips_alpha: if full { 0.7 } else { 0.0 },
+        content_alpha: 1.0,
+        status: "",
+        placeholder: "Search or Ask",
+        stream: None,
+        peek: None,
+    };
+    unsafe {
+        g.d2d.BeginDraw();
+        let p = Painter::new(&g.d2d, &g.dwrite, fonts, Theme::new(true, (0.0, 0.47, 0.84)), 1.0);
+        view::draw(&p, &f);
+        g.d2d.EndDraw(None, None)
     }
 }
 
@@ -602,6 +749,14 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                     req = newer;
                 }
                 let q = Query::parse(&req.raw, req.filter);
+                // an empty bar shows nothing (no suggestions) unless a category is picked
+                if q.is_empty() && q.filter == Filter::None && q.prefix.is_none() {
+                    let _ = tx.send(SearchResp { gen: req.gen, results: Vec::new(), ghost: None, inline: None, norm: String::new() });
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
+                    }
+                    continue;
+                }
                 let fast = engine.search(&q, false, &req.cancel);
                 if req.cancel.load(Ordering::Relaxed) {
                     continue;
@@ -615,7 +770,15 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                     } else {
                         complete::complete(&q.text, top.as_deref(), &store)
                     };
-                    let _ = tx.send(SearchResp { gen: req.gen, results, ghost, norm: q.norm.clone() });
+                    let inline = results.first().filter(|r| r.category == Category::Answer).map(|r| {
+                        if r.title.starts_with(|c: char| c.is_alphabetic()) {
+                            format!("→ {}", r.title)
+                        } else {
+                            format!("= {}", r.title)
+                        }
+                    });
+                    let ghost = if inline.is_some() { None } else { ghost };
+                    let _ = tx.send(SearchResp { gen: req.gen, results, ghost, inline, norm: q.norm.clone() });
                     unsafe {
                         let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
                     }
@@ -690,9 +853,92 @@ fn read_theme() -> Theme {
 
 // ------------------------------------------------------------------ App behaviour
 
-fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+fn primary_scale() -> f32 {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        dx as f32 / 96.0
+    }
 }
+
+fn total_ram_gb() -> f32 {
+    use windows::Win32::System::SystemInformation::*;
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe {
+        if GlobalMemoryStatusEx(&mut m).is_ok() {
+            return m.ullTotalPhys as f32 / 1_073_741_824.0;
+        }
+    }
+    8.0
+}
+
+/// QuickLook (github.com/QL-Win/QuickLook) if installed: Peek hands the file to it.
+fn find_quicklook() -> Option<String> {
+    let mut c = Vec::new();
+    if let Ok(l) = std::env::var("LOCALAPPDATA") {
+        c.push(format!("{l}\\Programs\\QuickLook\\QuickLook.exe"));
+    }
+    for v in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(p) = std::env::var(v) {
+            c.push(format!("{p}\\QuickLook\\QuickLook.exe"));
+        }
+    }
+    c.into_iter().find(|p| std::path::Path::new(p).exists())
+}
+
+/// Windows Calculator understands * / + - ^ ( ) when pasted.
+fn calculator_text(input: &str) -> String {
+    let chars: Vec<char> = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = String::with_capacity(chars.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let between_digits = i > 0 && i + 1 < chars.len() && chars[i - 1].is_ascii_digit() && (chars[i + 1].is_ascii_digit() || chars[i + 1] == '(');
+        match c {
+            'x' | 'X' if between_digits => out.push('*'),
+            '×' | '·' => out.push('*'),
+            '÷' => out.push('/'),
+            '−' => out.push('-'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Ctrl+Enter on a math answer: open Windows Calculator and paste the expression into it.
+fn open_in_calculator(expr: &str, glare: HWND) {
+    util::set_clipboard_text(expr);
+    if !util::shell_open("calculator:", None, None) {
+        system::notify(glare, "Calculator", &format!("{expr} is on the clipboard."));
+        return;
+    }
+    let t = Instant::now();
+    let mut target = HWND::default();
+    while t.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(100));
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() || fg == glare {
+            continue;
+        }
+        let mut cls = [0u16; 128];
+        let mut title = [0u16; 128];
+        let (nc, nt) = unsafe { (GetClassNameW(fg, &mut cls), GetWindowTextW(fg, &mut title)) };
+        let cls = String::from_utf16_lossy(&cls[..nc.max(0) as usize]);
+        let title = String::from_utf16_lossy(&title[..nt.max(0) as usize]).to_lowercase();
+        // the Store Calculator lives in an ApplicationFrameWindow titled "Calculator" (or localized)
+        if cls.contains("Calc") || (cls == "ApplicationFrameWindow" && (title.contains("calc") || title.contains("калк") || title.contains("rechner"))) {
+            target = fg;
+            break;
+        }
+    }
+    if target.is_invalid() {
+        system::notify(glare, "Calculator", &format!("{expr} is on the clipboard — paste it with Ctrl+V."));
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(450)); // let it finish starting
+    clipboard::paste_into(target);
+}
+
+const WM_MOUSELEAVE_: u32 = 0x02A3;
 
 impl App {
     fn register_hotkey(&mut self) {
@@ -704,20 +950,18 @@ impl App {
     }
 
     fn ensure_gfx(&mut self, w: u32, h: u32) {
-        match &mut self.gfx {
-            Some(g) => {
-                if g.resize(w, h, self.scale).is_err() {
-                    self.gfx = None;
-                }
+        if let Some(g) = &mut self.gfx {
+            if g.resize(w, h, self.scale).is_err() {
+                self.gfx = None;
             }
-            None => {}
         }
         if self.gfx.is_none() {
             match Gfx::new(self.hwnd, w, h, self.scale) {
-                Ok(g) => {
+                Ok(mut g) => {
                     if self.fonts.is_none() {
                         self.fonts = Some(Fonts::new(&g.dwrite));
                     }
+                    g.set_lite(self.tier == Tier::Lite);
                     self.icons.clear();
                     self.icon_pending.clear();
                     self.gfx = Some(g);
@@ -727,61 +971,150 @@ impl App {
         }
     }
 
+    /// Create the graphics once at start (flat memory) and pick the performance tier.
+    fn init_graphics(&mut self) {
+        let (wd, hd) = view::window_size_dip();
+        let (w, h) = ((wd * self.scale).round() as u32, (hd * self.scale).round() as u32);
+        self.ensure_gfx(w, h);
+        self.tier = self.pick_tier();
+        if let Some(g) = &mut self.gfx {
+            g.set_lite(self.tier == Tier::Lite);
+        }
+    }
+
+    fn pick_tier(&self) -> Tier {
+        let mut why = Vec::new();
+        let ram = total_ram_gb();
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let mut ms = 0.0;
+        if let Some(g) = &self.gfx {
+            if g.software {
+                why.push("no GPU (software rendering)".to_string());
+            }
+            ms = g.bench_glass(&self.glass_consts(g, view::MAX_PANEL_H));
+            if ms > 6.0 {
+                why.push(format!("glass pass {ms:.1} ms"));
+            }
+        }
+        if ram <= 4.1 {
+            why.push(format!("{ram:.1} GB RAM"));
+        }
+        if cores <= 2 {
+            why.push(format!("{cores} CPU threads"));
+        }
+        let tier = match self.cfg.performance.to_lowercase().as_str() {
+            "full" => Tier::Full,
+            "lite" => Tier::Lite,
+            _ if why.is_empty() => Tier::Full,
+            _ => Tier::Lite,
+        };
+        log(&format!("tier {tier:?} ({}; glass {ms:.2} ms, {ram:.1} GB, {cores} threads, setting \"{}\")", if why.is_empty() { "fast PC".into() } else { why.join(", ") }, self.cfg.performance));
+        tier
+    }
+
+    fn bar_center_px(&self) -> (f32, f32) {
+        let b = view::bar_rect();
+        (((b.left + b.right) / 2.0) * self.scale, ((b.top + b.bottom) / 2.0) * self.scale)
+    }
+
     fn show(&mut self) {
-        if self.visible {
+        if self.visible && self.closing.is_none() {
             return;
         }
+        let reopening = self.closing.take().is_some();
         self.browser.refresh_if_stale();
         unsafe {
             let fg = GetForegroundWindow();
             if fg != self.hwnd {
                 self.prev_foreground = fg.0 as isize;
             }
-            // monitor under the mouse
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            let (mut dx, mut dy) = (96u32, 96u32);
-            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            self.scale = dx as f32 / 96.0;
-            let (wd, hd) = view::window_size_dip();
-            let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
-            let work = mi.rcWork;
-            let x = work.left + ((work.right - work.left) - w) / 2;
-            let y = (work.top + ((work.bottom - work.top) as f32 * 0.20) as i32 - (view::MARGIN * self.scale) as i32).max(work.top);
-            self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-            self.ensure_gfx(w as u32, h as u32);
+            if !reopening {
+                // monitor under the mouse
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(mon, &mut mi);
+                let (mut dx, mut dy) = (96u32, 96u32);
+                let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+                self.scale = dx as f32 / 96.0;
+                let (wd, hd) = view::window_size_dip();
+                let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
+                let work = mi.rcWork;
+                let x = work.left + ((work.right - work.left) - w) / 2;
+                let y = (work.top + ((work.bottom - work.top) as f32 * 0.20) as i32 - (view::MARGIN * self.scale) as i32).max(work.top);
+                self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+                self.ensure_gfx(w as u32, h as u32);
 
-            // what's behind us, before we appear
-            if let (Some(g), Some(px)) = (&self.gfx, capture::snapshot(x, y, w, h)) {
-                g.upload_backdrop(&px, w as u32, h as u32);
-                g.blur_backdrop(self.cfg.blur / 14.0);
+                // what's behind us, before we appear (into the reused buffer)
+                if let Some(g) = &self.gfx {
+                    if let Some(px) = self.snap.grab(x, y, w, h) {
+                        g.upload_backdrop(px, w as u32, h as u32);
+                        g.blur_backdrop(self.cfg.blur / 14.0);
+                    }
+                }
+                self.theme = read_theme();
+                // opens as the bar alone
+                if !self.editor.is_empty() {
+                    self.last_query = self.editor.text();
+                }
+                self.editor.set("");
+                self.filter = Filter::None;
+                self.results.clear();
+                self.lines.clear();
+                self.row_anim.clear();
+                self.row_born.clear();
+                self.selected = 0;
+                self.navigated = false;
+                self.echo = None;
+                self.echo_prev = None;
+                self.inline = None;
+                self.ghost = None;
+                self.peek = None;
+                self.status.clear();
+                self.pending_confirm = None;
+                if self.stream.as_ref().map(|s| !s.running).unwrap_or(false) {
+                    self.stream = None;
+                    self.chat.clear();
+                }
+                self.panel.set(0.0);
+                self.sel_y.set(0.0);
+                self.sel_h.set(0.0);
+                self.scroll.set(0.0);
+                self.chips.set(0.0);
+                self.echo_t.set(1.0);
+                self.content.set(1.0);
+                self.mouse_in_bar = false;
+                self.region_h = -1;
+                if self.cfg.live_backdrop && self.tier == Tier::Full {
+                    if let Some(g) = &self.gfx {
+                        match Live::start(&g.dxgi_device, mon, (mi.rcMonitor.left, mi.rcMonitor.top), self.hwnd) {
+                            Ok(l) => self.live = Some(l),
+                            Err(e) => log(&format!("live capture unavailable: {e:?}")),
+                        }
+                    }
+                }
             }
-            self.theme = read_theme();
-            self.editor.select_all();
             self.visible = true;
             self.opened_at = Instant::now();
-            self.opacity = 0.0;
             self.caret_on = true;
-            self.region_h = -1;
+            if self.motion {
+                self.open_s.set(if reopening { self.last_visual.1.max(0.9) } else { 0.94 });
+                self.open_s.to(1.0);
+            } else {
+                self.open_s.set(1.0);
+            }
+            let (cx, cy) = self.bar_center_px();
             if let Some(g) = &self.gfx {
-                g.set_opacity(0.0);
+                let o = if self.motion { 0.0 } else { 1.0 };
+                g.set_visual(o, self.open_s.v, cx, cy);
+                self.last_visual = (o, self.open_s.v);
             }
             self.render();
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.hwnd));
-            if self.cfg.live_backdrop {
-                if let Some(g) = &self.gfx {
-                    match Live::start(&g.dxgi_device, mon, (mi.rcMonitor.left, mi.rcMonitor.top), self.hwnd) {
-                        Ok(l) => self.live = Some(l),
-                        Err(e) => log(&format!("live capture unavailable: {e:?}")),
-                    }
-                }
-            }
             KillTimer(Some(self.hwnd), T_TRIM).ok();
             SetTimer(Some(self.hwnd), T_CARET, 530, None);
             self.start_anim();
@@ -791,62 +1124,131 @@ impl App {
         apps.refresh_if_stale(Duration::from_secs(600), move || unsafe {
             let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
         });
-        self.search();
+        if !reopening {
+            self.search();
+        }
     }
 
+    /// Starts the close animation (a quick shrink + fade); the window hides when it ends.
     fn hide(&mut self) {
-        if !self.visible {
+        if !self.visible || self.closing.is_some() {
             return;
         }
-        self.visible = false;
         self.live = None;
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), T_CARET);
+        }
+        if !self.motion {
+            self.finish_hide();
+            return;
+        }
+        self.closing = Some(Instant::now());
+        self.start_anim();
+    }
+
+    fn finish_hide(&mut self) {
+        self.closing = None;
+        self.visible = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), T_ANIM);
             SetTimer(Some(self.hwnd), T_TRIM, 1500, None);
         }
         self.anim_running = false;
-        self.panel_anim = 0.0;
-        self.preview_image_key = None;
+        self.peek = None;
+        self.mouse_in_bar = false;
+        self.tracking_mouse = false;
     }
 
-    /// After hiding: give RAM back (thumbnails, working set).
+    /// After hiding: drop big images only. The working set is NOT emptied: paging everything
+    /// back in on the next open is exactly the memory jump we don't want.
     fn trim(&mut self) {
-        self.icons.retain(|k, _| !k.starts_with("thumb|"));
-        if self.icons.len() > 300 {
+        self.icons.retain(|k, _| !k.starts_with("thumb|") && !k.starts_with("big|"));
+        if self.icons.len() > 400 {
             self.icons.clear();
-        }
-        unsafe {
-            let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
     fn start_anim(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
+            self.last_tick = Instant::now();
             unsafe {
-                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
+                SetTimer(Some(self.hwnd), T_ANIM, 8, None);
             }
         }
     }
 
     fn tick_anim(&mut self) {
-        let t = self.opened_at.elapsed().as_secs_f32();
-        self.opacity = ease_out(t / 0.13);
-        if let Some(g) = &self.gfx {
-            g.set_opacity(self.opacity);
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f32().clamp(0.0, 0.05);
+        self.last_tick = now;
+        let mut moving = false;
+
+        // open / close (compositor transform: no re-render needed for these)
+        let (opacity, scale) = if let Some(c) = self.closing {
+            let t = c.elapsed().as_secs_f32() / 0.14;
+            if t >= 1.0 {
+                self.finish_hide();
+                return;
+            }
+            moving = true;
+            let e = ease_out(t);
+            (1.0 - e, self.open_s.v * (1.0 - 0.035 * e))
+        } else {
+            let t = self.opened_at.elapsed().as_secs_f32() / 0.16;
+            if t < 1.0 {
+                moving = true;
+            }
+            moving |= self.open_s.step(dt);
+            (ease_out(t), self.open_s.v)
+        };
+        if !self.motion {
+            for s in [&mut self.open_s, &mut self.panel, &mut self.sel_y, &mut self.sel_h, &mut self.scroll, &mut self.chips, &mut self.echo_t, &mut self.content] {
+                s.set(s.target);
+            }
         }
-        let target = if self.results.is_empty() && self.stream.is_none() { 0.0 } else { 1.0 };
-        let step = 0.016 / 0.16;
-        if self.panel_anim < target {
-            self.panel_anim = (self.panel_anim + step).min(target);
-        } else if self.panel_anim > target {
-            self.panel_anim = (self.panel_anim - step * 1.5).max(target);
+        let (o, sc) = if self.motion { (opacity, scale) } else { (1.0, 1.0) };
+        if (o, sc) != self.last_visual {
+            let (cx, cy) = self.bar_center_px();
+            if let Some(g) = &self.gfx {
+                g.set_visual(o, sc, cx, cy);
+            }
+            self.last_visual = (o, sc);
         }
-        let done = self.opacity >= 1.0 && (self.panel_anim - target).abs() < 0.001;
+        if self.closing.is_some() && moving {
+            return; // nothing inside changes while closing
+        }
+
+        moving |= self.panel.step(dt);
+        moving |= self.sel_y.step(dt);
+        moving |= self.sel_h.step(dt);
+        moving |= self.scroll.step(dt);
+        moving |= self.chips.step(dt);
+        moving |= self.echo_t.step(dt);
+        moving |= self.content.step(dt);
+
+        // staggered rows: fade + slide in
+        self.row_anim.resize(self.results.len(), 1.0);
+        for (i, r) in self.results.iter().enumerate() {
+            let a = match self.row_born.get(&r.key) {
+                Some(b) if self.motion => {
+                    if now < *b {
+                        0.0
+                    } else {
+                        ease_out((now - *b).as_secs_f32() / 0.22)
+                    }
+                }
+                _ => 1.0,
+            };
+            if a < 1.0 {
+                moving = true;
+            }
+            self.row_anim[i] = a;
+        }
+
         self.render();
-        if done {
+        if !moving {
             self.anim_running = false;
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), T_ANIM);
@@ -871,21 +1273,40 @@ impl App {
             }
         }
         let Some(r) = latest else { return };
+        if self.closing.is_some() {
+            return;
+        }
         let prev_key = self.results.get(self.selected).map(|x| x.key.clone());
+        let was_empty = self.results.is_empty();
+        let prev_keys: HashSet<String> = self.results.iter().map(|r| r.key.clone()).collect();
         self.results = r.results;
         self.ghost = r.ghost;
+        self.inline = r.inline;
         self.norm = r.norm;
         self.lines = view::lines(&self.results);
-        // keep the selection on the same item while results stream in, else top
-        self.selected = prev_key
-            .and_then(|k| self.results.iter().position(|x| x.key == k))
-            .filter(|_| self.selected != 0)
-            .unwrap_or(0);
-        if self.selected == 0 {
-            self.scroll = 0.0;
+
+        // new rows appear staggered; rows that were already there stay put
+        let now = Instant::now();
+        let mut k = 0u64;
+        for r in &self.results {
+            if !prev_keys.contains(&r.key) {
+                self.row_born.insert(r.key.clone(), now + Duration::from_millis(k.min(8) * 22));
+                k += 1;
+            }
         }
+        let keys: HashSet<&str> = self.results.iter().map(|r| r.key.as_str()).collect();
+        self.row_born.retain(|k, _| keys.contains(k.as_str()));
+
+        // keep the selection on the same item while you navigate, else the top
+        self.selected = if self.navigated { prev_key.and_then(|k| self.results.iter().position(|x| x.key == k)).unwrap_or(0) } else { 0 };
+        if self.selected == 0 {
+            self.scroll.to(0.0);
+        }
+        if self.navigated {
+            self.update_echo();
+        }
+        self.retarget(was_empty);
         self.request_icons();
-        self.update_preview();
         // likely pick -> warm it up
         if let Some(top) = self.results.first() {
             if top.final_score >= 0.85 {
@@ -898,8 +1319,38 @@ impl App {
         self.render();
     }
 
+    fn footer_text(&self) -> &str {
+        if self.status.is_empty() {
+            self.stream.as_ref().map(|s| s.status.as_str()).unwrap_or("")
+        } else {
+            &self.status
+        }
+    }
+
+    fn stream_visible(&self) -> bool {
+        self.stream.as_ref().map(|s| s.chat || self.results.get(self.selected).map(|r| r.key == s.key).unwrap_or(false)).unwrap_or(false)
+    }
+
+    /// Point every spring at where the layout wants it now.
+    fn retarget(&mut self, jump: bool) {
+        let footer = !self.footer_text().is_empty();
+        let target = if self.stream_visible() || self.peek.is_some() { view::MAX_PANEL_H } else { view::panel_height_for(&self.lines, &self.results, footer) };
+        self.panel.to(target);
+        if let Some((y, h)) = view::row_y(&self.lines, &self.results, self.selected) {
+            if jump || self.sel_h.v < 1.0 {
+                self.sel_y.set(y);
+                self.sel_h.set(h);
+            } else {
+                self.sel_y.to(y);
+                self.sel_h.to(h);
+            }
+        }
+        self.ensure_visible();
+        self.start_anim();
+    }
+
     fn request_icons(&mut self) {
-        let size = (32.0 * self.scale).round() as i32;
+        let size = (view::ICON * self.scale).round() as i32;
         for r in &self.results {
             if let Some(k) = view::icon_key(&r.icon) {
                 if !self.icons.contains_key(&k) && self.icon_pending.insert(k.clone()) {
@@ -920,90 +1371,176 @@ impl App {
             self.icons.insert(r.key, bmp);
             changed = true;
         }
+        // bounded cache: forget icons nobody is looking at
+        if self.icons.len() > 400 {
+            let keep: HashSet<String> = self.results.iter().filter_map(|r| view::icon_key(&r.icon)).collect();
+            self.icons.retain(|k, _| keep.contains(k));
+        }
         if changed && self.visible {
             self.render();
         }
     }
 
-    // ---------------- preview ----------------
+    // ---------------- selection echo ----------------
 
-    fn update_preview(&mut self) {
-        let Some(r) = self.results.get(self.selected) else {
-            self.preview_for.clear();
-            return;
+    fn update_echo(&mut self) {
+        let e = if self.navigated {
+            self.results.get(self.selected).map(|r| view::Echo { typed: self.editor.text(), name: r.title.clone(), kind: view::kind_label(r) })
+        } else {
+            None
         };
-        if self.preview_for == r.key {
+        self.set_echo(e);
+    }
+
+    fn set_echo(&mut self, e: Option<view::Echo>) {
+        if e == self.echo {
             return;
         }
-        self.preview_for = r.key.clone();
-        self.preview_lines.clear();
-        self.preview_meta.clear();
-        self.preview_image_key = None;
-        let r = r.clone();
+        self.echo_prev = self.echo.take();
+        let had_something = self.echo_prev.is_some() || e.is_some();
+        self.echo = e;
+        if had_something && self.motion {
+            self.echo_t.set(0.0);
+            self.echo_t.to(1.0);
+            self.start_anim();
+        } else {
+            self.echo_t.set(1.0);
+        }
+    }
+
+    /// → / Tab while the bar echoes a selection: take that name into the box.
+    fn accept_echo(&mut self) {
+        if let Some(e) = self.echo.clone() {
+            self.editor.set(&e.name);
+            self.edited();
+        }
+    }
+
+    // ---------------- peek ----------------
+
+    fn toggle_peek(&mut self) {
+        if self.peek.is_some() {
+            self.peek = None;
+            self.content.set(0.0);
+            self.content.to(1.0);
+            self.retarget(false);
+            self.render();
+            return;
+        }
+        let Some(r) = self.results.get(self.selected).cloned() else { return };
+        let mut path = match &r.preview {
+            Preview::File { path } | Preview::Folder { path } => Some(path.clone()),
+            Preview::App { exe } => exe.clone(),
+            _ => None,
+        };
+        if let Some(p) = &path {
+            if p.to_lowercase().ends_with(".lnk") {
+                if let Some(t) = actions::resolve_lnk(p) {
+                    path = Some(t);
+                }
+            }
+        }
+        if let (Some(ql), Some(p)) = (&self.quicklook, &path) {
+            if std::path::Path::new(p).exists() {
+                let _ = std::process::Command::new(ql).arg(p).spawn();
+                return;
+            }
+        }
+        self.peek = Some(self.build_peek(&r, path));
+        self.content.set(0.0);
+        self.content.to(1.0);
+        self.retarget(false);
+        self.render();
+    }
+
+    fn build_peek(&mut self, r: &SearchResult, path: Option<String>) -> Peek {
+        let mut meta = String::new();
+        let mut lines = Vec::new();
+        let mut image_key = None;
+        let big = (256.0 * self.scale).round().min(512.0) as i32;
         match &r.preview {
             Preview::App { exe } => {
                 let (count, last) = self.store.launch_count(&r.key);
-                let mut m = String::new();
                 if count >= 1.0 {
-                    m.push_str(&format!("Opened {} times · last {}\n", count.round(), ago(last)));
+                    meta.push_str(&format!("Opened {} times · last {}\n", count.round(), ago(last)));
                 }
-                m.push_str(exe.as_deref().map(util::short_home).as_deref().unwrap_or("Microsoft Store app"));
-                self.preview_meta = m;
+                meta.push_str(exe.as_deref().map(util::short_home).as_deref().unwrap_or("Microsoft Store app"));
             }
-            Preview::File { path } | Preview::Folder { path } => {
-                let mut path = path.clone();
-                if path.to_lowercase().ends_with(".lnk") {
-                    if let Some(t) = actions::resolve_lnk(&path) {
-                        path = t;
-                    }
-                }
-                let md = std::fs::metadata(&path);
-                let mut m = String::new();
+            Preview::File { .. } | Preview::Folder { .. } => {
+                let p = path.clone().unwrap_or_default();
+                let md = std::fs::metadata(&p);
                 if let Ok(md) = &md {
                     if md.is_file() {
-                        m.push_str(&format!("{} · ", human_size(md.len())));
+                        meta.push_str(&format!("{} · ", human_size(md.len())));
                     }
                     if let Ok(t) = md.modified() {
                         let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                        m.push_str(&format!("modified {}\n", ago(secs)));
+                        meta.push_str(&format!("modified {}\n", ago(secs)));
                     }
                 }
-                m.push_str(&util::short_home(&path));
-                self.preview_meta = m;
+                meta.push_str(&util::short_home(&p));
                 if md.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
-                    if let Ok(rd) = std::fs::read_dir(&path) {
+                    if let Ok(rd) = std::fs::read_dir(&p) {
                         let mut names: Vec<String> = rd.flatten().take(200).map(|e| e.file_name().to_string_lossy().to_string()).collect();
                         names.sort_by_key(|n| n.to_lowercase());
-                        self.preview_lines = names.into_iter().take(14).map(|n| format!("  {n}")).collect();
+                        lines = names.into_iter().take(18).collect();
                     }
-                } else if is_text_file(&path) {
-                    if let Ok(mut f) = std::fs::File::open(&path) {
+                } else if is_text_file(&p) {
+                    if let Ok(mut f) = std::fs::File::open(&p) {
                         use std::io::Read;
                         let mut buf = vec![0u8; 16 * 1024];
                         let n = f.read(&mut buf).unwrap_or(0);
                         let s = String::from_utf8_lossy(&buf[..n]);
-                        self.preview_lines = s.lines().take(40).map(|l| l.replace('\t', "    ").chars().take(120).collect()).collect();
+                        lines = s.lines().take(40).map(|l| l.replace('\t', "    ").chars().take(120).collect()).collect();
                     }
                 } else {
                     // real thumbnail (photos, videos, PDFs, documents)
-                    let key = format!("thumb|{path}");
+                    let key = format!("thumb|{p}");
                     if !self.icons.contains_key(&key) && self.icon_pending.insert(key.clone()) {
-                        let size = (260.0 * self.scale).round() as i32;
-                        let _ = self.icon_tx.send(IconReq { key: key.clone(), parsing: path.clone(), size, thumb: true });
+                        let _ = self.icon_tx.send(IconReq { key: key.clone(), parsing: p.clone(), size: big, thumb: true });
                     }
-                    self.preview_image_key = Some(key);
+                    image_key = Some(key);
                 }
             }
-            _ => {}
+            _ => {
+                meta = r.subtitle.clone();
+            }
+        }
+        if image_key.is_none() {
+            if let Icon::Shell(k) = &r.icon {
+                let key = format!("big|{k}");
+                if !self.icons.contains_key(&key) && self.icon_pending.insert(key.clone()) {
+                    let _ = self.icon_tx.send(IconReq { key: key.clone(), parsing: k.clone(), size: big, thumb: false });
+                }
+                image_key = Some(key);
+            }
         }
         if let Some(p) = &r.prewarm {
             if r.category == Category::Applications || r.category == Category::TopHit {
                 prewarm::request(p);
             }
         }
+        Peek { key: r.key.clone(), meta, lines, image_key }
     }
 
     // ---------------- rendering ----------------
+
+    fn glass_consts(&self, g: &Gfx, panel_h: f32) -> GlassConsts {
+        let s = self.scale;
+        let bar = view::bar_rect();
+        let pr = view::panel_rect(panel_h);
+        let tint_amt = self.cfg.glass_tint.clamp(0.0, 1.0);
+        GlassConsts {
+            bar: [bar.left * s, bar.top * s, (bar.right - bar.left) * s, (bar.bottom - bar.top) * s],
+            panel: [pr.left * s, pr.top * s, (pr.right - pr.left) * s, if panel_h < 1.0 { 0.0 } else { panel_h * s }],
+            radii: [view::BAR_H / 2.0 * s, 24.0 * s, (panel_h / 40.0).clamp(0.0, 1.0), 1.0],
+            tint: [self.theme.tint[0], self.theme.tint[1], self.theme.tint[2], if self.theme.dark { 0.05 + 0.6 * tint_amt } else { 0.12 + 0.62 * tint_amt }],
+            params: [self.cfg.refraction * s, 22.0 * s, 0.55 + 0.45 * tint_amt, if self.theme.dark { 0.55 } else { 0.8 }],
+            params2: [g.width as f32, g.height as f32, if self.cfg.show_borders { 1.0 } else { 0.0 }, if self.theme.dark { 1.0 } else { 0.0 }],
+            params3: [if self.theme.dark { 0.38 } else { 0.18 }, 26.0 * s, 1.25, s],
+            quality: [if self.tier == Tier::Full { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        }
+    }
 
     fn render(&mut self) {
         if !self.visible {
@@ -1011,26 +1548,9 @@ impl App {
         }
         let Some(g) = &self.gfx else { return };
         let Some(fonts) = &self.fonts else { return };
-        let s = self.scale;
-        let panel_h = view::PANEL_H * ease_out(self.panel_anim);
-        let bar = view::bar_rect();
-        let pr = view::panel_rect(panel_h);
-        let tint_amt = self.cfg.glass_tint.clamp(0.0, 1.0);
-        let k = GlassConsts {
-            bar: [bar.left * s, bar.top * s, (bar.right - bar.left) * s, (bar.bottom - bar.top) * s],
-            panel: [pr.left * s, pr.top * s, (pr.right - pr.left) * s, if panel_h < 1.0 { 0.0 } else { panel_h * s }],
-            radii: [view::BAR_H / 2.0 * s, 26.0 * s, ease_out(self.panel_anim), 1.0],
-            tint: [
-                self.theme.tint[0],
-                self.theme.tint[1],
-                self.theme.tint[2],
-                if self.theme.dark { 0.05 + 0.6 * tint_amt } else { 0.12 + 0.62 * tint_amt },
-            ],
-            params: [self.cfg.refraction * s, 22.0 * s, 0.55 + 0.45 * tint_amt, if self.theme.dark { 0.55 } else { 0.8 }],
-            params2: [g.width as f32, g.height as f32, if self.cfg.show_borders { 1.0 } else { 0.0 }, if self.theme.dark { 1.0 } else { 0.0 }],
-            params3: [if self.theme.dark { 0.38 } else { 0.18 }, 26.0 * s, 1.25, s],
-            _pad: [0.0; 4],
-        };
+        // panel height snapped to whole pixels: the glass cache hits more often
+        let panel_h = ((self.panel.v.max(0.0) * self.scale).round() / self.scale).min(view::MAX_PANEL_H + 4.0);
+        let k = self.glass_consts(g, panel_h);
         g.draw_glass(&k);
 
         // keep the caret visible in a long query
@@ -1043,34 +1563,49 @@ impl App {
             self.text_scroll = cx;
         }
 
-        let preview_image = self.preview_image_key.as_ref().and_then(|k| self.icons.get(k)).and_then(|b| b.as_ref());
+        let peek = self.peek.as_ref().and_then(|pk| {
+            self.results.iter().find(|r| r.key == pk.key).map(|r| view::PeekInfo {
+                result: r,
+                image: pk.image_key.as_ref().and_then(|k| self.icons.get(k)).and_then(|b| b.as_ref()),
+                meta: &pk.meta,
+                lines: &pk.lines,
+            })
+        });
+        let status = self.footer_text().to_string();
         let frame = Frame {
             editor: &self.editor,
-            ghost: self.ghost.as_deref(),
-            caret_on: self.caret_on,
+            ghost: if self.echo.is_some() { None } else { self.ghost.as_deref() },
+            inline: if self.echo.is_some() { None } else { self.inline.as_deref() },
+            echo: self.echo.as_ref(),
+            echo_prev: self.echo_prev.as_ref(),
+            echo_t: self.echo_t.v,
+            caret_on: self.caret_on && self.echo.is_none(),
             filter: self.filter,
             results: &self.results,
             lines: &self.lines,
             selected: self.selected,
+            sel_y: self.sel_y.v,
+            sel_h: self.sel_h.v,
             hover: self.hover,
-            scroll: self.scroll,
+            scroll: self.scroll.v,
             panel_h,
             text_scroll: self.text_scroll,
             icons: &self.icons,
-            preview_image,
-            preview_lines: &self.preview_lines,
-            preview_meta: &self.preview_meta,
-            status: if self.status.is_empty() { self.stream.as_ref().map(|s| s.status.as_str()).unwrap_or("") } else { &self.status },
+            row_anim: &self.row_anim,
+            chips_alpha: self.chips.v.clamp(0.0, 1.0),
+            content_alpha: self.content.v.clamp(0.0, 1.0),
+            status: &status,
             placeholder: if self.stream.as_ref().map(|s| s.chat).unwrap_or(false) { "Ask a follow-up…" } else { "Search or Ask" },
-            stream: self.stream.as_ref().filter(|s| s.chat || self.results.get(self.selected).map(|r| r.key == s.key).unwrap_or(false)).map(|s| view::StreamInfo {
-                text: &s.text,
-                running: s.running,
-                chat: s.chat,
-            }),
+            stream: if self.stream_visible() {
+                self.stream.as_ref().map(|s| view::StreamInfo { text: &s.text, running: s.running, chat: s.chat })
+            } else {
+                None
+            },
+            peek,
         };
         unsafe {
             g.d2d.BeginDraw();
-            let p = Painter::new(&g.d2d, &g.dwrite, fonts, self.theme);
+            let p = Painter::new(&g.d2d, &g.dwrite, fonts, self.theme, self.scale);
             self.hit = view::draw(&p, &frame);
             if g.d2d.EndDraw(None, None).is_err() {
                 self.gfx = None; // device lost: rebuilt on next show
@@ -1134,7 +1669,11 @@ impl App {
         self.status.clear();
         self.caret_on = true;
         self.selected = 0;
+        self.navigated = false;
+        self.set_echo(None);
         self.ghost = None;
+        self.inline = None;
+        self.peek = None;
         self.search();
         self.render();
     }
@@ -1145,21 +1684,38 @@ impl App {
         }
         let n = self.results.len() as i32;
         self.selected = (self.selected as i32 + delta).clamp(0, n - 1) as usize;
-        self.ensure_visible();
-        self.update_preview();
+        self.navigated = true;
+        self.update_echo();
+        self.retarget(false);
+        if self.peek.is_some() {
+            // Peek follows the selection
+            self.peek = None;
+            self.toggle_peek();
+        }
         self.render();
     }
 
+    fn view_height(&self) -> f32 {
+        let footer = if self.footer_text().is_empty() { 0.0 } else { view::FOOTER_H };
+        (self.panel.target - 2.0 * view::PAD - footer).max(view::ROW_H)
+    }
+
     fn ensure_visible(&mut self) {
-        if let Some((y, h)) = view::row_y(&self.lines, self.selected) {
-            let view_h = view::PANEL_H - 12.0;
+        let max = (view::content_height(&self.lines, &self.results) - self.view_height()).max(0.0);
+        if let Some((y, h)) = view::row_y(&self.lines, &self.results, self.selected) {
+            let view_h = self.view_height();
+            let mut target = self.scroll.target;
             // include the section header above the first row of a section
-            let top = if self.selected == 0 { 0.0 } else { y - view::HEADER_H.min(y) * 0.0 };
-            if top < self.scroll {
-                self.scroll = (y - view::HEADER_H).max(0.0);
-            } else if y + h > self.scroll + view_h {
-                self.scroll = y + h - view_h;
+            let header_above = self.selected > 0 && self.lines.iter().position(|l| matches!(l, Line::Row(i) if *i == self.selected)).map(|p| p > 0 && matches!(self.lines[p - 1], Line::Header(_))).unwrap_or(false);
+            let top = if self.selected == 0 { 0.0 } else if header_above { y - view::HEADER_H } else { y };
+            if top < target {
+                target = top.max(0.0);
+            } else if y + h > target + view_h {
+                target = y + h - view_h;
             }
+            self.scroll.to(target.clamp(0.0, max));
+        } else {
+            self.scroll.to(self.scroll.target.clamp(0.0, max));
         }
     }
 
@@ -1176,6 +1732,7 @@ impl App {
         if r.confirm && self.pending_confirm.as_deref() != Some(r.key.as_str()) {
             self.pending_confirm = Some(r.key.clone());
             self.status = format!("Press Enter again to run “{}”", r.title);
+            self.retarget(false);
             self.render();
             return;
         }
@@ -1214,6 +1771,26 @@ impl App {
                         clipboard::paste_into(prev);
                     }
                 }
+                return;
+            }
+            Action::Calc { copy, input, equation } => {
+                if let Ok(v) = copy.parse::<f64>() {
+                    crate::search::math::set_ans(v);
+                }
+                self.store.add_history(text.trim(), "glare", None, 1.0);
+                let hv = self.hwnd.0 as isize;
+                if ctrl && (shift || *equation) {
+                    // Desmos has no "open with this expression" link: copy it, open Desmos
+                    util::set_clipboard_text(input);
+                    util::shell_open("https://www.desmos.com/calculator", None, None);
+                    system::notify(self.hwnd, "Desmos", &format!("{input} is copied — press Ctrl+V in Desmos to graph it."));
+                } else if ctrl {
+                    let expr = calculator_text(input);
+                    std::thread::spawn(move || open_in_calculator(&expr, HWND(hv as _)));
+                } else {
+                    util::set_clipboard_text(copy);
+                }
+                self.hide();
                 return;
             }
             Action::Timer { secs, label } => {
@@ -1285,8 +1862,14 @@ impl App {
     fn start_stream(&mut self, key: &str, chat: bool) -> command::Sink {
         self.out_gen += 1;
         let keep = if chat { self.stream.take().filter(|s| s.chat).map(|s| s.text).unwrap_or_default() } else { String::new() };
+        let fresh = keep.is_empty();
         self.stream = Some(StreamView { key: key.to_string(), text: keep.clone(), status: String::new(), running: true, chat, answer_start: keep.len() });
-        self.start_anim();
+        self.peek = None;
+        if fresh {
+            self.content.set(0.0);
+            self.content.to(1.0);
+        }
+        self.retarget(false);
         command::Sink { tx: self.out_tx.clone(), hwnd: self.hwnd.0 as isize, gen: self.out_gen }
     }
 
@@ -1305,6 +1888,9 @@ impl App {
         }
         self.editor.set("");
         self.ghost = None;
+        self.inline = None;
+        self.navigated = false;
+        self.set_echo(None);
         ai::CANCEL.store(false, Ordering::Relaxed);
         let cfg = self.cfg.clone();
         let history = self.chat.clone();
@@ -1347,6 +1933,7 @@ impl App {
             changed = true;
         }
         if changed && self.visible {
+            self.retarget(false);
             self.render();
         }
     }
@@ -1379,13 +1966,22 @@ impl App {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => {
-                if self.stream.as_ref().map(|s| s.running).unwrap_or(false) {
+                if self.peek.is_some() {
+                    self.toggle_peek();
+                } else if self.stream.as_ref().map(|s| s.running).unwrap_or(false) {
                     self.runner.stop();
                     ai::CANCEL.store(true, Ordering::Relaxed);
                 } else if self.stream.is_some() {
                     self.stream = None;
                     self.chat.clear();
-                    self.start_anim();
+                    self.content.set(0.0);
+                    self.content.to(1.0);
+                    self.retarget(false);
+                    self.render();
+                } else if self.echo.is_some() {
+                    // first Esc drops the echo, back to what you typed
+                    self.navigated = false;
+                    self.set_echo(None);
                     self.render();
                 } else if !self.editor.is_empty() {
                     self.editor.set("");
@@ -1398,12 +1994,24 @@ impl App {
                 }
             }
             VK_RETURN => self.execute(ctrl, shift),
+            VK_SPACE if shift && !ctrl && !self.results.is_empty() => {
+                self.swallow_space = true;
+                self.toggle_peek();
+            }
+            VK_UP if self.results.is_empty() && self.editor.is_empty() && !self.last_query.is_empty() => {
+                let q = self.last_query.clone();
+                self.editor.set(&q);
+                self.editor.select_all();
+                self.edited();
+            }
             VK_UP => self.move_sel(-1),
             VK_DOWN => self.move_sel(1),
             VK_PRIOR => self.move_sel(-8),
             VK_NEXT => self.move_sel(8),
             VK_TAB => {
-                if let Some(g) = self.ghost.take() {
+                if self.echo.is_some() && !shift {
+                    self.accept_echo();
+                } else if let Some(g) = self.ghost.take() {
                     self.editor.end(false);
                     self.editor.insert(&g);
                     self.edited();
@@ -1414,7 +2022,9 @@ impl App {
                 }
             }
             VK_RIGHT => {
-                if self.editor.at_end() && self.ghost.is_some() && !shift {
+                if self.echo.is_some() && !shift {
+                    self.accept_echo();
+                } else if self.editor.at_end() && self.ghost.is_some() && !shift {
                     // accept the next word of the ghost
                     let g = self.ghost.clone().unwrap();
                     let lead = g.len() - g.trim_start().len();
@@ -1428,6 +2038,10 @@ impl App {
                 }
             }
             VK_LEFT => {
+                if self.echo.is_some() {
+                    self.navigated = false;
+                    self.set_echo(None);
+                }
                 self.editor.left(ctrl, shift);
                 self.caret_on = true;
                 self.render();
@@ -1441,6 +2055,13 @@ impl App {
                 self.render();
             }
             VK_BACK => {
+                if self.echo.is_some() {
+                    // like macOS: Backspace first removes the echoed completion
+                    self.navigated = false;
+                    self.set_echo(None);
+                    self.render();
+                    return true;
+                }
                 if self.editor.is_empty() && self.filter != Filter::None {
                     self.filter = Filter::None;
                 } else {
@@ -1469,6 +2090,7 @@ impl App {
                 self.editor.delete(ctrl);
                 self.edited();
             }
+            k if ctrl && k.0 == 'Y' as u16 => self.toggle_peek(),
             k if ctrl && k.0 == 'P' as u16 => {
                 // pin / unpin a clipboard item
                 if let Some(id) = self.results.get(self.selected).and_then(|r| r.key.strip_prefix("clip:")).and_then(|i| i.parse::<i64>().ok()) {
@@ -1521,12 +2143,21 @@ impl App {
         if c < 0x20 || c == 0x7F {
             return;
         }
+        if self.swallow_space && c == 0x20 {
+            self.swallow_space = false; // that Shift+Space opened Peek
+            return;
+        }
+        self.swallow_space = false;
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
         if ctrl && !alt {
             return; // AltGr = Ctrl+Alt still types
         }
         if let Some(ch) = char::from_u32(c) {
+            if self.echo.is_some() {
+                // typing continues from what you typed, not from the echoed name
+                self.editor.end(false);
+            }
             self.editor.insert(&ch.to_string());
             self.edited();
         }
@@ -1545,13 +2176,19 @@ impl App {
                 self.execute(false, false);
             } else {
                 self.selected = i;
-                self.update_preview();
+                self.navigated = true;
+                self.update_echo();
+                self.retarget(false);
                 self.render();
             }
             return;
         }
         let ta = view::text_area();
         if pt(&ta) {
+            if self.echo.is_some() {
+                self.navigated = false;
+                self.set_echo(None);
+            }
             if let (Some(g), Some(f)) = (&self.gfx, &self.fonts) {
                 let text = self.editor.text();
                 let u = view::hit_text(&g.dwrite, f, &text, x - ta.left + self.text_scroll);
@@ -1562,13 +2199,27 @@ impl App {
             }
             return;
         }
-        let panel = view::panel_rect(view::PANEL_H * ease_out(self.panel_anim));
-        if !pt(&view::bar_rect()) && !(self.panel_anim > 0.05 && pt(&panel)) {
+        let panel = view::panel_rect(self.panel.v);
+        if !pt(&view::bar_rect()) && !(self.panel.v > 4.0 && pt(&panel)) {
             self.hide();
         }
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
+        if !self.tracking_mouse {
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.tracking_mouse = true;
+        }
+        let b = view::bar_rect();
+        let in_bar = x >= b.left - 4.0 && x <= b.right + 4.0 && y >= b.top - 4.0 && y <= b.bottom + 4.0;
+        if in_bar != self.mouse_in_bar {
+            self.mouse_in_bar = in_bar;
+            self.chips.to(if in_bar { 1.0 } else { 0.0 });
+            self.start_anim();
+        }
         let h = self.hit.rows.iter().find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(|(_, i)| *i);
         if h != self.hover {
             self.hover = h;
@@ -1576,10 +2227,21 @@ impl App {
         }
     }
 
+    fn mouse_leave(&mut self) {
+        self.tracking_mouse = false;
+        if self.mouse_in_bar || self.hover.is_some() {
+            self.mouse_in_bar = false;
+            self.hover = None;
+            self.chips.to(0.0);
+            self.start_anim();
+        }
+    }
+
     fn wheel(&mut self, delta: i16) {
-        let max = (view::content_height(&self.lines) - view::PANEL_H).max(0.0);
-        self.scroll = (self.scroll - delta as f32 / 120.0 * view::ROW_H * 1.5).clamp(0.0, max);
-        self.render();
+        let max = (view::content_height(&self.lines, &self.results) - self.view_height()).max(0.0);
+        let t = (self.scroll.target - delta as f32 / 120.0 * view::ROW_H * 1.5).clamp(0.0, max);
+        self.scroll.to(t);
+        self.start_anim();
     }
 
     fn tray_menu(&mut self) {
@@ -1742,7 +2404,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     };
     match msg {
         WM_HOTKEY => {
-            if a.visible {
+            if a.visible && a.closing.is_none() {
                 a.hide();
             } else {
                 a.show();
@@ -1843,6 +2505,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEWHEEL if a.closing.is_some() => LRESULT(0),
         WM_KEYDOWN => {
             if a.key_down(wp.0 as u16) {
                 LRESULT(0)
@@ -1881,12 +2544,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.wheel(((wp.0 >> 16) & 0xFFFF) as i16);
             LRESULT(0)
         }
+        WM_MOUSELEAVE_ => {
+            a.mouse_leave();
+            LRESULT(0)
+        }
         WM_SETCURSOR => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let (x, y) = ((pt.x - a.win.left) as f32 / scale, (pt.y - a.win.top) as f32 / scale);
             let ta = view::text_area();
-            let cur = if x >= ta.left && x <= ta.right && y >= ta.top && y <= ta.bottom { IDC_IBEAM } else { IDC_ARROW };
+            let over_chip = a.hit.chips.iter().any(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+            let cur = if !over_chip && x >= ta.left && x <= ta.right && y >= ta.top && y <= ta.bottom { IDC_IBEAM } else { IDC_ARROW };
             SetCursor(LoadCursorW(None, cur).ok());
             LRESULT(1)
         }

@@ -1,5 +1,5 @@
 //! Icons and thumbnails for any shell item (apps, files, folders, Control Panel tasks),
-//! returned as premultiplied BGRA pixels for Direct2D.
+//! returned as premultiplied BGRA pixels for Direct2D at exactly the requested pixel size.
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::SIZE;
@@ -17,7 +17,9 @@ pub struct Pixels {
 pub fn load(parsing: &str, size: i32, thumbnail: bool) -> Option<Pixels> {
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(parsing), None).ok()?;
-        let flags = if thumbnail { SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK };
+        // List icons: ask for the exact pixel size so the shell picks the best frame of the icon
+        // (256/48/32 px) and scales it with its own high-quality filter -> drawn 1:1, pixel-sharp.
+        let flags = if thumbnail { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY };
         let hbm = item.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
         let px = hbitmap_pixels(hbm);
         let _ = DeleteObject(hbm.into());

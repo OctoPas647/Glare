@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::*;
 const SHADERS: &str = include_str!("shaders.hlsl");
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct GlassConsts {
     pub bar: [f32; 4],
     pub panel: [f32; 4],
@@ -25,7 +25,8 @@ pub struct GlassConsts {
     pub params: [f32; 4],
     pub params2: [f32; 4],
     pub params3: [f32; 4],
-    pub _pad: [f32; 4],
+    /// x = 1: chromatic refraction (3 taps, Full tier), 0: single tap (Lite)
+    pub quality: [f32; 4],
 }
 
 #[repr(C)]
@@ -52,7 +53,17 @@ pub struct Gfx {
     _visual: IDCompositionVisual,
     effect: IDCompositionEffectGroup,
     swap: IDXGISwapChain1,
+    back: Option<ID3D11Texture2D>,
     back_rtv: Option<ID3D11RenderTargetView>,
+    visual: IDCompositionVisual,
+    /// the glass rendered once and reused while only the text on top changes
+    glass_cache: Option<Tex>,
+    last_glass: std::cell::Cell<Option<GlassConsts>>,
+    backdrop_dirty: std::cell::Cell<bool>,
+    /// Direct3D fell back to WARP (no usable GPU)
+    pub software: bool,
+    /// Lite tier: quarter-resolution, single-round blur
+    pub lite: bool,
     pub d2d: ID2D1DeviceContext,
     pub dwrite: IDWriteFactory,
     pub width: u32,
@@ -127,7 +138,8 @@ impl Gfx {
                 None,
                 Some(&mut ctx),
             );
-            if r.is_err() {
+            let software = r.is_err();
+            if software {
                 // no usable GPU: WARP software rasterizer
                 r = D3D11CreateDevice(
                     None,
@@ -165,6 +177,8 @@ impl Gfx {
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
             let visual = dcomp.CreateVisual()?;
             visual.SetContent(&swap)?;
+            // crisp text while the open/close spring scales the visual
+            let _ = visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
             let effect = dcomp.CreateEffectGroup()?;
             visual.SetEffect(&effect)?;
             target.SetRoot(&visual)?;
@@ -233,10 +247,17 @@ impl Gfx {
                 dxgi_device,
                 dcomp,
                 _target: target,
-                _visual: visual,
+                _visual: visual.clone(),
+                visual,
                 effect,
                 swap,
+                back: None,
                 back_rtv: None,
+                glass_cache: None,
+                last_glass: std::cell::Cell::new(None),
+                backdrop_dirty: std::cell::Cell::new(true),
+                software,
+                lite: false,
                 d2d,
                 dwrite,
                 width,
@@ -263,10 +284,12 @@ impl Gfx {
         unsafe {
             self.d2d.SetTarget(None);
             self.back_rtv = None;
+            self.back = None;
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let mut rtv = None;
             self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
             self.back_rtv = rtv;
+            self.back = Some(back);
             let surface: IDXGISurface = self.swap.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -290,6 +313,8 @@ impl Gfx {
         unsafe {
             self.d2d.SetTarget(None);
             self.back_rtv = None;
+            self.back = None;
+            self.glass_cache = None;
             self.ctx.ClearState();
             self.swap.ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
         }
@@ -331,16 +356,67 @@ impl Gfx {
 
     fn make_backdrop_textures(&mut self) -> windows::core::Result<()> {
         self.sharp = Some(self.tex(self.width, self.height, false)?);
-        let (hw, hh) = ((self.width / 2).max(1), (self.height / 2).max(1));
+        let div = if self.lite { 4 } else { 2 };
+        let (hw, hh) = ((self.width / div).max(1), (self.height / div).max(1));
         self.blur_a = Some(self.tex(hw, hh, true)?);
         self.blur_b = Some(self.tex(hw, hh, true)?);
+        self.glass_cache = Some(self.tex(self.width, self.height, true)?);
+        self.last_glass.set(None);
+        self.backdrop_dirty.set(true);
         Ok(())
+    }
+
+    /// Switch to the Lite tier (cheaper blur). Recreates the small blur targets once.
+    pub fn set_lite(&mut self, lite: bool) {
+        if self.lite != lite {
+            self.lite = lite;
+            let _ = self.make_backdrop_textures();
+        }
+    }
+
+    /// Milliseconds one glass pass takes on this PC (used to pick the tier once).
+    pub fn bench_glass(&self, k: &GlassConsts) -> f32 {
+        unsafe {
+            let qd = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            let mut q = None;
+            if self.device.CreateQuery(&qd, Some(&mut q)).is_err() {
+                return 0.0;
+            }
+            let Some(q) = q else { return 0.0 };
+            // warm up (shader compile in the driver), then time 3 passes
+            self.backdrop_dirty.set(true);
+            self.draw_glass(k);
+            self.ctx.End(&q);
+            let wait = |q: &ID3D11Query| {
+                let t = std::time::Instant::now();
+                loop {
+                    let mut done = windows::core::BOOL(0);
+                    let _ = self.ctx.GetData(q, Some(&mut done as *mut _ as _), 4, 0);
+                    if done.as_bool() || t.elapsed().as_millis() > 2000 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            };
+            wait(&q);
+            let t = std::time::Instant::now();
+            for _ in 0..3 {
+                self.backdrop_dirty.set(true);
+                self.blur_backdrop(1.3);
+                self.draw_glass(k);
+            }
+            self.ctx.End(&q);
+            wait(&q);
+            self.backdrop_dirty.set(true);
+            t.elapsed().as_secs_f32() * 1000.0 / 3.0
+        }
     }
 
     /// Upload CPU pixels (BGRA, top-down) of what's behind the window.
     pub fn upload_backdrop(&self, bgra: &[u8], w: u32, h: u32) {
+        self.backdrop_dirty.set(true);
         if let Some(s) = &self.sharp {
-            if w == s.w && h == s.h {
+            if w == s.w && h == s.h && bgra.len() >= (w * h * 4) as usize {
                 unsafe { self.ctx.UpdateSubresource(&s.tex, 0, None, bgra.as_ptr() as _, w * 4, 0) };
             }
         }
@@ -348,6 +424,7 @@ impl Gfx {
 
     /// Copy a region of a GPU texture (e.g. a screen capture frame) into the backdrop.
     pub fn copy_backdrop_from(&self, src: &ID3D11Texture2D, left: u32, top: u32) {
+        self.backdrop_dirty.set(true);
         if let Some(s) = &self.sharp {
             let mut d = D3D11_TEXTURE2D_DESC::default();
             unsafe { src.GetDesc(&mut d) };
@@ -393,6 +470,10 @@ impl Gfx {
             self.ctx.PSSetShaderResources(0, Some(&[Some(a.srv.clone()), None]));
             self.fullscreen(b.rtv.as_ref().unwrap(), b.w, b.h, &self.blur_ps);
             self.ctx.PSSetShaderResources(0, Some(&unbind));
+            self.backdrop_dirty.set(true);
+            if self.lite {
+                return; // one round at quarter resolution is already very soft
+            }
             // second, wider round for a creamier blur
             let c = BlurConsts { dir: [spread * 1.8 / a.w as f32, 0.0], _pad: [0.0; 2] };
             self.ctx.UpdateSubresource(&self.blur_cb, 0, None, &c as *const _ as _, 0, 0);
@@ -407,10 +488,31 @@ impl Gfx {
         }
     }
 
-    /// Clear to transparent and draw the glass shapes.
+    /// Clear to transparent and draw the glass shapes. The result is cached: while only the text
+    /// on top changes (typing, selection, row animations) the glass is copied, not re-rendered.
     pub fn draw_glass(&self, k: &GlassConsts) {
-        let (Some(s), Some(b), Some(rtv)) = (&self.sharp, &self.blur_b, &self.back_rtv) else { return };
+        let (Some(s), Some(b), Some(rtv), Some(back)) = (&self.sharp, &self.blur_b, &self.back_rtv, &self.back) else { return };
         unsafe {
+            if let Some(cache) = &self.glass_cache {
+                if !self.backdrop_dirty.get() && self.last_glass.get().as_ref() == Some(k) {
+                    self.ctx.CopyResource(back, &cache.tex);
+                    return;
+                }
+                let crtv = cache.rtv.as_ref().unwrap();
+                self.ctx.ClearRenderTargetView(crtv, &[0.0, 0.0, 0.0, 0.0]);
+                self.ctx.UpdateSubresource(&self.glass_cb, 0, None, k as *const _ as _, 0, 0);
+                self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.glass_cb.clone())]));
+                self.ctx.PSSetShaderResources(0, Some(&[Some(b.srv.clone()), Some(s.srv.clone())]));
+                self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+                self.fullscreen(crtv, self.width, self.height, &self.glass_ps);
+                let unbind: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                self.ctx.PSSetShaderResources(0, Some(&unbind));
+                self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.ctx.CopyResource(back, &cache.tex);
+                self.last_glass.set(Some(*k));
+                self.backdrop_dirty.set(false);
+                return;
+            }
             self.ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
             self.ctx.UpdateSubresource(&self.glass_cb, 0, None, k as *const _ as _, 0, 0);
             self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.glass_cb.clone())]));
@@ -422,10 +524,12 @@ impl Gfx {
         }
     }
 
-    /// Whole-window opacity (open/close fade), applied by the compositor for free.
-    pub fn set_opacity(&self, v: f32) {
+    /// Open/close spring: opacity and a scale around (cx, cy), applied by the compositor.
+    pub fn set_visual(&self, opacity: f32, scale: f32, cx: f32, cy: f32) {
+        let m = windows_numerics::Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: cx * (1.0 - scale), M32: cy * (1.0 - scale) };
         unsafe {
-            let _ = self.effect.SetOpacity2(v.clamp(0.0, 1.0));
+            let _ = self.visual.SetTransform2(&m);
+            let _ = self.effect.SetOpacity2(opacity.clamp(0.0, 1.0));
             let _ = self.dcomp.Commit();
         }
     }

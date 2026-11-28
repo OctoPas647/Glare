@@ -28,11 +28,20 @@ pub struct Update {
     pub url: String,
 }
 
+/// "0.2" from Cargo.toml's version
+fn major_minor() -> &'static str {
+    let v = env!("CARGO_PKG_VERSION");
+    match v.match_indices('.').nth(1) {
+        Some((i, _)) => &v[..i],
+        None => v,
+    }
+}
+
 pub fn version() -> String {
     if BUILD == 0 {
-        "0.1 (dev)".into()
+        format!("{} (dev)", major_minor())
     } else {
-        format!("0.1.{BUILD}")
+        format!("{}.{BUILD}", major_minor())
     }
 }
 

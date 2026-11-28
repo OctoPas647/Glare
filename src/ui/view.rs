@@ -1,9 +1,10 @@
-//! Layout + Direct2D drawing of the bar, results list and preview (on top of the glass).
+//! Layout + Direct2D drawing of the bar and the single-column List (on top of the glass),
+//! macOS Spotlight style: opens as the bar alone, results grow underneath in one column.
 
 use super::editor::Editor;
 use crate::search::result::*;
 use std::collections::HashMap;
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::HSTRING;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -11,17 +12,20 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 // ---- layout (DIPs) ----
 pub const MARGIN: f32 = 36.0;
-pub const WIDTH: f32 = 760.0;
-pub const BAR_H: f32 = 58.0;
-pub const GAP: f32 = 10.0;
-pub const PANEL_H: f32 = 440.0;
-pub const LIST_W: f32 = 330.0;
-pub const ROW_H: f32 = 46.0;
-pub const HEADER_H: f32 = 28.0;
+pub const WIDTH: f32 = 720.0;
+pub const BAR_H: f32 = 56.0;
+pub const GAP: f32 = 8.0;
+pub const MAX_PANEL_H: f32 = 436.0;
+pub const ROW_H: f32 = 44.0;
+pub const ANSWER_H: f32 = 60.0;
+pub const HEADER_H: f32 = 26.0;
+pub const ICON: f32 = 32.0;
 pub const CHIP: f32 = 32.0;
+pub const PAD: f32 = 6.0;
+pub const FOOTER_H: f32 = 26.0;
 
 pub fn window_size_dip() -> (f32, f32) {
-    (WIDTH + 2.0 * MARGIN, MARGIN + BAR_H + GAP + PANEL_H + MARGIN)
+    (WIDTH + 2.0 * MARGIN, MARGIN + BAR_H + GAP + MAX_PANEL_H + MARGIN)
 }
 
 pub fn bar_rect() -> D2D_RECT_F {
@@ -33,16 +37,21 @@ pub fn panel_rect(h: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: MARGIN, top, right: MARGIN + WIDTH, bottom: top + h }
 }
 
+/// Where the list content starts (y of content 0).
+pub fn list_top() -> f32 {
+    panel_rect(0.0).top + PAD
+}
+
 pub fn chip_rect(i: usize) -> D2D_RECT_F {
     let b = bar_rect();
-    let right = b.right - 14.0 - (3 - i) as f32 * (CHIP + 6.0);
+    let right = b.right - 12.0 - (3 - i) as f32 * (CHIP + 6.0);
     let top = b.top + (BAR_H - CHIP) / 2.0;
     D2D_RECT_F { left: right - CHIP, top, right, bottom: top + CHIP }
 }
 
 pub fn text_area() -> D2D_RECT_F {
     let b = bar_rect();
-    D2D_RECT_F { left: b.left + 52.0, top: b.top, right: chip_rect(0).left - 12.0, bottom: b.bottom }
+    D2D_RECT_F { left: b.left + 50.0, top: b.top, right: b.right - 18.0, bottom: b.bottom }
 }
 
 // ---- theme ----
@@ -60,6 +69,11 @@ pub struct Theme {
 
 pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
+}
+
+fn fade(mut c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    c.a *= a.clamp(0.0, 1.0);
+    c
 }
 
 impl Theme {
@@ -94,13 +108,15 @@ impl Theme {
 pub struct Fonts {
     pub query: IDWriteTextFormat,
     pub title: IDWriteTextFormat,
+    pub sub_right: IDWriteTextFormat,
     pub sub: IDWriteTextFormat,
     pub header: IDWriteTextFormat,
+    pub answer: IDWriteTextFormat,
     pub p_title: IDWriteTextFormat,
     pub p_body: IDWriteTextFormat,
     pub p_mono: IDWriteTextFormat,
-    pub big: IDWriteTextFormat,
     pub icon: IDWriteTextFormat,
+    pub icon_big: IDWriteTextFormat,
     pub chip: IDWriteTextFormat,
 }
 
@@ -141,23 +157,33 @@ impl Fonts {
         let mono = if font_exists(dw, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" };
         let icons = if font_exists(dw, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
         let chip = fmt(dw, icons, 15.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
-        let icon = fmt(dw, icons, 18.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+        let icon = fmt(dw, icons, 19.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+        let icon_big = fmt(dw, icons, 64.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+        let sub_right = fmt(dw, ui, 12.5, DWRITE_FONT_WEIGHT_NORMAL, true, false);
+        let title = fmt(dw, ui, 15.0, DWRITE_FONT_WEIGHT_NORMAL, true, false);
+        let answer = fmt(dw, display, 23.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false);
         unsafe {
-            for f in [&chip, &icon] {
+            for f in [&chip, &icon, &icon_big] {
                 let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+            let _ = sub_right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            for f in [&sub_right, &title, &answer] {
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
         }
         Fonts {
-            query: fmt(dw, display, 23.0, DWRITE_FONT_WEIGHT_NORMAL, false, false),
-            title: fmt(dw, ui, 14.5, DWRITE_FONT_WEIGHT_NORMAL, true, false),
-            sub: fmt(dw, ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL, true, false),
+            query: fmt(dw, display, 22.0, DWRITE_FONT_WEIGHT_NORMAL, false, false),
+            title,
+            sub_right,
+            sub: fmt(dw, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, true, false),
             header: fmt(dw, ui, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false),
+            answer,
             p_title: fmt(dw, display, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, true),
             p_body: fmt(dw, ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false, true),
             p_mono: fmt(dw, mono, 11.5, DWRITE_FONT_WEIGHT_NORMAL, false, false),
-            big: fmt(dw, display, 40.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, true, true),
             icon,
+            icon_big,
             chip,
         }
     }
@@ -175,7 +201,10 @@ pub fn lines(results: &[SearchResult]) -> Vec<Line> {
     let mut last: Option<Category> = None;
     for (i, r) in results.iter().enumerate() {
         if last != Some(r.category) {
-            out.push(Line::Header(r.category));
+            // the answer row speaks for itself; everything else gets a small section title
+            if r.category != Category::Answer || i > 0 {
+                out.push(Line::Header(r.category));
+            }
             last = Some(r.category);
         }
         out.push(Line::Row(i));
@@ -183,18 +212,19 @@ pub fn lines(results: &[SearchResult]) -> Vec<Line> {
     out
 }
 
-pub fn line_height(l: &Line) -> f32 {
+pub fn line_height(l: &Line, results: &[SearchResult]) -> f32 {
     match l {
         Line::Header(_) => HEADER_H,
+        Line::Row(i) if results.get(*i).map(|r| r.category == Category::Answer).unwrap_or(false) => ANSWER_H,
         Line::Row(_) => ROW_H,
     }
 }
 
-/// y of a result row inside the list content (before scroll).
-pub fn row_y(lines: &[Line], idx: usize) -> Option<(f32, f32)> {
-    let mut y = 6.0;
+/// y of a result row inside the list content (before scroll), and its height.
+pub fn row_y(lines: &[Line], results: &[SearchResult], idx: usize) -> Option<(f32, f32)> {
+    let mut y = 0.0;
     for l in lines {
-        let h = line_height(l);
+        let h = line_height(l, results);
         if let Line::Row(i) = l {
             if *i == idx {
                 return Some((y, h));
@@ -205,8 +235,64 @@ pub fn row_y(lines: &[Line], idx: usize) -> Option<(f32, f32)> {
     None
 }
 
-pub fn content_height(lines: &[Line]) -> f32 {
-    6.0 + lines.iter().map(line_height).sum::<f32>() + 6.0
+pub fn content_height(lines: &[Line], results: &[SearchResult]) -> f32 {
+    lines.iter().map(|l| line_height(l, results)).sum::<f32>()
+}
+
+/// Panel height for this content: grows with the results up to the maximum.
+pub fn panel_height_for(lines: &[Line], results: &[SearchResult], footer: bool) -> f32 {
+    if lines.is_empty() {
+        return 0.0;
+    }
+    (content_height(lines, results) + 2.0 * PAD + if footer { FOOTER_H } else { 0.0 }).min(MAX_PANEL_H)
+}
+
+/// What a result is, for the selection echo: "Application", "Folder", "Settings", ...
+pub fn kind_label(r: &SearchResult) -> String {
+    let k = r.key.as_str();
+    let by_key = if k.starts_with("app:") {
+        Some("Application")
+    } else if k.starts_with("set:") || k.starts_with("cpl:") {
+        Some("Settings")
+    } else if k.starts_with("clip:") {
+        Some("Clipboard")
+    } else if k.starts_with("hist:") {
+        Some("Search History")
+    } else if k.starts_with("url:") {
+        Some("Website")
+    } else if k.starts_with("web:") {
+        Some("Search the web")
+    } else {
+        None
+    };
+    if let Some(s) = by_key {
+        return s.into();
+    }
+    match r.category {
+        Category::Applications => "Application",
+        Category::Settings => "Settings",
+        Category::Documents => "Document",
+        Category::Folders => "Folder",
+        Category::Images => "Image",
+        Category::Videos => "Video",
+        Category::Music => "Music",
+        Category::OtherFiles => "File",
+        Category::Actions => "Action",
+        Category::Clipboard => "Clipboard",
+        Category::Browser => "Bookmark",
+        Category::History | Category::Recent => "Search History",
+        Category::Web => "Web",
+        Category::Command => "PowerShell",
+        Category::Ai => "Ask",
+        Category::Answer => "Answer",
+        Category::TopHit | Category::Suggested => match &r.preview {
+            Preview::App { .. } => "Application",
+            Preview::Folder { .. } => "Folder",
+            Preview::File { .. } => "File",
+            _ => "Top Hit",
+        },
+    }
+    .into()
 }
 
 // ---- drawing helpers ----
@@ -215,13 +301,19 @@ pub struct Painter<'a> {
     pub dw: &'a IDWriteFactory,
     pub fonts: &'a Fonts,
     pub theme: Theme,
+    pub scale: f32,
     brush: ID2D1SolidColorBrush,
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(ctx: &'a ID2D1DeviceContext, dw: &'a IDWriteFactory, fonts: &'a Fonts, theme: Theme) -> Painter<'a> {
+    pub fn new(ctx: &'a ID2D1DeviceContext, dw: &'a IDWriteFactory, fonts: &'a Fonts, theme: Theme, scale: f32) -> Painter<'a> {
         let brush = unsafe { ctx.CreateSolidColorBrush(&theme.text, None).expect("brush") };
-        Painter { ctx, dw, fonts, theme, brush }
+        Painter { ctx, dw, fonts, theme, scale, brush }
+    }
+
+    /// Round a DIP coordinate to the physical pixel grid (sharp edges and icons).
+    pub fn snap(&self, v: f32) -> f32 {
+        (v * self.scale).round() / self.scale
     }
 
     pub fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
@@ -230,7 +322,7 @@ impl<'a> Painter<'a> {
     }
 
     pub fn text(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F) {
-        if s.is_empty() {
+        if s.is_empty() || c.a <= 0.003 {
             return;
         }
         let w: Vec<u16> = s.encode_utf16().collect();
@@ -241,7 +333,22 @@ impl<'a> Painter<'a> {
 
     pub fn layout(&self, s: &str, f: &IDWriteTextFormat, max_w: f32, max_h: f32) -> Option<IDWriteTextLayout> {
         let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe { self.dw.CreateTextLayout(&w, f, max_w, max_h).ok() }
+        unsafe { self.dw.CreateTextLayout(&w, f, max_w.max(1.0), max_h.max(1.0)).ok() }
+    }
+
+    pub fn width_of(&self, s: &str, f: &IDWriteTextFormat) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        self.layout(s, f, 4000.0, 60.0)
+            .map(|l| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                unsafe {
+                    let _ = l.GetMetrics(&mut m);
+                }
+                m.widthIncludingTrailingWhitespace
+            })
+            .unwrap_or(0.0)
     }
 
     pub fn draw_layout(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: D2D1_COLOR_F) {
@@ -249,6 +356,9 @@ impl<'a> Painter<'a> {
     }
 
     pub fn fill_round(&self, r: D2D_RECT_F, radius: f32, c: D2D1_COLOR_F) {
+        if c.a <= 0.003 {
+            return;
+        }
         unsafe {
             self.ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, self.color(c));
         }
@@ -262,9 +372,14 @@ impl<'a> Painter<'a> {
         self.text(&g.to_string(), f, r, c);
     }
 
+    /// Draws a bitmap; when it maps 1:1 onto physical pixels it is copied untouched (sharpest).
     pub fn bitmap(&self, b: &ID2D1Bitmap1, r: D2D_RECT_F, opacity: f32) {
         unsafe {
-            self.ctx.DrawBitmap(b, Some(&r), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            let size = b.GetPixelSize();
+            let r = D2D_RECT_F { left: self.snap(r.left), top: self.snap(r.top), right: self.snap(r.right), bottom: self.snap(r.bottom) };
+            let exact = ((r.right - r.left) * self.scale - size.width as f32).abs() < 0.5 && ((r.bottom - r.top) * self.scale - size.height as f32).abs() < 0.5;
+            let mode = if exact { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            self.ctx.DrawBitmap(b, Some(&r), opacity, mode, None, None);
         }
     }
 
@@ -290,32 +405,62 @@ pub fn make_bitmap(ctx: &ID2D1DeviceContext, w: u32, h: u32, data: &[u8]) -> Opt
 }
 
 // ---- the frame ----
+
+/// The bar showing the selected result (macOS selection echo).
+#[derive(Clone, PartialEq, Default)]
+pub struct Echo {
+    pub typed: String,
+    pub name: String,
+    pub kind: String,
+}
+
 pub struct Frame<'a> {
     pub editor: &'a Editor,
     pub ghost: Option<&'a str>,
+    /// "= 4" after the query
+    pub inline: Option<&'a str>,
+    pub echo: Option<&'a Echo>,
+    pub echo_prev: Option<&'a Echo>,
+    /// 0..1 cross-fade from echo_prev to echo (or to the typed text)
+    pub echo_t: f32,
     pub caret_on: bool,
     pub filter: Filter,
     pub results: &'a [SearchResult],
     pub lines: &'a [Line],
     pub selected: usize,
+    /// animated selection highlight (content y, height)
+    pub sel_y: f32,
+    pub sel_h: f32,
     pub hover: Option<usize>,
     pub scroll: f32,
     pub panel_h: f32,
     pub text_scroll: f32,
     pub icons: &'a HashMap<String, Option<ID2D1Bitmap1>>,
-    pub preview_image: Option<&'a ID2D1Bitmap1>,
-    pub preview_lines: &'a [String],
-    pub preview_meta: &'a str,
+    /// per result: appear progress 0..1 (staggered fade + slide)
+    pub row_anim: &'a [f32],
+    /// category buttons, faded in while the mouse is over the bar
+    pub chips_alpha: f32,
+    /// 0..1: list content fade (switching between list / output / peek)
+    pub content_alpha: f32,
     pub status: &'a str,
     pub placeholder: &'a str,
-    /// live PowerShell output / AI chat shown in the preview area
+    /// live PowerShell output / AI chat, full width
     pub stream: Option<StreamInfo<'a>>,
+    /// big preview card
+    pub peek: Option<PeekInfo<'a>>,
 }
 
 pub struct StreamInfo<'a> {
     pub text: &'a str,
     pub running: bool,
     pub chat: bool,
+}
+
+pub struct PeekInfo<'a> {
+    pub result: &'a SearchResult,
+    pub image: Option<&'a ID2D1Bitmap1>,
+    pub meta: &'a str,
+    pub lines: &'a [String],
 }
 
 pub struct HitMap {
@@ -344,75 +489,62 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
 
     // ---------- bar ----------
     let bar = bar_rect();
-    p.glyph('\u{E721}', &p.fonts.icon, D2D_RECT_F { left: bar.left + 14.0, top: bar.top, right: bar.left + 46.0, bottom: bar.bottom }, th.text2);
+    p.glyph('\u{E721}', &p.fonts.icon, D2D_RECT_F { left: bar.left + 12.0, top: bar.top, right: bar.left + 46.0, bottom: bar.bottom }, th.text2);
 
     let ta = text_area();
     let mut x0 = ta.left;
-    // filter token (like macOS 27's scoped search)
+    // filter token (like macOS' scoped search)
     if let Some((_, g, name)) = CHIPS.iter().find(|c| c.0 == f.filter) {
-        let label = format!("{g}  {name}");
-        if let Some(l) = p.layout(name, &p.fonts.sub, 300.0, 30.0) {
-            let mut m = DWRITE_TEXT_METRICS::default();
-            unsafe {
-                let _ = l.GetMetrics(&mut m);
-            }
-            let w = m.width + 34.0;
-            let r = D2D_RECT_F { left: x0, top: bar.top + 15.0, right: x0 + w, bottom: bar.bottom - 15.0 };
-            p.fill_round(r, 14.0, th.accent);
-            p.glyph(*g, &p.fonts.chip, D2D_RECT_F { left: r.left + 4.0, top: r.top, right: r.left + 26.0, bottom: r.bottom }, rgba(1.0, 1.0, 1.0, 0.95));
-            p.draw_layout(&l, r.left + 26.0, r.top + (r.bottom - r.top - m.height) / 2.0, rgba(1.0, 1.0, 1.0, 0.95));
-            x0 = r.right + 10.0;
-        }
-        let _ = label;
+        let w = p.width_of(name, &p.fonts.sub) + 34.0;
+        let r = D2D_RECT_F { left: x0, top: bar.top + 14.0, right: x0 + w, bottom: bar.bottom - 14.0 };
+        p.fill_round(r, 14.0, th.accent);
+        p.glyph(*g, &p.fonts.chip, D2D_RECT_F { left: r.left + 4.0, top: r.top, right: r.left + 26.0, bottom: r.bottom }, rgba(1.0, 1.0, 1.0, 0.95));
+        p.text(name, &p.fonts.sub, D2D_RECT_F { left: r.left + 26.0, top: r.top + 6.0, right: r.right, bottom: r.bottom }, rgba(1.0, 1.0, 1.0, 0.95));
+        x0 = r.right + 10.0;
     }
 
-    let text = f.editor.text();
-    let text_rect = D2D_RECT_F { left: x0, top: ta.top, right: ta.right, bottom: ta.bottom };
+    let chips_on = f.chips_alpha > 0.01;
+    let text_right = if chips_on { ta.right - f.chips_alpha * (4.0 * (CHIP + 6.0) + 4.0) } else { ta.right };
+    let text_rect = D2D_RECT_F { left: x0, top: ta.top, right: text_right.max(x0 + 40.0), bottom: ta.bottom };
+    let ty = ta.top + 14.0;
     p.clip(text_rect);
-    if text.is_empty() {
-        p.text(f.placeholder, &p.fonts.query, D2D_RECT_F { left: x0, top: ta.top + 13.0, right: ta.right, bottom: ta.bottom }, th.text3);
-        if f.caret_on {
-            p.fill(D2D_RECT_F { left: x0, top: ta.top + 16.0, right: x0 + 1.6, bottom: ta.bottom - 16.0 }, th.accent);
-        }
-    } else if let Some(l) = p.layout(&text, &p.fonts.query, 4000.0, 40.0) {
-        let tx = x0 - f.text_scroll;
-        let ty = ta.top + 13.0;
-        // selection
-        if f.editor.has_selection() {
-            let (a, b) = f.editor.selection();
-            let (xa, xb) = (caret_x(&l, f.editor.utf16_index(a)), caret_x(&l, f.editor.utf16_index(b)));
-            let mut sel = th.accent;
-            sel.a = 0.35;
-            p.fill_round(D2D_RECT_F { left: tx + xa, top: ta.top + 14.0, right: tx + xb, bottom: ta.bottom - 14.0 }, 3.0, sel);
-        }
-        p.draw_layout(&l, tx, ty, th.text);
-        let mut m = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            let _ = l.GetMetrics(&mut m);
-        }
-        if let Some(g) = f.ghost {
-            if f.editor.at_end() {
-                p.text(g, &p.fonts.query, D2D_RECT_F { left: tx + m.widthIncludingTrailingWhitespace, top: ty, right: ta.right + 4000.0, bottom: ta.bottom }, th.text3);
+    let t = f.echo_t.clamp(0.0, 1.0);
+    match (f.echo, f.echo_prev) {
+        (Some(e), prev) => {
+            if let Some(pe) = prev.filter(|_| t < 1.0) {
+                draw_echo(p, pe, x0, ty - 5.0 * t, 1.0 - t);
+            } else if t < 1.0 {
+                draw_typed(p, f, x0, ty - 5.0 * t, 1.0 - t, text_rect);
             }
+            draw_echo(p, e, x0, ty + 5.0 * (1.0 - t), t);
         }
-        if f.caret_on && !f.editor.has_selection() {
-            let cx = tx + caret_x(&l, f.editor.utf16_index(f.editor.caret));
-            p.fill(D2D_RECT_F { left: cx, top: ta.top + 16.0, right: cx + 1.6, bottom: ta.bottom - 16.0 }, th.accent);
+        (None, Some(pe)) if t < 1.0 => {
+            draw_echo(p, pe, x0, ty - 5.0 * t, 1.0 - t);
+            draw_typed(p, f, x0, ty + 5.0 * (1.0 - t), t, text_rect);
         }
+        _ => draw_typed(p, f, x0, ty, 1.0, text_rect),
     }
     p.unclip();
 
-    // category buttons
-    for (i, (flt, g, _)) in CHIPS.iter().enumerate() {
-        let r = chip_rect(i);
-        if f.filter == *flt {
-            p.fill_round(r, CHIP / 2.0, th.accent);
-            p.glyph(*g, &p.fonts.chip, r, rgba(1.0, 1.0, 1.0, 0.95));
-        } else {
-            p.fill_round(r, CHIP / 2.0, th.hover);
-            p.glyph(*g, &p.fonts.chip, r, th.text2);
+    // category buttons: only while the mouse is over the bar
+    if chips_on {
+        for (i, (flt, g, _)) in CHIPS.iter().enumerate() {
+            let mut r = chip_rect(i);
+            // slide in from the right a little while fading
+            let dx = (1.0 - f.chips_alpha) * 10.0 * (4 - i) as f32;
+            r.left += dx;
+            r.right += dx;
+            if f.filter == *flt {
+                p.fill_round(r, CHIP / 2.0, fade(th.accent, f.chips_alpha));
+                p.glyph(*g, &p.fonts.chip, r, rgba(1.0, 1.0, 1.0, 0.95 * f.chips_alpha));
+            } else {
+                p.fill_round(r, CHIP / 2.0, fade(th.hover, f.chips_alpha));
+                p.glyph(*g, &p.fonts.chip, r, fade(th.text2, f.chips_alpha));
+            }
+            if f.chips_alpha > 0.5 {
+                hit.chips.push((r, *flt));
+            }
         }
-        hit.chips.push((r, *flt));
     }
 
     // ---------- panel ----------
@@ -420,65 +552,169 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
         return hit;
     }
     let panel = panel_rect(f.panel_h);
-    let list = D2D_RECT_F { left: panel.left + 8.0, top: panel.top, right: panel.left + LIST_W, bottom: panel.bottom };
+    let ca = f.content_alpha;
+    if let Some(s) = &f.stream {
+        let pv = D2D_RECT_F { left: panel.left + 22.0, top: panel.top + 16.0, right: panel.right - 22.0, bottom: panel.bottom - if f.status.is_empty() { 14.0 } else { FOOTER_H + 4.0 } };
+        p.clip(D2D_RECT_F { left: panel.left + 4.0, top: panel.top + 6.0, right: panel.right - 4.0, bottom: pv.bottom });
+        draw_stream(p, s, pv, ca);
+        p.unclip();
+    } else if let Some(pk) = &f.peek {
+        p.clip(D2D_RECT_F { left: panel.left, top: panel.top, right: panel.right, bottom: panel.bottom });
+        draw_peek(p, f, pk, panel, ca);
+        p.unclip();
+    } else {
+        draw_list(p, f, panel, &mut hit);
+    }
+    if !f.status.is_empty() {
+        p.fill(D2D_RECT_F { left: panel.left + 16.0, top: panel.bottom - FOOTER_H, right: panel.right - 16.0, bottom: panel.bottom - FOOTER_H + 1.0 }, th.line);
+        p.text(f.status, &p.fonts.sub, D2D_RECT_F { left: panel.left + 20.0, top: panel.bottom - FOOTER_H + 6.0, right: panel.right - 20.0, bottom: panel.bottom - 2.0 }, th.text3);
+    }
+    hit
+}
+
+/// The query as typed: selection, text, ghost completion, inline answer, caret.
+fn draw_typed(p: &Painter, f: &Frame, x0: f32, ty: f32, alpha: f32, area: D2D_RECT_F) {
+    let th = p.theme;
+    let text = f.editor.text();
+    if alpha <= 0.003 {
+        return;
+    }
+    if text.is_empty() {
+        p.text(f.placeholder, &p.fonts.query, D2D_RECT_F { left: x0, top: ty, right: area.right, bottom: area.bottom }, fade(th.text3, alpha));
+        if f.caret_on && alpha > 0.5 {
+            p.fill(D2D_RECT_F { left: p.snap(x0), top: area.top + 16.0, right: p.snap(x0) + 1.6, bottom: area.bottom - 16.0 }, th.accent);
+        }
+        return;
+    }
+    let Some(l) = p.layout(&text, &p.fonts.query, 4000.0, 40.0) else { return };
+    let tx = x0 - f.text_scroll;
+    if f.editor.has_selection() {
+        let (a, b) = f.editor.selection();
+        let (xa, xb) = (caret_x(&l, f.editor.utf16_index(a)), caret_x(&l, f.editor.utf16_index(b)));
+        p.fill_round(D2D_RECT_F { left: tx + xa, top: area.top + 14.0, right: tx + xb, bottom: area.bottom - 14.0 }, 3.0, fade(th.accent, 0.35 * alpha));
+    }
+    p.draw_layout(&l, tx, ty, fade(th.text, alpha));
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe {
+        let _ = l.GetMetrics(&mut m);
+    }
+    if f.editor.at_end() {
+        let after = tx + m.widthIncludingTrailingWhitespace;
+        if let Some(g) = f.ghost {
+            p.text(g, &p.fonts.query, D2D_RECT_F { left: after, top: ty, right: area.right + 4000.0, bottom: area.bottom }, fade(th.text3, alpha));
+        } else if let Some(ans) = f.inline {
+            let gap = if text.ends_with(' ') { 0.0 } else { 6.0 };
+            p.text(ans, &p.fonts.query, D2D_RECT_F { left: after + gap, top: ty, right: area.right + 4000.0, bottom: area.bottom }, fade(th.text3, alpha));
+        }
+    }
+    if f.caret_on && !f.editor.has_selection() && alpha > 0.5 {
+        let cx = p.snap(tx + caret_x(&l, f.editor.utf16_index(f.editor.caret)));
+        p.fill(D2D_RECT_F { left: cx, top: area.top + 16.0, right: cx + 1.6, bottom: area.bottom - 16.0 }, th.accent);
+    }
+}
+
+/// "spo" + "tify" (highlighted like a completion) + " — Application"
+fn draw_echo(p: &Painter, e: &Echo, x: f32, ty: f32, alpha: f32) {
+    if alpha <= 0.003 {
+        return;
+    }
+    let th = p.theme;
+    let font = &p.fonts.query;
+    let r = |x: f32| D2D_RECT_F { left: x, top: ty, right: x + 4000.0, bottom: ty + 34.0 };
+    let typed = e.typed.trim_start();
+    let starts = !typed.is_empty() && e.name.to_lowercase().starts_with(&typed.to_lowercase());
+    let mut cx = x;
+    if starts {
+        let head: String = e.name.chars().take(typed.chars().count()).collect();
+        let tail: String = e.name.chars().skip(typed.chars().count()).collect();
+        p.text(&head, font, r(cx), fade(th.text, alpha));
+        cx += p.width_of(&head, font);
+        let tw = p.width_of(&tail, font);
+        if tw > 0.0 {
+            p.fill_round(D2D_RECT_F { left: cx, top: ty + 1.0, right: cx + tw, bottom: ty + 29.0 }, 3.0, fade(th.accent, 0.30 * alpha));
+        }
+        p.text(&tail, font, r(cx), fade(th.text, alpha));
+        cx += tw;
+    } else {
+        p.text(&e.name, font, r(cx), fade(th.text, alpha));
+        cx += p.width_of(&e.name, font);
+    }
+    if !e.kind.is_empty() {
+        p.text(&format!(" — {}", e.kind), font, r(cx), fade(th.text3, alpha));
+    }
+}
+
+fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
+    let th = p.theme;
+    let ca = f.content_alpha;
+    let bottom = if f.status.is_empty() { panel.bottom } else { panel.bottom - FOOTER_H };
+    let list = D2D_RECT_F { left: panel.left + 8.0, top: panel.top + 2.0, right: panel.right - 8.0, bottom: bottom - 2.0 };
     p.clip(list);
-    let mut y = list.top + 6.0 - f.scroll;
+    let top = list_top() - f.scroll;
+
+    // gliding selection highlight
+    if !f.results.is_empty() && f.sel_h > 1.0 {
+        let r = D2D_RECT_F { left: list.left, top: top + f.sel_y + 1.0, right: list.right, bottom: top + f.sel_y + f.sel_h - 1.0 };
+        p.fill_round(r, 10.0, fade(th.accent, ca));
+    }
+
+    let mut y = top;
     for l in f.lines {
-        let h = line_height(l);
-        if y + h >= list.top && y <= list.bottom {
+        let h = line_height(l, f.results);
+        if y + h >= list.top - 12.0 && y <= list.bottom + 12.0 {
             match l {
                 Line::Header(c) => {
-                    p.text(c.header(), &p.fonts.header, D2D_RECT_F { left: list.left + 12.0, top: y + 9.0, right: list.right - 8.0, bottom: y + h }, th.text3);
+                    p.text(c.header(), &p.fonts.header, D2D_RECT_F { left: list.left + 12.0, top: y + 8.0, right: list.right - 8.0, bottom: y + h }, fade(th.text3, ca));
                 }
                 Line::Row(i) => {
                     let r = &f.results[*i];
-                    let row = D2D_RECT_F { left: list.left, top: y + 1.0, right: list.right - 6.0, bottom: y + h - 1.0 };
+                    let a = f.row_anim.get(*i).copied().unwrap_or(1.0) * ca;
+                    let dy = (1.0 - f.row_anim.get(*i).copied().unwrap_or(1.0)) * 8.0;
+                    let row = D2D_RECT_F { left: list.left, top: y + 1.0 + dy, right: list.right, bottom: y + h - 1.0 + dy };
                     let selected = *i == f.selected;
-                    if selected {
-                        p.fill_round(row, 10.0, th.accent);
-                    } else if f.hover == Some(*i) {
-                        p.fill_round(row, 10.0, th.hover);
+                    if !selected && f.hover == Some(*i) {
+                        p.fill_round(row, 10.0, fade(th.hover, a));
                     }
-                    let (tc, sc) = if selected { (rgba(1.0, 1.0, 1.0, 1.0), rgba(1.0, 1.0, 1.0, 0.78)) } else { (th.text, th.text2) };
-                    let ir = D2D_RECT_F { left: row.left + 10.0, top: row.top + 8.0, right: row.left + 38.0, bottom: row.top + 36.0 };
-                    draw_icon(p, &r.icon, ir, f.icons, if selected { rgba(1.0, 1.0, 1.0, 0.95) } else { th.text2 });
-                    let tx = row.left + 48.0;
-                    if r.subtitle.is_empty() {
-                        p.text(&r.title, &p.fonts.title, D2D_RECT_F { left: tx, top: row.top + 12.0, right: row.right - 10.0, bottom: row.bottom }, tc);
-                    } else {
-                        p.text(&r.title, &p.fonts.title, D2D_RECT_F { left: tx, top: row.top + 4.0, right: row.right - 10.0, bottom: row.top + 24.0 }, tc);
-                        p.text(&r.subtitle, &p.fonts.sub, D2D_RECT_F { left: tx, top: row.top + 24.0, right: row.right - 10.0, bottom: row.bottom - 2.0 }, sc);
-                    }
-                    hit.rows.push((row, *i));
+                    draw_row(p, f, r, row, selected, a);
+                    hit.rows.push((D2D_RECT_F { left: row.left, top: y + 1.0, right: row.right, bottom: y + h - 1.0 }, *i));
                 }
             }
         }
         y += h;
     }
     p.unclip();
+}
 
-    // separator
-    p.fill(D2D_RECT_F { left: panel.left + LIST_W + 6.0, top: panel.top + 14.0, right: panel.left + LIST_W + 7.0, bottom: panel.bottom - 14.0 }, th.line);
-
-    // ---------- preview / live output ----------
-    let pv = D2D_RECT_F { left: panel.left + LIST_W + 22.0, top: panel.top + 18.0, right: panel.right - 22.0, bottom: panel.bottom - 30.0 };
-    if let Some(s) = &f.stream {
-        p.clip(D2D_RECT_F { left: pv.left - 4.0, top: panel.top + 8.0, right: panel.right, bottom: pv.bottom });
-        draw_stream(p, s, pv);
-        p.unclip();
-    } else if let Some(sel) = f.results.get(f.selected) {
-        p.clip(D2D_RECT_F { left: pv.left - 4.0, top: panel.top, right: panel.right, bottom: panel.bottom });
-        draw_preview(p, f, sel, pv);
-        p.unclip();
+fn draw_row(p: &Painter, f: &Frame, r: &SearchResult, row: D2D_RECT_F, selected: bool, a: f32) {
+    let th = p.theme;
+    let (tc, sc) = if selected { (rgba(1.0, 1.0, 1.0, a), rgba(1.0, 1.0, 1.0, 0.78 * a)) } else { (fade(th.text, a), fade(th.text2, a)) };
+    let h = row.bottom - row.top;
+    let ix = row.left + 10.0;
+    let iy = row.top + (h - ICON) / 2.0;
+    let ir = D2D_RECT_F { left: p.snap(ix), top: p.snap(iy), right: p.snap(ix) + ICON, bottom: p.snap(iy) + ICON };
+    draw_icon(p, &r.icon, ir, f.icons, if selected { rgba(1.0, 1.0, 1.0, 0.95 * a) } else { fade(th.text2, a) }, a);
+    let tx = ir.right + 12.0;
+    let right = row.right - 14.0;
+    let avail = right - tx;
+    if r.category == Category::Answer {
+        let tw = p.width_of(&r.title, &p.fonts.answer).min(avail * 0.62);
+        p.text(&r.title, &p.fonts.answer, D2D_RECT_F { left: tx, top: row.top, right: tx + tw + 2.0, bottom: row.bottom }, tc);
+        if !r.subtitle.is_empty() {
+            p.text(&r.subtitle, &p.fonts.sub_right, D2D_RECT_F { left: tx + tw + 18.0, top: row.top, right, bottom: row.bottom }, sc);
+        }
+        return;
     }
-    if !f.status.is_empty() {
-        p.text(f.status, &p.fonts.sub, D2D_RECT_F { left: panel.left + LIST_W + 22.0, top: panel.bottom - 24.0, right: panel.right - 16.0, bottom: panel.bottom - 4.0 }, th.text3);
+    let sub_w = if r.subtitle.is_empty() { 0.0 } else { p.width_of(&r.subtitle, &p.fonts.sub_right) };
+    // the name wins; the grey text takes what's left (at least a little)
+    let tw = p.width_of(&r.title, &p.fonts.title).min(avail - sub_w.min(avail * 0.38) - 16.0).max(avail * 0.45).min(avail);
+    p.text(&r.title, &p.fonts.title, D2D_RECT_F { left: tx, top: row.top, right: tx + tw + 1.0, bottom: row.bottom }, tc);
+    if !r.subtitle.is_empty() && tx + tw + 16.0 < right {
+        p.text(&r.subtitle, &p.fonts.sub_right, D2D_RECT_F { left: tx + tw + 16.0, top: row.top, right, bottom: row.bottom }, sc);
     }
-    hit
 }
 
 /// Streamed text, pinned to the bottom like a terminal (newest output visible).
-fn draw_stream(p: &Painter, s: &StreamInfo, pv: D2D_RECT_F) {
+fn draw_stream(p: &Painter, s: &StreamInfo, pv: D2D_RECT_F, alpha: f32) {
     let th = p.theme;
     let font = if s.chat { &p.fonts.p_body } else { &p.fonts.p_mono };
     let mut text = s.text.to_string();
@@ -486,7 +722,7 @@ fn draw_stream(p: &Painter, s: &StreamInfo, pv: D2D_RECT_F) {
         text.push_str(if s.chat { " ▍" } else { "▍" });
     }
     if text.trim().is_empty() {
-        p.text(if s.chat { "…" } else { "(no output yet)" }, &p.fonts.p_body, pv, th.text3);
+        p.text(if s.chat { "…" } else { "(no output yet)" }, &p.fonts.p_body, pv, fade(th.text3, alpha));
         return;
     }
     let w = pv.right - pv.left;
@@ -501,8 +737,58 @@ fn draw_stream(p: &Painter, s: &StreamInfo, pv: D2D_RECT_F) {
         }
         let box_h = pv.bottom - pv.top;
         let y = if m.height > box_h { pv.bottom - m.height } else { pv.top };
-        p.draw_layout(&l, pv.left, y, th.text);
+        p.draw_layout(&l, pv.left, y, fade(th.text, alpha));
     }
+}
+
+fn draw_peek(p: &Painter, f: &Frame, pk: &PeekInfo, panel: D2D_RECT_F, alpha: f32) {
+    let th = p.theme;
+    let r = pk.result;
+    let inner = D2D_RECT_F { left: panel.left + 24.0, top: panel.top + 20.0, right: panel.right - 24.0, bottom: panel.bottom - 20.0 };
+    if let Preview::Text(t) = &r.preview {
+        p.text(&r.title, &p.fonts.p_title, D2D_RECT_F { left: inner.left, top: inner.top, right: inner.right, bottom: inner.top + 30.0 }, fade(th.text, alpha));
+        if let Some(l) = p.layout(t, &p.fonts.p_body, inner.right - inner.left, inner.bottom - inner.top - 40.0) {
+            p.draw_layout(&l, inner.left, inner.top + 40.0, fade(th.text, alpha));
+        }
+        return;
+    }
+    // image / big icon on the left, details on the right
+    let side = (inner.bottom - inner.top).min(256.0);
+    let img_r = D2D_RECT_F { left: inner.left, top: inner.top, right: inner.left + side, bottom: inner.top + side };
+    if let Some(b) = pk.image {
+        let size = unsafe { b.GetPixelSize() };
+        let (bw, bh) = (size.width as f32 / p.scale, size.height as f32 / p.scale);
+        let s = (side / bw).min(side / bh).min(1.0);
+        let (w, h) = (bw * s, bh * s);
+        let x = img_r.left + (side - w) / 2.0;
+        let y = img_r.top + (side - h) / 2.0;
+        p.bitmap(b, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, alpha);
+    } else {
+        match &r.icon {
+            Icon::Glyph(g) => p.glyph(*g, &p.fonts.icon_big, img_r, fade(th.text2, alpha)),
+            _ => draw_icon(p, &r.icon, D2D_RECT_F { left: img_r.left + side / 2.0 - 48.0, top: img_r.top + side / 2.0 - 48.0, right: img_r.left + side / 2.0 + 48.0, bottom: img_r.top + side / 2.0 + 48.0 }, f.icons, fade(th.text2, alpha), alpha),
+        }
+    }
+    let x = img_r.right + 24.0;
+    let w = inner.right - x;
+    p.text(&r.title, &p.fonts.p_title, D2D_RECT_F { left: x, top: inner.top, right: inner.right, bottom: inner.top + 56.0 }, fade(th.text, alpha));
+    let mut y = inner.top + 58.0;
+    if let Some(l) = p.layout(pk.meta, &p.fonts.sub, w, 90.0) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut m);
+        }
+        p.draw_layout(&l, x, y, fade(th.text2, alpha));
+        y += m.height + 14.0;
+    }
+    for line in pk.lines {
+        if y > inner.bottom - 14.0 {
+            break;
+        }
+        p.text(line, &p.fonts.p_mono, D2D_RECT_F { left: x, top: y, right: inner.right, bottom: y + 16.0 }, fade(th.text2, alpha));
+        y += 16.0;
+    }
+    p.text("Shift+Space or Esc closes", &p.fonts.sub, D2D_RECT_F { left: x, top: inner.bottom - 14.0, right: inner.right, bottom: inner.bottom + 4.0 }, fade(th.text3, alpha));
 }
 
 fn caret_x(l: &IDWriteTextLayout, pos: u32) -> f32 {
@@ -539,11 +825,11 @@ pub fn hit_text(dw: &IDWriteFactory, fonts: &Fonts, text: &str, x: f32) -> u32 {
     }
 }
 
-fn draw_icon(p: &Painter, icon: &Icon, r: D2D_RECT_F, icons: &HashMap<String, Option<ID2D1Bitmap1>>, glyph_color: D2D1_COLOR_F) {
+fn draw_icon(p: &Painter, icon: &Icon, r: D2D_RECT_F, icons: &HashMap<String, Option<ID2D1Bitmap1>>, glyph_color: D2D1_COLOR_F, alpha: f32) {
     match icon {
         Icon::Shell(k) => {
             if let Some(Some(b)) = icons.get(k) {
-                p.bitmap(b, r, 1.0);
+                p.bitmap(b, r, alpha);
             } else {
                 p.glyph('\u{E7C3}', &p.fonts.icon, r, glyph_color);
             }
@@ -552,58 +838,3 @@ fn draw_icon(p: &Painter, icon: &Icon, r: D2D_RECT_F, icons: &HashMap<String, Op
         Icon::None => {}
     }
 }
-
-fn draw_preview(p: &Painter, f: &Frame, r: &SearchResult, pv: D2D_RECT_F) {
-    let th = p.theme;
-    let cx = (pv.left + pv.right) / 2.0;
-    match &r.preview {
-        Preview::Answer { big, small } => {
-            p.text(small, &p.fonts.p_body, D2D_RECT_F { left: pv.left, top: pv.top + 40.0, right: pv.right, bottom: pv.top + 70.0 }, th.text2);
-            p.text(big, &p.fonts.big, D2D_RECT_F { left: pv.left, top: pv.top + 70.0, right: pv.right, bottom: pv.top + 190.0 }, th.text);
-            p.text("Enter copies the result", &p.fonts.sub, D2D_RECT_F { left: pv.left, top: pv.top + 200.0, right: pv.right, bottom: pv.top + 220.0 }, th.text3);
-        }
-        Preview::Text(t) => {
-            if let Some(l) = p.layout(t, &p.fonts.p_body, pv.right - pv.left, pv.bottom - pv.top) {
-                p.draw_layout(&l, pv.left, pv.top + 8.0, th.text);
-            }
-        }
-        _ => {
-            // image / icon area
-            let img_r = D2D_RECT_F { left: pv.left, top: pv.top, right: pv.right, bottom: pv.top + 190.0 };
-            if let Some(b) = f.preview_image {
-                let size = unsafe { b.GetPixelSize() };
-                let (bw, bh) = (size.width as f32, size.height as f32);
-                let s = ((img_r.right - img_r.left) / bw).min((img_r.bottom - img_r.top) / bh).min(1.0 / p_scale(p));
-                let (w, h) = (bw * s, bh * s);
-                let dst = D2D_RECT_F { left: cx - w / 2.0, top: img_r.top + (190.0 - h) / 2.0, right: cx + w / 2.0, bottom: img_r.top + (190.0 - h) / 2.0 + h };
-                p.bitmap(b, dst, 1.0);
-            } else {
-                draw_icon(p, &r.icon, D2D_RECT_F { left: cx - 48.0, top: img_r.top + 47.0, right: cx + 48.0, bottom: img_r.top + 143.0 }, f.icons, th.text2);
-            }
-            let ty = img_r.bottom + 8.0;
-            p.text(&r.title, &p.fonts.p_title, D2D_RECT_F { left: pv.left, top: ty, right: pv.right, bottom: ty + 56.0 }, th.text);
-            let my = ty + 58.0;
-            if let Some(l) = p.layout(f.preview_meta, &p.fonts.sub, pv.right - pv.left, 80.0) {
-                p.draw_layout(&l, pv.left, my, th.text2);
-            }
-            // text file / folder listing
-            let mut ly = my + 70.0;
-            for line in f.preview_lines {
-                if ly > pv.bottom - 16.0 {
-                    break;
-                }
-                p.text(line, &p.fonts.p_mono, D2D_RECT_F { left: pv.left, top: ly, right: pv.right, bottom: ly + 16.0 }, th.text2);
-                ly += 16.0;
-            }
-        }
-    }
-}
-
-fn p_scale(p: &Painter) -> f32 {
-    let (mut x, mut y) = (96.0f32, 96.0f32);
-    unsafe { p.ctx.GetDpi(&mut x, &mut y) };
-    x / 96.0
-}
-
-#[allow(dead_code)]
-fn _unused(_: PCWSTR) {}

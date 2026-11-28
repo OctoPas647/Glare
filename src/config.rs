@@ -18,8 +18,10 @@ pub struct Config {
     pub blur: f32,
     /// Draw a thin border so the glass edge is always visible (macOS 27 "Show Borders")
     pub show_borders: bool,
-    /// Keep refracting a live capture while open (false = snapshot on open)
+    /// Keep refracting a live capture while open (false = snapshot on open). Full tier only.
     pub live_backdrop: bool,
+    /// "auto" (Glare measures the PC once), "full" (live glass) or "lite" (frozen glass, cheaper blur)
+    pub performance: String,
 
     pub web_search_url: String,
     pub default_city: String,
@@ -57,6 +59,7 @@ impl Default for Config {
             blur: 18.0,
             show_borders: false,
             live_backdrop: true,
+            performance: "auto".into(),
             web_search_url: "https://www.google.com/search?q={q}".into(),
             default_city: "Sofia".into(),
             default_currency: "EUR".into(),

@@ -47,6 +47,7 @@ cbuffer Glass : register(b1)
     float4 Params;     // refraction px, bezel px, blur mix, highlight strength
     float4 Params2;    // window w, window h, border (0/1), dark theme (0/1)
     float4 Params3;    // shadow alpha, shadow size px, saturation, scale
+    float4 Quality;    // x: 1 = chromatic refraction (3 taps), 0 = one tap (Lite tier)
 };
 
 float sdRoundRect(float2 p, float2 halfSize, float r)
@@ -96,11 +97,18 @@ float4 shape(float2 p, float4 rect, float radius, float opacity)
     float2 disp = -n * bend;
 
     // slight chromatic fringe right at the rim
-    float ca = 0.08 * t;
     float3 col;
-    col.r = sampleGlass(p + disp * (1 + ca), winSize, Params.z).r;
-    col.g = sampleGlass(p + disp, winSize, Params.z).g;
-    col.b = sampleGlass(p + disp * (1 - ca), winSize, Params.z).b;
+    if (Quality.x > 0.5)
+    {
+        float ca = 0.08 * t;
+        col.r = sampleGlass(p + disp * (1 + ca), winSize, Params.z).r;
+        col.g = sampleGlass(p + disp, winSize, Params.z).g;
+        col.b = sampleGlass(p + disp * (1 - ca), winSize, Params.z).b;
+    }
+    else
+    {
+        col = sampleGlass(p + disp, winSize, Params.z);
+    }
 
     // vibrancy: boost saturation a little, like macOS materials
     float l = dot(col, float3(0.2126, 0.7152, 0.0722));

@@ -1,5 +1,6 @@
 //! Runs providers, applies learning, picks the Top Hit and orders sections like Spotlight.
 
+use super::datecalc;
 use super::math;
 use super::result::*;
 use super::store::Store;
@@ -25,7 +26,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(store: Arc<Store>) -> Engine {
         let mut e = Engine { store: store.clone(), providers: Vec::new() };
-        e.add(Arc::new(MathProvider));
+        e.add(Arc::new(MathProvider { utc_offset: store.utc_offset() }));
         e.add(Arc::new(HistoryProvider { store }));
         e.add(Arc::new(WebProvider));
         e
@@ -41,6 +42,25 @@ impl Engine {
 
     pub fn search(&self, q: &Query, slow: bool, cancel: &AtomicBool) -> Vec<SearchResult> {
         let mut out = Vec::new();
+        // slow providers (index, Everything, network) wait on I/O: ask them all at once on PCs
+        // with enough threads; on a dual-core they run one after another
+        if slow && std::thread::available_parallelism().map(|n| n.get() >= 4).unwrap_or(false) {
+            let ps: Vec<&Arc<dyn Provider>> = self.providers.iter().filter(|p| p.slow() && p.accepts(q)).collect();
+            if ps.len() > 1 {
+                std::thread::scope(|s| {
+                    let hs: Vec<_> = ps.iter().map(|p| s.spawn(move || p.search(q, cancel))).collect();
+                    for h in hs {
+                        if let Ok(v) = h.join() {
+                            out.extend(v);
+                        }
+                    }
+                });
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                return out;
+            }
+        }
         for p in &self.providers {
             if p.slow() == slow && p.accepts(q) {
                 out.extend(p.search(q, cancel));
@@ -142,8 +162,10 @@ pub fn app_from_key(key: &str, title: &str, exe: Option<&str>) -> Option<SearchR
 
 // ---------------------------------------------------------------- built-in providers
 
-/// Calculator, unit conversions, number bases.
-pub struct MathProvider;
+/// Calculator, date & time math, unit conversions, number bases.
+pub struct MathProvider {
+    pub utc_offset: i64,
+}
 
 impl Provider for MathProvider {
     fn name(&self) -> &'static str {
@@ -170,7 +192,7 @@ impl Provider for MathProvider {
                                 8 => format!("0o{n:o}"),
                                 _ => n.to_string(),
                             };
-                            out.push(answer(&s, &format!("{} =", &text[..i].trim()), &s, 0.99));
+                            out.push(answer(&s, text[..i].trim(), &s, 0.99));
                             return out;
                         }
                     }
@@ -182,17 +204,29 @@ impl Provider for MathProvider {
         if !conv.is_empty() {
             for (i, c) in conv.iter().enumerate() {
                 let shown = format!("{} {}", math::format(c.result), c.to);
-                let small = format!("{} {} =", math::format(c.value), c.from);
+                let small = format!("{} {}", math::format(c.value), c.from);
                 out.push(answer(&shown, &small, &math::plain(c.result), 0.97 - i as f64 * 0.01));
             }
             return out;
         }
 
-        if math::looks_like_math(text) {
-            if let Some(v) = math::eval(text) {
-                let small = format!("{} =", text.trim_end_matches('=').trim());
-                out.push(answer(&math::format(v), &small, &math::plain(v), 0.99));
+        if let Some(c) = math::calculate(text) {
+            let mut sub = c.expr.clone();
+            if let Some(d) = &c.detail {
+                sub.push_str(if c.equation { "  →  " } else { "  ·  " });
+                sub.push_str(d);
             }
+            let mut r = answer(&c.title, &sub, &c.copy, 0.99);
+            r.key = format!("calc:{}", c.input);
+            r.action = Action::Calc { copy: c.copy.clone(), input: c.input.clone(), equation: c.equation };
+            out.push(r);
+            return out;
+        }
+        if let Some(d) = datecalc::calculate(text, super::store::now(), self.utc_offset) {
+            let mut r = answer(&d.title, &d.detail, &d.copy, 0.98);
+            r.key = format!("date:{}", q.norm);
+            r.icon = Icon::Glyph('\u{E787}');
+            out.push(r);
         }
         out
     }
@@ -209,7 +243,7 @@ fn answer(big: &str, small: &str, copy: &str, score: f64) -> SearchResult {
         .not_learnable()
 }
 
-/// Empty query: suggestions by time of day + recent searches. Typing: matching past searches.
+/// Matching past searches while typing (nothing on an empty bar).
 pub struct HistoryProvider {
     pub store: Arc<Store>,
 }
@@ -224,30 +258,7 @@ impl Provider for HistoryProvider {
     fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
         let mut out = Vec::new();
         if q.is_empty() {
-            // Siri-Suggestions style: apps you open around this time, then your most used
-            let mut keys = self.store.suggested_now(8, "app:");
-            for l in self.store.top_launched(12, "app:") {
-                if keys.len() >= 8 {
-                    break;
-                }
-                if !keys.contains(&l.key) {
-                    keys.push(l.key);
-                }
-            }
-            let top = self.store.top_launched(200, "app:");
-            for (i, k) in keys.iter().enumerate() {
-                let info = top.iter().find(|l| &l.key == k);
-                let title = info.map(|l| l.title.as_str()).unwrap_or(k.as_str());
-                if let Some(mut r) = app_from_key(k, title, info.and_then(|l| l.path.as_deref())) {
-                    r.category = Category::Suggested;
-                    r.score = 1.0 - i as f64 * 0.01;
-                    out.push(r);
-                }
-            }
-            for (i, (h, src)) in self.store.recent_history(5).into_iter().enumerate() {
-                out.push(history_row(&h, &src, Category::Recent, 0.9 - i as f64 * 0.01));
-            }
-            return out;
+            return out; // an empty bar shows nothing (decision 33)
         }
         if q.text.chars().count() >= 2 {
             for (i, (h, src)) in self.store.history_matching(&q.text, 4).into_iter().enumerate() {

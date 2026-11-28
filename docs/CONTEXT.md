@@ -15,6 +15,11 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 - **Learning** — ranking that adapts to which result you pick for which letters you typed.
 - **Prewarm** — loading an app's files into the Windows file cache before you launch it so it opens faster.
 - **Ghost completion** — grey text after the cursor that Tab accepts.
+- **List** — the single column of results under the bar (replaces the old list + preview split).
+- **Selection echo** — the bar showing the selected result's name plus a grey " — Kind" while you arrow through the List; what you typed is kept underneath.
+- **Inline answer** — grey "= 4" after the typed text when the query is math.
+- **Peek** — the big preview of the selected result (Shift+Space / Ctrl+Y); QuickLook if installed, Glare's own card otherwise.
+- **Tier** — the performance level Glare picks for the PC (Full or Lite), see ADR 0003.
 
 ## Decided
 
@@ -40,7 +45,7 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 | 18 | Ctrl+Shift+Enter runs a command **as admin** via UAC; risky commands (Remove-Item -Recurse, Format-Volume, Clear-Disk, Stop-Computer, …) need a **second Enter** | Q8 |
 | 19 | AI = the **laptop's llama.cpp only** (`http://127.0.0.1:9931`, OpenAI-compatible API) | Q9 |
 | 20 | Glare **starts llama-server on demand** and stops it after 10 idle minutes | Q10 |
-| 22 | Look and layout follow the **newest macOS (27 "Golden Gate") Spotlight**: a "Search or Ask" glass bar; results panel with list + live preview and category buttons (Apps, Files, Actions, Clipboard; Ctrl+1–4); AI conversations open **inside the panel** (chat with follow-ups) — but only when invoked (decision 21); a **Liquid Glass slider** from ultra-clear to fully tinted, plus a "show borders" option | Q12 (corrected) |
+| 22 | *(List + preview part superseded by 35)* Look and layout follow the **newest macOS (27 "Golden Gate") Spotlight**: a "Search or Ask" glass bar; results panel with list + live preview and category buttons (Apps, Files, Actions, Clipboard; Ctrl+1–4); AI conversations open **inside the panel** (chat with follow-ups) — but only when invoked (decision 21); a **Liquid Glass slider** from ultra-clear to fully tinted, plus a "show borders" option | Q12 (corrected) |
 | 23 | Clipboard: **Enter pastes** into the app you came from, Ctrl+Enter only copies; images are kept; content marked private by password managers is skipped | Q13 |
 | 24 | Network: **explicit only** — nothing typed leaves the PC unless the query is clearly a web/answer request (weather, currency, `define`, `time in`, "Search the web"). Weather defaults to Sofia, no location access | Q14 |
 | 25 | Wrong-layout typing is fixed using the **keyboard layouts installed on the PC** (mapping built with `ToUnicodeEx`), so any Bulgarian layout works | decided by Claude |
@@ -53,9 +58,38 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 | 32 | Theme follows Windows light/dark; the bar opens on the monitor under the mouse, about a quarter of the way down | decided by Claude |
 | 21 | Tab completion is **simple autocomplete** (mostly program names, plus history, file/setting names, EN+BG words). **AI is off by default** — it only runs when the query starts with `ai:` or you pick the **"Look with LLM"** result. AI-powered completion is an opt-in setting, off by default | Q11 |
 
+### Round 2 (2026-11-28) — Version A (items 1–7) and Version B (item 8)
+
+| # | Decision | Source |
+|---|----------|--------|
+| 33 | Opens as **the bar only**; the List appears under it once you type. No suggestions/recent rows on an empty bar (learning + prewarm keep working invisibly). Filters (Ctrl+1–4) still list on an empty bar | user (item 2) |
+| 34 | The 4 category buttons **appear only while the mouse is over the bar** (fade in/out); Ctrl+1–4 always work | Q20 |
+| 35 | **Single-column List** like macOS Spotlight: icon, name, grey kind/path on the right, section headers. No side preview pane (supersedes the list+preview part of decision 22). PowerShell output and AI chat use the full panel width | user (item 6) |
+| 36 | "High-quality previews" = **pixel-exact icons** in the List (32 DIP, fetched at the exact physical size, drawn on the pixel grid) **plus Peek**: Shift+Space or Ctrl+Y → QuickLook if installed, otherwise Glare's own large card (jumbo icon / thumbnail / text) | Q21 |
+| 37 | **Selection echo**, macOS style: arrowing through the List shows the selected name + grey " — Kind" in the bar; typing continues from what you typed; → or Tab takes the shown name into the box | Q22 |
+| 38 | Delivery split: **Version A** = items 1–7, **Version B** = item 8, each pushed and released separately | Q23 |
+| 39 | Math understands natural input on every keystroke: `2x2`, `5 times 3`, `what is 12*4`, `√16`, `3²`, `half of 80`, `20% off 50`. Extras: **inline answer** in the bar, **equation solving** (`2x+3=7`, `x^2=9`), **date & time math** (`days until 25 dec`, `now + 90 min`, `18:30 - 9:15`, `3 weeks from friday`), **exact big numbers & fractions** (`2^100`, `1/3+1/6`, `25!`) | Q24 |
+| 40 | `x` between two numbers is multiplication; a letter elsewhere next to `=` is the unknown of an equation | decided by Claude |
+| 41 | Send to a calculator: **Ctrl+Enter** on a math answer opens Windows Calculator with the expression pasted in; **Ctrl+Shift+Enter** opens Desmos (expression copied, Desmos has no prefill link). Equations go to Desmos with either key, since Windows Calculator can't solve them | Q24 (user note) + Claude |
+| 42 | **The full Spotlight animation set**: spring pop-in/out (compositor-side scale + fade), List grows/shrinks with a spring, rows fade + slide in staggered, selection glides between rows, buttons fade in on hover, bar text cross-fades when the selection echo changes. Windows' "Animation effects" off → no animations | Q25 |
+| 43 | **Automatic performance tiers** (ADR 0003): Glare measures the PC once; weak PCs (software rendering, ≤ 4 GB RAM, ≤ 2 cores, or slow glass pass) get the backdrop frozen at open + a cheaper blur; strong PCs keep the live glass. `performance` in settings: `auto` / `full` / `lite` | Q26 |
+| 44 | **Flat memory**: everything Glare needs is allocated once at start (graphics, backdrop buffers) and reused; no working-set trimming on hide (it made RAM jump back up on every open); caches are bounded. The self-test reports the peak and the change in working set over 50 open/search/close cycles | user (item 5) + Claude |
+| 45 | Use what the PC has: the GPU that drives the monitor (no cross-adapter copies, no waking a laptop's dGPU), WARP only without one; the compositor (DirectComposition) runs open/close animations; providers search in parallel on PCs with 4+ threads | user (item 5) + Claude |
+| 46 | AI APIs: **OpenRouter** next to the local llama.cpp; still only via `ai:` / "Look with LLM" (decision 21). The key lives in **Windows Credential Manager** (`Glare/OpenRouter`), never in settings.json | Q27 |
+| 47 | **Everything** (voidtools): when it's running, file names come from it over its IPC (instant, whole PC); the Windows index still answers file *contents*. Without Everything nothing changes | user (item 8) + Claude |
+| 48 | **WizTree**: drives and folders get "Analyze with WizTree"; `space`, `disk space`, `wiztree D:` open it on that drive/folder | user (item 8) + Claude |
+| 49 | **Uninstall**: Glare lists installed programs (Win32 + Store); `uninstall spotify` runs the program's own uninstaller, and a second action opens **Geek Uninstaller** to sweep leftovers (Geek has no command line for a specific app) | Q28 |
+| 50 | **Ctrl+K action menu** on any result lists its other actions (open, show in Explorer, run as admin, copy path, Peek, WizTree, uninstall, Geek, calculator, Desmos) | decided by Claude |
+| 51 | Windows, Version B: **services & processes** (start/stop/restart services, `kill chrome`, top CPU/RAM), **devices** (audio output switch, Bluetooth connect, brightness, power plans), **system info** (IP, battery, disk space, uptime, Wi-Fi networks), **Terminal/WSL/startup** (Windows Terminal + WSL profiles, startup apps, environment variables, emoji) — and "everything the PC can do": Wi-Fi, Bluetooth and the other quick toggles from the Action Center | Q29 |
+
 ## Open questions
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
+
+## Versions after the first three builds
+
+- **Version A (0.2)** — items 1–7: bar-only open, single-column List, selection echo, crisp icons + Peek, new calculator, Spotlight animations, performance tiers + flat memory.
+- **Version B (0.3)** — item 8: OpenRouter, Everything, WizTree, uninstall + Geek, Ctrl+K actions, Windows services/devices/system info/terminal.
 
 ## Builds (milestones) — all three shipped 2026-11-28
 

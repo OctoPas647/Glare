@@ -65,6 +65,9 @@ pub enum Action {
     ShellItem(String),
     /// Put text on the clipboard.
     Copy(String),
+    /// A calculator answer: Enter copies `copy`; Ctrl+Enter sends `input` to Windows Calculator,
+    /// Ctrl+Shift+Enter (and any equation) to Desmos.
+    Calc { copy: String, input: String, equation: bool },
     /// Web search for the text.
     WebSearch(String),
     /// Open Registry Editor at this key.

@@ -65,6 +65,11 @@ impl Store {
         Self::init(db, utc_offset)
     }
 
+    /// Local time zone offset in seconds (east of UTC).
+    pub fn utc_offset(&self) -> i64 {
+        self.utc_offset
+    }
+
     pub fn in_memory() -> Store {
         Self::init(Connection::open_in_memory().expect("sqlite"), 0).expect("schema")
     }

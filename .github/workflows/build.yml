@@ -52,11 +52,18 @@ jobs:
           name: Glare
           path: dist/
 
+      - name: Version from Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(\d+)\.(\d+)' | Select-Object -First 1).Matches[0]
+          "mm=$($v.Groups[1].Value).$($v.Groups[2].Value)" >> $env:GITHUB_OUTPUT
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.${{ github.run_number }}
-          name: Glare 0.1.${{ github.run_number }}${{ steps.selftest.outputs.passed != 'true' && ' (self-test failed)' || '' }}
+          tag_name: v${{ steps.ver.outputs.mm }}.${{ github.run_number }}
+          name: Glare ${{ steps.ver.outputs.mm }}.${{ github.run_number }}${{ steps.selftest.outputs.passed != 'true' && ' (self-test failed)' || '' }}
           prerelease: ${{ steps.selftest.outputs.passed != 'true' }}
           make_latest: ${{ steps.selftest.outputs.passed == 'true' }}
           body: |
