@@ -255,11 +255,37 @@ impl Provider for SysInfoProvider {
             out.push(SearchResult::new("info:about", "About this PC", Category::Settings).sub("Settings › System › About").score(0.3).icon(Icon::Glyph('\u{E946}')).action(Action::Run { target: "ms-settings:about".into(), args: None }));
             return out;
         }
-        if ["wifi", "wi-fi", "wifi networks", "wi-fi networks", "networks", "wlan", "connect wifi", "мрежи", "уайфай"].contains(&l) {
+        out
+    }
+}
+
+const WIFI_WORDS: &[&str] = &["wifi", "wi-fi", "wifi networks", "wi-fi networks", "networks", "wlan", "connect wifi", "мрежи", "уайфай"];
+
+/// `wifi`: asks netsh (a few hundred ms), so it runs with the slow providers.
+pub struct WifiProvider;
+
+impl Provider for WifiProvider {
+    fn name(&self) -> &'static str {
+        "wifi"
+    }
+    fn slow(&self) -> bool {
+        true
+    }
+    fn accepts(&self, q: &Query) -> bool {
+        q.filter == Filter::None && q.prefix.is_none() && WIFI_WORDS.contains(&q.text.trim().to_lowercase().as_str())
+    }
+    fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+        let mut out = Vec::new();
+        let l = q.text.trim().to_lowercase();
+        let l = l.as_str();
+        if WIFI_WORDS.contains(&l) {
             let w = wifi();
             match &w.ssid {
                 Some(s) => out.push(info("wifi", format!("Connected to {s}"), format!("Wi-Fi{}", w.signal.as_ref().map(|x| format!(" · signal {x}")).unwrap_or_default()), '\u{E701}', 0.99, s.clone())),
-                None => out.push(info("wifi", "Wi-Fi not connected".into(), "Or Windows hides the name: networks need Location to be listed".into(), '\u{EB5E}', 0.9, String::new())),
+                None => out.push(
+                    info("wifi", "Wi-Fi not connected".into(), "Or Windows hides the name: networks need Location to be listed · Enter opens Wi-Fi settings".into(), '\u{EB5E}', 0.98, String::new())
+                        .action(Action::Run { target: "ms-settings:network-wifi".into(), args: None }),
+                ),
             }
             for (i, k) in w.known.iter().filter(|k| Some(*k) != w.ssid.as_ref()).take(8).enumerate() {
                 out.push(

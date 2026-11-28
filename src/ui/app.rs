@@ -695,6 +695,7 @@ fn add_windows_providers(engine: &mut Engine, apps: &Arc<AppsProvider>, cfg: &Co
     engine.add(Arc::new(services::CpuProvider));
     engine.add(Arc::new(devices::DevicesProvider));
     engine.add(Arc::new(sysinfo::SysInfoProvider));
+    engine.add(Arc::new(sysinfo::WifiProvider));
     engine.add(terminal::TerminalProvider::new());
 }
 

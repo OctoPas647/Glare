@@ -150,7 +150,7 @@ impl Provider for AiRowProvider {
         // OpenRouter key: stored in Windows Credential Manager, never in history
         if is_secret_query(&q.text) {
             let key = q.text.trim()[q.text.trim().to_lowercase().find(" key ").map(|i| i + 5).unwrap_or(0)..].trim().to_string();
-            return vec![SearchResult::new("ai:savekey", "Save OpenRouter API key", Category::Ai)
+            return vec![SearchResult::new("ai:savekey", "Save OpenRouter API key", Category::Actions)
                 .sub("Kept in Windows Credential Manager — not in settings, history or logs")
                 .score(1.0)
                 .icon(Icon::Glyph('\u{E8D7}'))
@@ -164,15 +164,15 @@ impl Provider for AiRowProvider {
             (&["forget openrouter key", "delete openrouter key", "remove openrouter key"][..], "forget_key", "", "Remove the OpenRouter key"),
         ] {
             if words.contains(&l.as_str()) {
-                out.push(SearchResult::new(format!("ai:{op}:{arg}"), title, Category::Ai).sub(format!("Now: {}", label())).score(1.0).icon(Icon::Glyph('\u{E99A}')).action(Action::Do { op: op.into(), arg: arg.into() }).not_learnable());
+                out.push(SearchResult::new(format!("ai:{op}:{arg}"), title, Category::Actions).sub(format!("Now: {}", label())).score(1.0).icon(Icon::Glyph('\u{E99A}')).action(Action::Do { op: op.into(), arg: arg.into() }).not_learnable());
             }
         }
         if let Some(m) = l.strip_prefix("openrouter model ") {
             let m = q.text.trim()[q.text.trim().len() - m.len()..].trim().to_string();
-            out.push(SearchResult::new("ai:model", format!("Use {m} on OpenRouter"), Category::Ai).sub(format!("Now: {}", label())).score(1.0).icon(Icon::Glyph('\u{E99A}')).action(Action::Do { op: "ai_model".into(), arg: m }).not_learnable());
+            out.push(SearchResult::new("ai:model", format!("Use {m} on OpenRouter"), Category::Actions).sub(format!("Now: {}", label())).score(1.0).icon(Icon::Glyph('\u{E99A}')).action(Action::Do { op: "ai_model".into(), arg: m }).not_learnable());
         }
         if l == "openrouter" {
-            out.push(SearchResult::new("ai:orhelp", "Set up OpenRouter", Category::Ai).sub("Type “openrouter key sk-or-…”, then “use openrouter”").score(0.9).icon(Icon::Glyph('\u{E99A}')).action(Action::SetQuery("openrouter key ".into())).not_learnable());
+            out.push(SearchResult::new("ai:orhelp", "Set up OpenRouter", Category::Actions).sub("Type “openrouter key sk-or-…”, then “use openrouter”").score(0.98).icon(Icon::Glyph('\u{E99A}')).action(Action::SetQuery("openrouter key ".into())).not_learnable());
             out.push(SearchResult::new("ai:orkeys", "Get an OpenRouter key", Category::Web).sub("openrouter.ai/keys").score(0.5).icon(Icon::Glyph('\u{E774}')).action(Action::Run { target: "https://openrouter.ai/keys".into(), args: None }).not_learnable());
         }
         if !out.is_empty() {

@@ -361,11 +361,11 @@ impl Provider for DevicesProvider {
         if ["power plan", "power plans", "power", "power mode", "high performance", "balanced", "power saver", "ultimate performance", "захранване"].contains(&l.as_str()) {
             let ps = plans();
             for (i, p) in ps.iter().enumerate() {
-                let s = if l.starts_with("power") || l == "захранване" { 0.95 } else { Query::parse(&l, Filter::None).score(&p.name).max(0.4) };
+                let s = if l.starts_with("power") || l == "захранване" { 0.98 } else { 0.97 + 0.02 * Query::parse(&l, Filter::None).score(&p.name) };
                 out.push(
                     SearchResult::new(format!("plan:{}", p.guid), if p.active { format!("{} — active", p.name) } else { format!("Switch to {}", p.name) }, Category::Actions)
                         .sub("Power plan")
-                        .score(s - i as f64 * 0.005)
+                        .score(s - i as f64 * 0.001)
                         .icon(Icon::Glyph('\u{E945}'))
                         .action(Action::Do { op: "plan".into(), arg: p.guid.clone() })
                         .not_learnable(),

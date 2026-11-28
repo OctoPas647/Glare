@@ -283,7 +283,7 @@ impl Provider for ServicesProvider {
         let l = q.text.trim().to_lowercase();
         // lists
         if ["top ram", "top memory", "memory usage", "ram usage", "what's using memory", "whats using memory", "what's using ram", "processes", "running apps", "памет"].contains(&l.as_str()) {
-            for (i, g) in processes().iter().take(10).enumerate() {
+            for (i, g) in processes().iter().filter(|g| !PROTECTED.contains(&g.exe.to_lowercase().as_str())).take(10).enumerate() {
                 let name = pretty(&g.exe);
                 out.push(
                     SearchResult::new(format!("proc:{}", g.exe.to_lowercase()), format!("{name} — {}", mb(g.mem)), Category::System)
