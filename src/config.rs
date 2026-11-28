@@ -8,6 +8,8 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Config {
     pub hotkey: String,
+    /// Used only while another app (Flow Launcher, PowerToys Run…) holds `hotkey`
+    pub fallback_hotkey: String,
     /// System | Light | Dark
     pub theme: String,
     /// Liquid Glass slider: 0 = ultra-clear, 1 = fully tinted (like macOS 27's Appearance slider)
@@ -57,6 +59,7 @@ impl Default for Config {
         quick_keys.insert("tr".into(), "https://translate.google.com/?sl=auto&tl=bg&text={q}".into());
         Config {
             hotkey: "Alt+Space".into(),
+            fallback_hotkey: "Ctrl+Alt+Space".into(),
             theme: "System".into(),
             glass_tint: 0.25,
             refraction: 26.0,

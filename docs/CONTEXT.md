@@ -20,6 +20,7 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 - **Inline answer** — grey "= 4" after the typed text when the query is math.
 - **Peek** — the big preview of the selected result (Shift+Space / Ctrl+Y); QuickLook if installed, Glare's own card otherwise.
 - **Tier** — the performance level Glare picks for the PC (Full or Lite), see ADR 0003.
+- **Graphics level** — what the PC has proven it can run without crashing (Full → Snapshot → Lite → Software); a crash while drawing steps it down, see ADR 0005.
 - **Action menu** — Ctrl+K / right-click on a result: every other thing you can do with it.
 - **Explicit command** — a row that does exactly what you typed (`volume 30`); it outranks learned guesses.
 
@@ -105,6 +106,7 @@ Tracked in the grilling session; each answer becomes a row above or an ADR in `d
 
 - **Version A (0.2)** — items 1–7: bar-only open, single-column List, selection echo, crisp icons + Peek, new calculator, Spotlight animations, performance tiers + flat memory.
 - **Version B (0.3)** — item 8: OpenRouter, Everything, WizTree, uninstall + Geek, Ctrl+K actions, Windows services/devices/system info/terminal.
+- **0.4 — adaptive & crash-proof** (ADR 0005): fixes the startup crash on fast GPUs (0.3.7 died on the first open in Full tier), crash log + automatic graphics step-down + self-restart, hotkey takeover, install handoff, CI tests Full tier + live capture and crash recovery.
 
 Version A shipped as 0.2.5 (2026-11-28): every self-test check passed on CI, including the flat-memory check (drift −6 MB over 50 rounds).
 

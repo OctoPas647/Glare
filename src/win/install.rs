@@ -15,17 +15,36 @@ pub fn installed_exe() -> std::path::PathBuf {
     install_dir().join("glare.exe")
 }
 
-/// If running from somewhere else (e.g. Downloads), copy into place, add the Start menu shortcut,
-/// start the installed copy and return true (caller exits).
-pub fn ensure_installed(args: &str) -> bool {
+/// True when this exe runs from somewhere else (e.g. Downloads) and should install itself.
+/// When it already is the installed copy, makes sure the Start menu shortcut exists.
+pub fn needs_install() -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     let target = installed_exe();
     let same = me.canonicalize().ok().zip(target.canonicalize().ok()).map(|(a, b)| a == b).unwrap_or(false);
     if same {
         let _ = create_start_menu_shortcut(&target);
+    }
+    !same
+}
+
+/// Copy this exe into place, add the Start menu shortcut and start the installed copy.
+/// Returns true when the installed copy was started (the caller exits). The caller has already
+/// asked any running Glare to quit; its exe can stay locked for a moment, so the copy is retried.
+pub fn install_and_launch(args: &str) -> bool {
+    let Ok(me) = std::env::current_exe() else { return false };
+    let target = installed_exe();
+    if std::fs::create_dir_all(install_dir()).is_err() {
         return false;
     }
-    if std::fs::create_dir_all(install_dir()).is_err() || std::fs::copy(&me, &target).is_err() {
+    let mut copied = false;
+    for _ in 0..20 {
+        if std::fs::copy(&me, &target).is_ok() {
+            copied = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    if !copied {
         return false; // couldn't install: just run from here
     }
     let _ = create_start_menu_shortcut(&target);

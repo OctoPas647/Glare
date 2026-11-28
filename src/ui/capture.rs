@@ -136,6 +136,7 @@ impl Live {
             }))?;
             PENDING.with(|p| *p.borrow_mut() = Some(pending));
             session.StartCapture()?;
+            super::guard::live_running(true);
             Ok(Live { pool, session, origin })
         }
     }
@@ -162,6 +163,7 @@ impl Drop for Live {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+        super::guard::live_running(false);
     }
 }
 

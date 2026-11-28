@@ -7,7 +7,7 @@ grow underneath it in a single list as you type, just like Spotlight on macOS.
 ## Install
 
 Download `Glare.exe` from the [latest release](https://github.com/OctoPas647/glare/releases/latest) and run it once.
-It copies itself to `%LOCALAPPDATA%\Programs\Glare`, adds a Start menu entry and sits in the tray.
+It copies itself to `%LOCALAPPDATA%\Programs\Glare` (closing an older Glare first), adds a Start menu entry and sits in the tray.
 
 ## What it finds
 
@@ -63,9 +63,19 @@ reused, so it stays flat while you use Glare (the self-test checks this on every
 `"performance": "full"` or `"lite"` in settings. Turning off Windows' *Animation effects* turns off Glare's
 animations too.
 
+## Never dead, adapts to the PC
+
+If anything in the graphics ever crashes (a GPU driver, screen capture, a lost GPU), Glare writes what
+happened to `%LOCALAPPDATA%\Glare\glare.log`, restarts itself and steps down one level:
+**Full** (live glass) → **Snapshot** (glass over a snapshot) → **Lite** → **Software** (no GPU driver at
+all). The tray menu shows the level and has **Try full glass again** and **Open log file**.
+
+If another launcher (Flow Launcher, PowerToys Run…) holds Alt+Space, Glare tells you which one, listens
+on **Ctrl+Alt+Space** meanwhile (`fallback_hotkey`), and takes Alt+Space by itself as soon as it's free.
+
 ## Settings
 
-`%APPDATA%\Glare\settings.json` (tray → Settings file, or Ctrl+,): hotkey, `glass_tint` (0 = ultra-clear,
+`%APPDATA%\Glare\settings.json` (tray → Settings file, or Ctrl+,): hotkey, `fallback_hotkey`, `glass_tint` (0 = ultra-clear,
 1 = fully tinted), `refraction`, `blur`, `show_borders`, `live_backdrop`, `performance`, excluded paths, and more.
 
 ## Actions, clipboard, PowerShell, AI (builds 2–3)

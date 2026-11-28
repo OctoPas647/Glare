@@ -5,6 +5,8 @@ use super::capture::{self, Live, WM_APP_FRAME};
 use super::editor::Editor;
 use super::anim::{ease_out, Spring};
 use super::gfx::{GlassConsts, Gfx};
+use super::guard::{self, Stage};
+use crate::adapt::Level;
 use super::view::{self, Fonts, Frame, HitMap, Line, Painter, Theme};
 use crate::config::{self, Config};
 use crate::search::complete;
@@ -45,6 +47,8 @@ const T_STARTUP: usize = 4;
 const T_REMIND: usize = 5;
 const T_AI: usize = 6;
 const T_UPDATE: usize = 7;
+/// retry the hotkey while another app holds it
+const T_HOTKEY: usize = 8;
 const WM_APP_UPDATE: u32 = WM_APP + 8;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const NIN_BALLOONUSERCLICK: u32 = 0x0405;
@@ -61,6 +65,10 @@ struct StreamView {
     answer_start: usize,
 }
 const HOTKEY_ID: i32 = 1;
+/// used only while the configured hotkey is taken by another app
+const HOTKEY_FALLBACK_ID: i32 = 2;
+/// quit (update installer, a newer Glare.exe taking over)
+const WM_APP_QUIT: u32 = WM_CLOSE + 0x1000;
 const CLASS: PCWSTR = w!("GlareWindow");
 
 // ------------------------------------------------------------------ logging
@@ -198,6 +206,15 @@ struct App {
     scale: f32,
     region_h: i32,
     hotkey_ok: bool,
+    /// the fallback hotkey is registered because the real one is taken
+    hotkey_fallback: bool,
+    /// adaptive graphics level (crate::adapt): what this PC has proven it can run
+    level: Level,
+    started: Instant,
+    /// GPU resets/removals seen in this run
+    device_losses: u32,
+    /// live capture failed to start once in this run: don't retry on every open
+    live_failed: bool,
     mouse_in_bar: bool,
     tracking_mouse: bool,
     swallow_space: bool,
@@ -229,30 +246,57 @@ pub fn run() {
     }
     util::com_init_sta();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(a) = args.iter().find(|a| a.starts_with("--selftest")) {
+    let selftest = args.iter().find(|a| a.starts_with("--selftest")).cloned();
+    let crashtest = args.iter().any(|a| a == "--crashtest");
+    // crash log + graphics step-down + self-restart (see ui::guard)
+    guard::install(guard::Opts { restart: selftest.is_none() && !crashtest, quiet: selftest.is_some() || crashtest });
+    if crashtest {
+        guard::crash_test();
+    }
+    if let Some(a) = selftest {
         let out = a.strip_prefix("--selftest=").map(str::to_string).unwrap_or_else(|| format!("{}\\glare-selftest.txt", std::env::var("TEMP").unwrap_or(".".into())));
         std::process::exit(self_test(&out));
     }
     let background = args.iter().any(|a| a == "--background");
+    let show_now = args.iter().any(|a| a == "--show");
+    // restarted after a crash: the old process still holds the single-instance lock for a moment
+    let recovered = args.iter().find_map(|a| a.strip_prefix("--recovered=")).and_then(|p| p.parse::<u32>().ok());
+    if let Some(pid) = recovered {
+        // Windows may still be writing its crash report for the old process
+        wait_for_exit(pid, 30_000);
+    }
+
+    // a new Glare.exe (Downloads, a manual update) replaces the one running in the tray, then
+    // starts the installed copy. Done before taking the single-instance lock, so the installed
+    // copy never finds the lock still held by this process.
+    if install::needs_install() {
+        quit_running_glare();
+        let pass: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with("--recovered")).collect();
+        if install::install_and_launch(&pass.join(" ")) {
+            return;
+        }
+    }
 
     // single instance: tell the running one to show itself
     unsafe {
         let _m = CreateMutexW(None, true, w!("Local\\Glare.Singleton"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
-                if !background {
-                    let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(0), LPARAM(0));
+            // the other instance may still be creating its window
+            for _ in 0..30 {
+                if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                    // wParam 1: a --background launch (startup task, Start menu shortcut). The running
+                    // one ignores it right after its own start (two startup entries), else shows.
+                    let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(background as usize), LPARAM(0));
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(100));
             }
             return;
         }
         std::mem::forget(_m);
     }
 
-    if install::ensure_installed(&args.join(" ")) {
-        return;
-    }
-
+    let graphics_note = guard::init();
     let cfg = Config::load();
     layouts::install_from_system();
     let offset = local_utc_offset();
@@ -358,6 +402,11 @@ pub fn run() {
         scale,
         region_h: -1,
         hotkey_ok: false,
+        hotkey_fallback: false,
+        level: guard::level(),
+        started: Instant::now(),
+        device_losses: 0,
+        live_failed: false,
         mouse_in_bar: false,
         tracking_mouse: false,
         swallow_space: false,
@@ -375,8 +424,8 @@ pub fn run() {
     unsafe { APP = &mut *a };
 
     let a = app().unwrap();
-    a.register_hotkey();
     add_tray_icon(hwnd);
+    a.register_hotkey();
     // graphics are created once, up front, and reused: memory stays flat while you use Glare
     a.init_graphics();
 
@@ -403,14 +452,20 @@ pub fn run() {
         SetTimer(Some(hwnd), T_UPDATE, 90_000, None);
     }
 
-    if !background {
+    log(&format!("started {} | graphics: {} | hotkey {}: {}", update::version(), a.level.label(), a.cfg.hotkey, if a.hotkey_ok { "ok" } else { "taken" }));
+    if recovered.is_some() {
+        let st = guard::state();
+        let what = if st.level == Level::Full { "Details are in glare.log (tray → Open log file).".to_string() } else { format!("It now uses: {}. Tray → Graphics to try full glass again.", st.level.label()) };
+        system::notify(hwnd, "Glare restarted after a crash", &what);
+    } else if let Some(n) = graphics_note {
+        system::notify(hwnd, "Glare", &n);
+    }
+    if show_now || (!background && recovered.is_none()) {
         a.show();
     }
     if !a.hotkey_ok {
-        util::message_box(
-            &format!("{} is already used by another app (probably Flow Launcher).\n\nGlare is running in the tray. Quit the other app, then pick \"Reload settings\" from Glare's tray menu — or change \"hotkey\" in the settings file.", a.cfg.hotkey),
-            "Glare",
-        );
+        // non-blocking: the old message box stopped Glare until you clicked OK
+        system::notify(hwnd, "Glare is in the tray", &a.hotkey_message());
     }
 
     unsafe {
@@ -425,6 +480,53 @@ pub fn run() {
         a.runner.stop();
     }
     ai::shutdown();
+    guard::clean_exit();
+}
+
+/// Wait (up to `ms`) for a process to end.
+fn wait_for_exit(pid: u32, ms: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(h, ms);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Ask a running Glare to quit and wait for it, so its exe can be replaced.
+fn quit_running_glare() {
+    unsafe {
+        let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) else { return };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let _ = PostMessageW(Some(h), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+            if WaitForSingleObject(p, 5000) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(p, 0); // hung: it can't be saved anyway
+                let _ = WaitForSingleObject(p, 2000);
+            }
+            let _ = CloseHandle(p);
+        }
+    }
+}
+
+/// Which launcher probably holds the hotkey (they all default to Alt+Space).
+fn hotkey_owner_guess() -> Option<&'static str> {
+    let known = [
+        ("flow.launcher.exe", "Flow Launcher"),
+        ("powertoys.powerlauncher.exe", "PowerToys Run"),
+        ("powertoys.cmdpal.ui.exe", "PowerToys Command Palette"),
+        ("wox.exe", "Wox"),
+        ("listary.exe", "Listary"),
+        ("raycast.exe", "Raycast"),
+        ("keypirinha-x64.exe", "Keypirinha"),
+        ("everything.exe", "Everything"),
+    ];
+    let procs = services::processes();
+    known.iter().find(|(exe, _)| procs.iter().any(|p| p.exe.eq_ignore_ascii_case(exe))).map(|(_, n)| *n)
 }
 
 /// `glare.exe --selftest=report.txt`: exercises graphics (shaders, glass, text) and every provider
@@ -447,7 +549,7 @@ fn self_test(out: &str) -> i32 {
     let (wd, hd) = view::window_size_dip();
     let t = Instant::now();
     let mut gfx_fonts: Option<(Gfx, Fonts)> = None;
-    match Gfx::new(hwnd, wd as u32, hd as u32, 1.0) {
+    match Gfx::new(hwnd, wd as u32, hd as u32, 1.0, false) {
         Ok(mut g) => {
             check("graphics", true, format!("device + shaders in {:?}{}", t.elapsed(), if g.software { " (WARP, no GPU)" } else { "" }), &mut r);
             let px = vec![128u8; (g.width * g.height * 4) as usize];
@@ -467,7 +569,50 @@ fn self_test(out: &str) -> i32 {
             let end = draw_test_frame(&g, &fonts, &sample_results(), false);
             check("lite tier frame", end.is_ok(), format!("{end:?}"), &mut r);
             g.set_lite(false);
-            g.present();
+            let _ = g.present();
+
+            // Live capture hands frames to us from a Windows worker thread while we draw on this
+            // one; the device must be multithread-protected (0.3.x crashed in the driver without it).
+            use windows::core::Interface as _;
+            let mt = g.device.cast::<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>().map(|m| unsafe { m.GetMultithreadProtected().as_bool() });
+            check("device multithread-protected", matches!(mt, Ok(true)), format!("{mt:?}"), &mut r);
+
+            // Full tier exactly like opening Glare on a fast PC: live capture running while frames
+            // are drawn and presented as fast as they come.
+            let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+            match Live::start(&g.dxgi_device, mon, (0, 0), hwnd) {
+                Ok(live) => {
+                    let t = Instant::now();
+                    let (mut frames, mut drawn) = (0, 0);
+                    let mut err = None;
+                    while t.elapsed() < Duration::from_secs(3) {
+                        if let Some(tex) = live.latest() {
+                            frames += 1;
+                            g.copy_backdrop_from(&tex, 0, 0);
+                            g.blur_backdrop(1.3);
+                        }
+                        if let Err(e) = draw_test_frame(&g, &fonts, &sample_results(), true).and_then(|_| g.present()) {
+                            err = Some(e);
+                            break;
+                        }
+                        drawn += 1;
+                    }
+                    drop(live);
+                    check("full tier + live capture", err.is_none(), format!("{frames} captured frames, {drawn} frames drawn in 3 s{}", err.map(|e| format!(", error {e:?}")).unwrap_or_default()), &mut r);
+                }
+                Err(e) => {
+                    let _ = writeln!(r, "[INFO] live capture unavailable here ({e:?}): Glare uses snapshot glass on such PCs");
+                }
+            }
+            match Gfx::new(hwnd, wd as u32, hd as u32, 1.0, true) {
+                Ok(sw) => {
+                    let end = draw_test_frame(&sw, &fonts, &sample_results(), false);
+                    check("software rendering (safe level)", end.is_ok() && sw.software, format!("{end:?}"), &mut r);
+                }
+                Err(e) => check("software rendering (safe level)", false, format!("{e:?}"), &mut r),
+            }
+            let st = guard::state();
+            let _ = writeln!(r, "[INFO] graphics level on this machine: {} {}", st.level.label(), st.reason);
             gfx_fonts = Some((g, fonts));
         }
         // build machines have no desktop/GPU: report, don't fail (shaders are checked above)
@@ -659,7 +804,7 @@ fn self_test(out: &str) -> i32 {
             let res = engine.rank(&qq, all);
             if let Some((g, f)) = &gfx_fonts {
                 let _ = draw_test_frame(g, f, &res, round % 2 == 0);
-                g.present();
+                let _ = g.present();
             }
         }
         samples.push(working_set_mb());
@@ -1085,12 +1230,52 @@ fn open_in_calculator(expr: &str, glare: HWND) {
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 
 impl App {
+    /// Registers the hotkey. If another app holds it, Glare keeps retrying in the background
+    /// (and takes it the moment it's free) and meanwhile listens on the fallback hotkey.
     fn register_hotkey(&mut self) {
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_FALLBACK_ID);
         }
+        self.hotkey_fallback = false;
         let (mods, vk) = parse_hotkey(&self.cfg.hotkey);
         self.hotkey_ok = unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID, mods | MOD_NOREPEAT, vk).is_ok() };
+        unsafe {
+            if self.hotkey_ok {
+                let _ = KillTimer(Some(self.hwnd), T_HOTKEY);
+                return;
+            }
+            SetTimer(Some(self.hwnd), T_HOTKEY, 10_000, None);
+            let fb = self.cfg.fallback_hotkey.trim().to_string();
+            if !fb.is_empty() && !fb.eq_ignore_ascii_case(&self.cfg.hotkey) {
+                let (m, v) = parse_hotkey(&fb);
+                self.hotkey_fallback = RegisterHotKey(Some(self.hwnd), HOTKEY_FALLBACK_ID, m | MOD_NOREPEAT, v).is_ok();
+            }
+        }
+        log(&format!("hotkey {} is taken{}", self.cfg.hotkey, if self.hotkey_fallback { format!(", using {} until it's free", self.cfg.fallback_hotkey) } else { String::new() }));
+    }
+
+    /// T_HOTKEY: try to take the real hotkey back.
+    fn retry_hotkey(&mut self) {
+        let (mods, vk) = parse_hotkey(&self.cfg.hotkey);
+        if unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID, mods | MOD_NOREPEAT, vk).is_ok() } {
+            self.hotkey_ok = true;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_HOTKEY);
+                if self.hotkey_fallback {
+                    let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_FALLBACK_ID);
+                }
+            }
+            self.hotkey_fallback = false;
+            log(&format!("hotkey {} is free again: taken", self.cfg.hotkey));
+            system::notify(self.hwnd, "Glare", &format!("{} opens Glare again.", self.cfg.hotkey));
+        }
+    }
+
+    fn hotkey_message(&self) -> String {
+        let who = hotkey_owner_guess().unwrap_or("another app");
+        let meanwhile = if self.hotkey_fallback { format!(" Until then press {}.", self.cfg.fallback_hotkey) } else { " Until then click the tray icon.".into() };
+        format!("{} is used by {who}. Glare takes it over automatically as soon as it's free.{meanwhile}", self.cfg.hotkey)
     }
 
     fn ensure_gfx(&mut self, w: u32, h: u32) {
@@ -1100,7 +1285,17 @@ impl App {
             }
         }
         if self.gfx.is_none() {
-            match Gfx::new(self.hwnd, w, h, self.scale) {
+            let _st = guard::enter(Stage::GfxInit);
+            let soft = self.level.software();
+            let made = Gfx::new(self.hwnd, w, h, self.scale, soft).or_else(|e| {
+                if soft {
+                    return Err(e);
+                }
+                // any step failed on the GPU (device, swap chain, composition, Direct2D): try WARP
+                log(&format!("GPU graphics failed ({e:?}); using software rendering for this run"));
+                Gfx::new(self.hwnd, w, h, self.scale, true)
+            });
+            match made {
                 Ok(mut g) => {
                     if self.fonts.is_none() {
                         self.fonts = Some(Fonts::new(&g.dwrite));
@@ -1117,6 +1312,7 @@ impl App {
 
     /// Create the graphics once at start (flat memory) and pick the performance tier.
     fn init_graphics(&mut self) {
+        let _stage = guard::enter(Stage::GfxInit);
         let (wd, hd) = view::window_size_dip();
         let (w, h) = ((wd * self.scale).round() as u32, (hd * self.scale).round() as u32);
         self.ensure_gfx(w, h);
@@ -1146,13 +1342,19 @@ impl App {
         if cores <= 2 {
             why.push(format!("{cores} CPU threads"));
         }
+        let safe = self.level.forces_lite();
+        if safe {
+            why.push(format!("safe graphics after a crash: {}", self.level.label()));
+        }
         let tier = match self.cfg.performance.to_lowercase().as_str() {
+            // a level the PC proved it needs wins over the setting
+            _ if safe => Tier::Lite,
             "full" => Tier::Full,
             "lite" => Tier::Lite,
             _ if why.is_empty() => Tier::Full,
             _ => Tier::Lite,
         };
-        log(&format!("tier {tier:?} ({}; glass {ms:.2} ms, {ram:.1} GB, {cores} threads, setting \"{}\")", if why.is_empty() { "fast PC".into() } else { why.join(", ") }, self.cfg.performance));
+        log(&format!("tier {tier:?} ({}; glass {ms:.2} ms, {ram:.1} GB, {cores} threads, setting \"{}\", graphics level {:?})", if why.is_empty() { "fast PC".into() } else { why.join(", ") }, self.cfg.performance, self.level));
         tier
     }
 
@@ -1166,6 +1368,7 @@ impl App {
             return;
         }
         let reopening = self.closing.take().is_some();
+        let _stage = guard::enter(Stage::Show);
         self.browser.refresh_if_stale();
         unsafe {
             let fg = GetForegroundWindow();
@@ -1232,11 +1435,16 @@ impl App {
                 self.content.set(1.0);
                 self.mouse_in_bar = false;
                 self.region_h = -1;
-                if self.cfg.live_backdrop && self.tier == Tier::Full {
+                if self.cfg.live_backdrop && self.tier == Tier::Full && self.level.allows_live() && !self.live_failed {
                     if let Some(g) = &self.gfx {
+                        let _live = guard::enter(Stage::LiveStart);
                         match Live::start(&g.dxgi_device, mon, (mi.rcMonitor.left, mi.rcMonitor.top), self.hwnd) {
                             Ok(l) => self.live = Some(l),
-                            Err(e) => log(&format!("live capture unavailable: {e:?}")),
+                            Err(e) => {
+                                // frozen glass for the rest of this run instead of retrying every open
+                                self.live_failed = true;
+                                log(&format!("live capture unavailable, using a snapshot: {e:?}"));
+                            }
                         }
                     }
                 }
@@ -1700,6 +1908,7 @@ impl App {
         }
         let Some(g) = &self.gfx else { return };
         let Some(fonts) = &self.fonts else { return };
+        let _stage = guard::enter(if self.tier == Tier::Full { Stage::DrawFull } else { Stage::DrawLite });
         // panel height snapped to whole pixels: the glass cache hits more often
         let panel_h = ((self.panel.v.max(0.0) * self.scale).round() / self.scale).min(view::MAX_PANEL_H + 4.0);
         let k = self.glass_consts(g, panel_h);
@@ -1759,13 +1968,49 @@ impl App {
             g.d2d.BeginDraw();
             let p = Painter::new(&g.d2d, &g.dwrite, fonts, self.theme, self.scale);
             self.hit = view::draw(&p, &frame);
-            if g.d2d.EndDraw(None, None).is_err() {
-                self.gfx = None; // device lost: rebuilt on next show
+            if let Err(e) = g.d2d.EndDraw(None, None) {
+                self.on_gpu_error(&format!("Direct2D: {e:?}"));
                 return;
             }
         }
-        g.present();
+        if let Err(e) = g.present() {
+            if g.device_lost() || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET {
+                self.on_gpu_error(&format!("present: {e:?}"));
+                return;
+            }
+        }
         self.update_region(panel_h);
+    }
+
+    /// The GPU was reset or removed (driver update or crash, GPU switched, remote desktop).
+    /// Rebuild everything; if it keeps happening, step the graphics down.
+    fn on_gpu_error(&mut self, what: &str) {
+        self.device_losses += 1;
+        log(&format!("graphics device lost ({what}), #{} in this run", self.device_losses));
+        self.live = None;
+        self.gfx = None;
+        if self.device_losses == 3 && guard::step_down("the GPU was lost 3 times in one run").is_some() {
+            self.level = guard::level();
+            self.tier = Tier::Lite;
+        }
+        if self.device_losses <= 6 && self.visible {
+            // reopen at once: new device, new snapshot of what's behind
+            self.finish_hide();
+            self.show();
+        }
+    }
+
+    /// Apply a new graphics level now (tray → Try full glass again).
+    fn apply_level(&mut self) {
+        self.level = guard::level();
+        self.live = None;
+        self.live_failed = false;
+        self.device_losses = 0;
+        if self.visible {
+            self.finish_hide();
+        }
+        self.gfx = None;
+        self.init_graphics();
     }
 
     /// Clicks outside the glass go to the windows underneath.
@@ -1806,6 +2051,7 @@ impl App {
 
     fn on_frame(&mut self) {
         let (Some(live), Some(g)) = (&self.live, &self.gfx) else { return };
+        let _stage = guard::enter(Stage::LiveFrame);
         if let Some(tex) = live.latest() {
             let (ox, oy) = live.origin;
             g.copy_backdrop_from(&tex, (self.win.left - ox).max(0) as u32, (self.win.top - oy).max(0) as u32);
@@ -2214,7 +2460,7 @@ impl App {
         let hv = self.hwnd.0 as isize;
         std::thread::spawn(move || match update::install(&u) {
             Ok(()) => unsafe {
-                let _ = PostMessageW(Some(HWND(hv as _)), WM_CLOSE + 0x1000, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_QUIT, WPARAM(0), LPARAM(0));
             },
             Err(e) => system::notify(HWND(hv as _), "Update failed", &e),
         });
@@ -2532,6 +2778,13 @@ impl App {
                 let _ = AppendMenuW(m, MF_STRING, 8, &HSTRING::from(format!("Check for updates (you have {})", update::version())));
             }
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            let st = guard::state();
+            let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 10, &HSTRING::from(format!("Graphics: {}", st.level.label())));
+            if st.level != Level::Full {
+                let _ = AppendMenuW(m, MF_STRING, 11, w!("Try full glass again"));
+            }
+            let _ = AppendMenuW(m, MF_STRING, 12, w!("Open log file"));
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(m, MF_STRING, 9, w!("Quit Glare"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -2547,8 +2800,16 @@ impl App {
                     self.cfg = Config::load();
                     self.register_hotkey();
                     if !self.hotkey_ok {
-                        util::message_box(&format!("{} is still taken by another app.", self.cfg.hotkey), "Glare");
+                        system::notify(self.hwnd, "Glare", &self.hotkey_message());
                     }
+                }
+                11 => {
+                    guard::reset();
+                    self.apply_level();
+                    system::notify(self.hwnd, "Glare", "Full glass is back on. If Glare crashes again it steps down by itself.");
+                }
+                12 => {
+                    util::shell_open(&config::data_dir().join("glare.log").to_string_lossy(), None, None);
                 }
                 4 => {
                     let n = import::import_userassist(&self.store, &self.apps.apps());
@@ -2684,7 +2945,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_SHOW => {
-            a.show();
+            // wParam 1: a second --background launch. Right after our own start that's a second
+            // startup entry (ignore); later it's the Start menu shortcut: open.
+            if wp.0 != 1 || a.started.elapsed() > Duration::from_secs(60) {
+                a.show();
+            }
             LRESULT(0)
         }
         WM_APP_RESULTS => {
@@ -2719,7 +2984,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
-        m if m == WM_CLOSE + 0x1000 => {
+        WM_APP_QUIT => {
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2756,6 +3021,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 T_REMIND => a.check_reminders(),
                 T_AI => ai::stop_if_idle(&a.cfg),
+                T_HOTKEY => a.retry_hotkey(),
                 T_UPDATE => {
                     let _ = SetTimer(Some(hwnd), T_UPDATE, 24 * 3600 * 1000, None);
                     spawn_update_check(hwnd, false);
@@ -2841,6 +3107,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DPICHANGED => LRESULT(0),
+        WM_DISPLAYCHANGE => {
+            // monitors or GPU changed: rebuild the graphics on the next open
+            a.live = None;
+            if !a.visible {
+                a.gfx = None;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_QUERYENDSESSION => {
+            guard::clean_exit();
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            guard::clean_exit();
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }

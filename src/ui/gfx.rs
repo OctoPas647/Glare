@@ -122,22 +122,27 @@ pub fn compile_check() -> Result<(), String> {
 }
 
 impl Gfx {
-    pub fn new(hwnd: HWND, width: u32, height: u32, scale: f32) -> windows::core::Result<Gfx> {
+    /// `force_software`: skip the GPU and use WARP (adaptive level "Software").
+    pub fn new(hwnd: HWND, width: u32, height: u32, scale: f32, force_software: bool) -> windows::core::Result<Gfx> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
-            let mut r = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            );
+            let mut r = if force_software {
+                Err(windows::core::Error::from(E_FAIL))
+            } else {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )
+            };
             let software = r.is_err();
             if software {
                 // no usable GPU: WARP software rasterizer
@@ -156,6 +161,12 @@ impl Gfx {
             r?;
             let device: ID3D11Device = device.unwrap();
             let ctx: ID3D11DeviceContext = ctx.unwrap();
+            // Live capture (Windows.Graphics.Capture, free-threaded frame pool) uses this device
+            // from a Windows worker thread while we draw on the UI thread. Without this the two
+            // can hit the immediate context at the same time and crash inside the GPU driver.
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
             let dxgi_device: IDXGIDevice = device.cast()?;
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
 
@@ -534,9 +545,14 @@ impl Gfx {
         }
     }
 
-    pub fn present(&self) {
-        unsafe {
-            let _ = self.swap.Present(1, DXGI_PRESENT(0));
-        }
+    /// Err(DXGI_ERROR_DEVICE_REMOVED / _RESET / _HUNG) means the GPU was lost (driver update,
+    /// crash, GPU switched): the caller rebuilds the graphics.
+    pub fn present(&self) -> windows::core::Result<()> {
+        unsafe { self.swap.Present(1, DXGI_PRESENT(0)).ok() }
+    }
+
+    /// The GPU is gone (driver reset/removed): everything must be recreated.
+    pub fn device_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 }

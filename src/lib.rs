@@ -1,8 +1,9 @@
 //! Glare — a liquid-glass, Spotlight-style launcher for Windows.
 //!
-//! `search` and `config` are platform-free and unit-tested anywhere;
+//! `search`, `config` and `adapt` are platform-free and unit-tested anywhere;
 //! `win` (providers, shell integration) and `ui` (Direct3D/DirectComposition renderer) are Windows-only.
 
+pub mod adapt;
 pub mod config;
 pub mod search;
 

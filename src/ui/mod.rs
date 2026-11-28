@@ -4,4 +4,5 @@ pub mod app;
 mod capture;
 mod editor;
 mod gfx;
+pub mod guard;
 mod view;
