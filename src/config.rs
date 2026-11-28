@@ -39,6 +39,10 @@ pub struct Config {
     pub ai_model_path: String,
     pub ai_idle_minutes: u32,
     pub ai_tab_completion: bool,
+    /// "local" (llama.cpp) or "openrouter" (key in Windows Credential Manager)
+    pub ai_provider: String,
+    /// any OpenRouter model id, e.g. "openrouter/auto", "anthropic/claude-sonnet-4.5", "google/gemini-2.5-flash"
+    pub openrouter_model: String,
 
     /// Your own shortcuts: type the key (optionally + text). {q} = the text.
     pub quick_keys: BTreeMap<String, String>,
@@ -78,6 +82,8 @@ impl Default for Config {
             ai_model_path: String::new(),
             ai_idle_minutes: 10,
             ai_tab_completion: false,
+            ai_provider: "local".into(),
+            openrouter_model: "openrouter/auto".into(),
             quick_keys,
         }
     }

@@ -138,51 +138,92 @@ pub fn shutdown() {
     }
 }
 
+fn openrouter_on(cfg: &Config) -> bool {
+    cfg.ai_provider.eq_ignore_ascii_case("openrouter")
+}
+
+/// Which model answers, for the UI ("your local model" / "OpenRouter · openrouter/auto").
+pub fn provider_label(cfg: &Config) -> String {
+    if openrouter_on(cfg) {
+        format!("OpenRouter · {}", cfg.openrouter_model)
+    } else {
+        "your local model".into()
+    }
+}
+
 /// Stream a chat completion into `sink`. Returns the full answer.
 pub fn chat(cfg: &Config, history: &[Msg], sink: &Sink) -> Result<String, String> {
-    ensure_up(cfg, sink)?;
-    sink.status("Thinking…".to_string());
+    let openrouter = openrouter_on(cfg);
+    let key = if openrouter {
+        Some(super::creds::load(super::creds::OPENROUTER).ok_or("No OpenRouter key yet. Type “openrouter key sk-or-…” and press Enter — it's kept in Windows Credential Manager.")?)
+    } else {
+        ensure_up(cfg, sink)?;
+        None
+    };
+    sink.status(if openrouter { format!("Asking {}…", cfg.openrouter_model) } else { "Thinking…".to_string() });
     let mut messages = vec![json!({"role": "system", "content": "You are Glare, a concise assistant inside a Spotlight-style search bar on Windows. Answer briefly and directly in plain text; use short lists when helpful. Reply in the user's language."})];
     for m in history {
         messages.push(json!({"role": m.role, "content": m.content}));
     }
-    let body = json!({ "model": "local", "messages": messages, "stream": true, "temperature": 0.6 }).to_string();
+    let model = if openrouter { cfg.openrouter_model.clone() } else { "local".to_string() };
+    let body = json!({ "model": model, "messages": messages, "stream": true, "temperature": 0.6 }).to_string();
+    let url = if openrouter { "https://openrouter.ai/api/v1/chat/completions".to_string() } else { format!("{}/chat/completions", endpoint(cfg)) };
+    let auth = key.as_ref().map(|k| format!("Bearer {k}"));
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json"), ("Accept", "text/event-stream")];
+    if let Some(a) = &auth {
+        headers.push(("Authorization", a));
+        headers.push(("HTTP-Referer", "https://github.com/OctoPas647/glare"));
+        headers.push(("X-Title", "Glare"));
+    }
     let mut answer = String::new();
     let mut pending = String::new();
+    let mut error_body = String::new();
     let started = Instant::now();
-    let status = http::request(
-        "POST",
-        &format!("{}/chat/completions", endpoint(cfg)),
-        &[("Content-Type", "application/json"), ("Accept", "text/event-stream")],
-        Some(body.as_bytes()),
-        120_000,
-        &mut |chunk| {
-            if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+    let status = http::request("POST", &url, &headers, Some(body.as_bytes()), 120_000, &mut |chunk| {
+        if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        pending.push_str(&String::from_utf8_lossy(chunk));
+        while let Some(i) = pending.find('\n') {
+            let line = pending[..i].trim().to_string();
+            pending.drain(..=i);
+            let Some(data) = line.strip_prefix("data:") else {
+                if line.starts_with('{') {
+                    error_body.push_str(&line);
+                }
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
                 return false;
             }
-            pending.push_str(&String::from_utf8_lossy(chunk));
-            while let Some(i) = pending.find('\n') {
-                let line = pending[..i].trim().to_string();
-                pending.drain(..=i);
-                let Some(data) = line.strip_prefix("data:") else { continue };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    return false;
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                    answer.push_str(t);
+                    sink.text(t.to_string());
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
-                        answer.push_str(t);
-                        sink.text(t.to_string());
-                    }
+                if let Some(e) = v["error"]["message"].as_str() {
+                    error_body = e.to_string();
                 }
             }
-            true
-        },
-    )?;
-    *LAST_USED.lock() = Some(Instant::now());
-    if status != 200 && answer.is_empty() {
-        return Err(format!("The AI server answered HTTP {status}"));
+        }
+        true
+    })?;
+    if !pending.trim().is_empty() && pending.trim_start().starts_with('{') {
+        error_body.push_str(pending.trim());
     }
-    sink.done(format!("{:.1} s · Enter asks a follow-up · Esc ends the chat", started.elapsed().as_secs_f32()));
+    if !openrouter {
+        *LAST_USED.lock() = Some(Instant::now());
+    }
+    if (status != 200 || !error_body.is_empty()) && answer.is_empty() {
+        let msg = serde_json::from_str::<Value>(&error_body).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string)).unwrap_or(error_body);
+        return Err(match status {
+            401 => "OpenRouter rejected the key (401). Type “openrouter key …” again.".into(),
+            402 => "OpenRouter: no credits left on this key (402).".into(),
+            _ if !msg.is_empty() => format!("HTTP {status}: {msg}"),
+            _ => format!("The AI server answered HTTP {status}"),
+        });
+    }
+    sink.done(format!("{:.1} s · {} · Enter asks a follow-up · Esc ends the chat", started.elapsed().as_secs_f32(), if openrouter { cfg.openrouter_model.as_str() } else { "local" }));
     Ok(answer)
 }

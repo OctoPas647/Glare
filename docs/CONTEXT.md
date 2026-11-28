@@ -20,6 +20,8 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 - **Inline answer** — grey "= 4" after the typed text when the query is math.
 - **Peek** — the big preview of the selected result (Shift+Space / Ctrl+Y); QuickLook if installed, Glare's own card otherwise.
 - **Tier** — the performance level Glare picks for the PC (Full or Lite), see ADR 0003.
+- **Action menu** — Ctrl+K / right-click on a result: every other thing you can do with it.
+- **Explicit command** — a row that does exactly what you typed (`volume 30`); it outranks learned guesses.
 
 ## Decided
 
@@ -82,6 +84,19 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 | 50 | **Ctrl+K action menu** on any result lists its other actions (open, show in Explorer, run as admin, copy path, Peek, WizTree, uninstall, Geek, calculator, Desmos) | decided by Claude |
 | 51 | Windows, Version B: **services & processes** (start/stop/restart services, `kill chrome`, top CPU/RAM), **devices** (audio output switch, Bluetooth connect, brightness, power plans), **system info** (IP, battery, disk space, uptime, Wi-Fi networks), **Terminal/WSL/startup** (Windows Terminal + WSL profiles, startup apps, environment variables, emoji) — and "everything the PC can do": Wi-Fi, Bluetooth and the other quick toggles from the Action Center | Q29 |
 
+### Decided while building Version B (by Claude, within the answers above)
+
+| # | Decision |
+|---|----------|
+| 52 | An **explicit command** you typed (`brightness 50`, `kill chrome`, `timer 5m`, `audio`) is listed right under the answer and beats a learned Top Hit unless that pick is very strong — Enter does what you typed |
+| 53 | A query holding a secret (`openrouter key …`) reaches **only** the save-key row: no web row, no LLM row, no network, not stored in history or Up-arrow recall |
+| 54 | Services are controlled through an elevated PowerShell (one UAC prompt); processes listed as Windows-critical (csrss, lsass, svchost, explorer, …) are never ended — `restart explorer` is its own action |
+| 55 | `close <app>` asks windows to close (like ×); `kill <app>` force-ends it and needs Enter twice |
+| 56 | Startup apps are switched exactly like Task Manager (the StartupApproved registry values); machine-wide ones go through UAC |
+| 57 | Bluetooth: Glare lists paired devices and connection state; connecting a specific device opens Bluetooth settings, because Windows has no public API to connect one |
+| 58 | Default audio output is switched with the same (undocumented, Vista-era) policy interface the Sound settings page uses, for all three roles (console, multimedia, communications) |
+| 59 | System info is offline: the local IP is found by a UDP "connect" that sends nothing; the public IP is only fetched when you press Enter on its row |
+
 ## Open questions
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
@@ -90,6 +105,8 @@ Tracked in the grilling session; each answer becomes a row above or an ADR in `d
 
 - **Version A (0.2)** — items 1–7: bar-only open, single-column List, selection echo, crisp icons + Peek, new calculator, Spotlight animations, performance tiers + flat memory.
 - **Version B (0.3)** — item 8: OpenRouter, Everything, WizTree, uninstall + Geek, Ctrl+K actions, Windows services/devices/system info/terminal.
+
+Version A shipped as 0.2.5 (2026-11-28): every self-test check passed on CI, including the flat-memory check (drift −6 MB over 50 rounds).
 
 ## Builds (milestones) — all three shipped 2026-11-28
 

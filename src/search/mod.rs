@@ -1,6 +1,7 @@
 //! Platform-independent search core (unit-tested on any OS).
 pub mod complete;
 pub mod datecalc;
+pub mod emoji;
 pub mod engine;
 pub mod extra;
 pub mod layout;

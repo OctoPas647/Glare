@@ -157,6 +157,23 @@ const SYSTEM: &[Sys] = &[
     Sys { id: "light", title: "Light mode", keywords: "light mode theme day светъл", glyph: '\u{E706}', confirm: false },
     Sys { id: "empty_bin", title: "Empty Recycle Bin", keywords: "empty recycle bin trash кошче", glyph: '\u{E74D}', confirm: true },
     Sys { id: "screenshot", title: "Take a screenshot", keywords: "screenshot snip screen capture снимка", glyph: '\u{E722}', confirm: false },
+    Sys { id: "airplane_on", title: "Airplane mode on", keywords: "airplane flight mode radios off самолет", glyph: '\u{E709}', confirm: false },
+    Sys { id: "airplane_off", title: "Airplane mode off", keywords: "airplane flight mode radios on самолет", glyph: '\u{E709}', confirm: false },
+    Sys { id: "hotspot_on", title: "Mobile hotspot on", keywords: "hotspot tethering share internet wifi точка", glyph: '\u{E704}', confirm: false },
+    Sys { id: "hotspot_off", title: "Mobile hotspot off", keywords: "hotspot tethering share internet", glyph: '\u{E704}', confirm: false },
+    Sys { id: "quick_settings", title: "Quick Settings", keywords: "quick settings action center toggles", glyph: '\u{E8B8}', confirm: false },
+    Sys { id: "notifications", title: "Notification center", keywords: "notifications calendar известия", glyph: '\u{E7E7}', confirm: false },
+    Sys { id: "project", title: "Project / second screen", keywords: "project display duplicate extend second screen monitor проектиране", glyph: '\u{E7F4}', confirm: false },
+    Sys { id: "cast", title: "Cast to a wireless display", keywords: "cast miracast wireless display tv", glyph: '\u{EC15}', confirm: false },
+    Sys { id: "emoji_panel", title: "Emoji panel", keywords: "emoji panel kaomoji symbols gif", glyph: '\u{E76E}', confirm: false },
+    Sys { id: "win_clipboard", title: "Windows clipboard history", keywords: "windows clipboard history win v", glyph: '\u{E77F}', confirm: false },
+    Sys { id: "live_captions", title: "Live captions", keywords: "live captions subtitles", glyph: '\u{ED1E}', confirm: false },
+    Sys { id: "voice_typing", title: "Voice typing", keywords: "voice typing dictation speech", glyph: '\u{E720}', confirm: false },
+    Sys { id: "task_view", title: "Task view", keywords: "task view virtual desktops windows", glyph: '\u{E7C4}', confirm: false },
+    Sys { id: "show_desktop", title: "Show desktop", keywords: "show desktop minimize all", glyph: '\u{E7F8}', confirm: false },
+    Sys { id: "widgets", title: "Widgets", keywords: "widgets news weather board", glyph: '\u{F246}', confirm: false },
+    Sys { id: "magnifier", title: "Magnifier", keywords: "magnifier zoom screen лупа", glyph: '\u{E71E}', confirm: false },
+    Sys { id: "restart_explorer", title: "Restart Windows Explorer", keywords: "restart explorer taskbar frozen fix", glyph: '\u{E777}', confirm: false },
 ];
 
 const FOLDERS: &[(&str, &str, &str)] = &[

@@ -157,7 +157,7 @@ impl LiveProvider {
         let rate = v["rates"][to].as_f64()?;
         let res = amount * rate;
         let shown = format!("{} {to}", crate::search::math::format((res * 100.0).round() / 100.0));
-        let small = format!("{} {from} =", crate::search::math::format(amount));
+        let small = format!("{} {from}", crate::search::math::format(amount));
         let updated = v["time_last_update_utc"].as_str().unwrap_or("");
         Some(
             SearchResult::new(format!("fx:{from}{to}"), &shown, Category::Answer)

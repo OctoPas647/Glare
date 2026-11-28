@@ -9,6 +9,7 @@ pub enum Category {
     Recent,
     Applications,
     Actions,
+    System,
     Settings,
     Clipboard,
     Documents,
@@ -30,6 +31,7 @@ impl Category {
             Category::Answer => "Answer",
             Category::Command => "PowerShell",
             Category::Actions => "Actions",
+            Category::System => "System",
             Category::Clipboard => "Clipboard",
             Category::Browser => "Bookmarks & History",
             Category::Suggested => "Suggestions",
@@ -93,6 +95,11 @@ pub enum Action {
     RunCommand(String),
     /// Download and install a newer Glare.
     InstallUpdate,
+    /// A Windows operation run off the UI thread (services, processes, audio, uninstall, WizTree, …):
+    /// see win::ops. Its message, if any, is shown as a notification.
+    Do { op: String, arg: String },
+    /// Put text on the clipboard and paste it into the app you came from (emoji).
+    Paste(String),
     None,
 }
 
@@ -140,6 +147,8 @@ pub struct SearchResult {
     pub learnable: bool,
     /// Needs a second Enter (restart, shut down, risky PowerShell).
     pub confirm: bool,
+    /// More things to do with it, listed by Ctrl+K (title, action).
+    pub extra: Vec<(String, Action)>,
 }
 
 impl SearchResult {
@@ -160,6 +169,7 @@ impl SearchResult {
             prewarm: None,
             learnable: true,
             confirm: false,
+            extra: Vec::new(),
         }
     }
     pub fn sub(mut self, s: impl Into<String>) -> Self {
@@ -200,6 +210,10 @@ impl SearchResult {
     }
     pub fn confirm(mut self) -> Self {
         self.confirm = true;
+        self
+    }
+    pub fn with(mut self, title: impl Into<String>, a: Action) -> Self {
+        self.extra.push((title.into(), a));
         self
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "glare"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Glare — a liquid-glass, Spotlight-style launcher for Windows"
 authors = ["OctoPas647"]
@@ -31,11 +31,17 @@ bundled-sqlite = ["rusqlite/bundled"]
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics = "0.3.1"
+# for #[interface] (audio policy COM interface)
+windows-core = "0.62"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Devices_Radios",
+    "Networking_NetworkOperators",
+    "Networking_Connectivity",
+    "Devices_Enumeration",
+    "Devices_Bluetooth",
     "Foundation",
     "Foundation_Collections",
     "Graphics",
@@ -46,6 +52,12 @@ features = [
     "Storage_Search",
     "Storage_Streams",
     "Storage_FileProperties",
+    "Win32_Devices_Display",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security_Credentials",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Services",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

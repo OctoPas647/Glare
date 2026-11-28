@@ -66,7 +66,69 @@ pub fn run(id: &str) -> Result<String, String> {
             shell_open("ms-screenclip:", None, None);
             Ok(String::new())
         }
+        "airplane_on" => all_radios(false),
+        "airplane_off" => all_radios(true),
+        "hotspot_on" => hotspot(true),
+        "hotspot_off" => hotspot(false),
+        // Windows' own panels, opened with their shortcuts
+        "project" => win_keys(&[VK_P]),
+        "cast" => win_keys(&[VK_K]),
+        "quick_settings" => win_keys(&[VK_A]),
+        "notifications" => win_keys(&[VK_N]),
+        "emoji_panel" => win_keys(&[VK_OEM_PERIOD]),
+        "win_clipboard" => win_keys(&[VK_V]),
+        "live_captions" => win_keys(&[VK_CONTROL, VK_L]),
+        "voice_typing" => win_keys(&[VK_H]),
+        "task_view" => win_keys(&[VK_TAB]),
+        "show_desktop" => win_keys(&[VK_D]),
+        "widgets" => win_keys(&[VK_W]),
+        "magnifier" => win_keys(&[VK_OEM_PLUS]),
+        "restart_explorer" => super::ops::run("restart_explorer", ""),
         _ => Err(format!("unknown action {id}")),
+    }
+}
+
+fn win_keys(keys: &[VIRTUAL_KEY]) -> Result<String, String> {
+    // wait for Glare's own window to be gone so the panel opens on top
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    let mut all = vec![VK_LWIN];
+    all.extend_from_slice(keys);
+    send_keys(&all);
+    Ok(String::new())
+}
+
+/// "Airplane mode": every radio (Wi-Fi, Bluetooth, mobile) off, or back on.
+fn all_radios(on: bool) -> Result<String, String> {
+    let run = || -> windows::core::Result<u32> {
+        let _ = Radio::RequestAccessAsync()?.join();
+        let mut n = 0;
+        for r in Radio::GetRadiosAsync()?.join()? {
+            let _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off })?.join();
+            n += 1;
+        }
+        Ok(n)
+    };
+    match run() {
+        Ok(0) => Err("No radios found".into()),
+        Ok(_) => Ok(if on { "Radios back on".into() } else { "Airplane mode: all radios off".into() }),
+        Err(e) => Err(format!("Airplane mode: {e}")),
+    }
+}
+
+/// Share this PC's internet as a Wi-Fi hotspot.
+fn hotspot(on: bool) -> Result<String, String> {
+    use windows::Networking::Connectivity::NetworkInformation;
+    use windows::Networking::NetworkOperators::*;
+    let run = || -> windows::core::Result<TetheringOperationStatus> {
+        let profile = NetworkInformation::GetInternetConnectionProfile()?;
+        let m = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)?;
+        let r = if on { m.StartTetheringAsync()?.join()? } else { m.StopTetheringAsync()?.join()? };
+        r.Status()
+    };
+    match run() {
+        Ok(TetheringOperationStatus::Success) => Ok(if on { "Mobile hotspot on".into() } else { "Mobile hotspot off".into() }),
+        Ok(s) => Err(format!("Mobile hotspot: Windows said {s:?}")),
+        Err(e) => Err(format!("Mobile hotspot needs an internet connection to share ({e})")),
     }
 }
 

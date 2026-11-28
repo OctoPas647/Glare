@@ -42,6 +42,15 @@ impl Engine {
 
     pub fn search(&self, q: &Query, slow: bool, cancel: &AtomicBool) -> Vec<SearchResult> {
         let mut out = Vec::new();
+        // a typed API key goes nowhere but the "save key" row (no web search, no LLM, no network)
+        if super::extra::is_secret_query(&q.text) {
+            if !slow {
+                for p in self.providers.iter().filter(|p| p.name() == "ai") {
+                    out.extend(p.search(q, cancel));
+                }
+            }
+            return out;
+        }
         // slow providers (index, Everything, network) wait on I/O: ask them all at once on PCs
         // with enough threads; on a dual-core they run one after another
         if slow && std::thread::available_parallelism().map(|n| n.get() >= 4).unwrap_or(false) {
@@ -95,6 +104,11 @@ impl Engine {
             r.final_score = s;
         }
 
+        // an explicit command you typed ("brightness 50", "kill chrome", "timer 5m") beats a
+        // learned guess: it goes right under the answer, and only a very strong pick becomes Top Hit
+        let is_command = |r: &SearchResult| !r.learnable && r.score >= 0.97 && matches!(r.category, Category::Actions | Category::System);
+        let strong_command = results.iter().any(is_command);
+        let top_hit_bar = if strong_command { 1.25 } else { 0.75 };
         // Top Hit: best learnable non-answer result if it is convincing
         if !q.is_empty() && q.prefix.is_none() {
             if let Some((i, best)) = results
@@ -103,15 +117,14 @@ impl Engine {
                 .filter(|(_, r)| r.learnable && !matches!(r.category, Category::Answer | Category::Web | Category::History | Category::Command | Category::Ai | Category::Clipboard))
                 .max_by(|a, b| a.1.final_score.total_cmp(&b.1.final_score))
             {
-                if best.final_score >= 0.75 {
+                if best.final_score >= top_hit_bar {
                     results[i].category = Category::TopHit;
                 }
             }
         }
 
-        results.sort_by(|a, b| {
-            a.category.order().cmp(&b.category.order()).then(b.final_score.total_cmp(&a.final_score))
-        });
+        let order = |r: &SearchResult| if is_command(r) { Category::Answer.order() } else { r.category.order() };
+        results.sort_by(|a, b| order(a).cmp(&order(b)).then(b.final_score.total_cmp(&a.final_score)));
 
         // per-section caps (more when a filter/prefix narrows the search)
         let focused = q.filter != Filter::None || q.prefix.is_some();
@@ -131,6 +144,7 @@ impl Engine {
                     Category::Clipboard => 3,
                     Category::Browser => 4,
                     Category::Actions => 5,
+                    Category::System => 8,
                     Category::Ai | Category::Command => 2,
                     _ => 5,
                 }

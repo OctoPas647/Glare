@@ -120,6 +120,24 @@ impl Provider for CommandProvider {
 
 pub struct AiRowProvider;
 
+/// Who answers `ai:` ("your local model" / "OpenRouter · openrouter/auto"); set by the UI.
+pub static AI_LABEL: parking_lot::RwLock<String> = parking_lot::RwLock::new(String::new());
+
+/// A query that carries a secret: nothing but the "save key" row may see it (no web, no LLM).
+pub fn is_secret_query(text: &str) -> bool {
+    let l = text.trim_start().to_lowercase();
+    l.starts_with("openrouter key ") || l.starts_with("openrouter api key ")
+}
+
+fn label() -> String {
+    let l = AI_LABEL.read().clone();
+    if l.is_empty() {
+        "your local model".into()
+    } else {
+        l
+    }
+}
+
 impl Provider for AiRowProvider {
     fn name(&self) -> &'static str {
         "ai"
@@ -128,9 +146,41 @@ impl Provider for AiRowProvider {
         !q.is_empty() && q.filter == Filter::None && matches!(q.prefix.as_deref(), None | Some("ai"))
     }
     fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+        let l = q.text.trim().to_lowercase();
+        // OpenRouter key: stored in Windows Credential Manager, never in history
+        if is_secret_query(&q.text) {
+            let key = q.text.trim()[q.text.trim().to_lowercase().find(" key ").map(|i| i + 5).unwrap_or(0)..].trim().to_string();
+            return vec![SearchResult::new("ai:savekey", "Save OpenRouter API key", Category::Ai)
+                .sub("Kept in Windows Credential Manager — not in settings, history or logs")
+                .score(1.0)
+                .icon(Icon::Glyph('\u{E8D7}'))
+                .action(Action::Do { op: "save_key".into(), arg: key })
+                .not_learnable()];
+        }
+        let mut out = Vec::new();
+        for (words, op, arg, title) in [
+            (&["use openrouter", "ai openrouter", "ai provider openrouter", "switch to openrouter"][..], "ai_provider", "openrouter", "Answer ai: with OpenRouter"),
+            (&["use local ai", "use llama", "ai local", "ai provider local", "use local model", "switch to local ai"][..], "ai_provider", "local", "Answer ai: with your local model"),
+            (&["forget openrouter key", "delete openrouter key", "remove openrouter key"][..], "forget_key", "", "Remove the OpenRouter key"),
+        ] {
+            if words.contains(&l.as_str()) {
+                out.push(SearchResult::new(format!("ai:{op}:{arg}"), title, Category::Ai).sub(format!("Now: {}", label())).score(1.0).icon(Icon::Glyph('\u{E99A}')).action(Action::Do { op: op.into(), arg: arg.into() }).not_learnable());
+            }
+        }
+        if let Some(m) = l.strip_prefix("openrouter model ") {
+            let m = q.text.trim()[q.text.trim().len() - m.len()..].trim().to_string();
+            out.push(SearchResult::new("ai:model", format!("Use {m} on OpenRouter"), Category::Ai).sub(format!("Now: {}", label())).score(1.0).icon(Icon::Glyph('\u{E99A}')).action(Action::Do { op: "ai_model".into(), arg: m }).not_learnable());
+        }
+        if l == "openrouter" {
+            out.push(SearchResult::new("ai:orhelp", "Set up OpenRouter", Category::Ai).sub("Type “openrouter key sk-or-…”, then “use openrouter”").score(0.9).icon(Icon::Glyph('\u{E99A}')).action(Action::SetQuery("openrouter key ".into())).not_learnable());
+            out.push(SearchResult::new("ai:orkeys", "Get an OpenRouter key", Category::Web).sub("openrouter.ai/keys").score(0.5).icon(Icon::Glyph('\u{E774}')).action(Action::Run { target: "https://openrouter.ai/keys".into(), args: None }).not_learnable());
+        }
+        if !out.is_empty() {
+            return out;
+        }
         let explicit = q.prefix.as_deref() == Some("ai");
         vec![SearchResult::new("ai:ask", if explicit { q.text.clone() } else { format!("Look with LLM: {}", q.text) }, Category::Ai)
-            .sub(if explicit { "Ask your local model · Enter" } else { "Ask your local model (starts it if needed)" })
+            .sub(if explicit { format!("Ask {} · Enter", label()) } else { format!("Ask {}", label()) })
             .score(if explicit { 1.0 } else { 0.01 })
             .icon(Icon::Glyph('\u{E99A}'))
             .action(Action::AskAi(q.text.clone()))

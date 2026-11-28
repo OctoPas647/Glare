@@ -42,6 +42,7 @@ Typed in the wrong keyboard layout? `ызщешан` still finds Spotify.
 | Ctrl+1…4 | Applications / Files / Actions / Clipboard |
 | Ctrl+C | copy the result (path, answer) |
 | Shift+Delete | forget a history entry |
+| Ctrl+K / right-click | everything else you can do with the result: show in Explorer, run as admin, copy path, analyze with WizTree, uninstall, Geek Uninstaller, calculator, Peek |
 | Esc | clear, then close |
 | Ctrl+, | settings file |
 
@@ -79,6 +80,27 @@ animations too.
 | Local AI | `ai: question` or the **Look with LLM** row (off otherwise). Talks to llama.cpp at `127.0.0.1:9931`; if nothing is running Glare starts `llama-server` with the newest model in `D:\AI` and stops it after 10 idle minutes. Enter asks follow-ups, Esc ends the chat |
 | Live answers (only when you clearly ask) | `100 usd to eur`, `time in tokyo`, `weather`, `weather london`, `define serendipity` |
 | Browsers | bookmarks + history from Chrome, Brave, Vivaldi, Opera/GX and Firefox (read locally) |
+
+## The rest of Windows (Version B)
+
+| Type | Examples |
+|------|----------|
+| Everything | when [Everything](https://www.voidtools.com) is running, file names come from it — instant, whole PC (the Windows index still finds text *inside* files). `everything report.pdf` opens Everything on that search |
+| Disk space & WizTree | `space` / `disk space` lists drives with free space (Enter analyzes with WizTree); `wiztree D:`, `analyze C:\Games`; folders get "Analyze with WizTree" in Ctrl+K |
+| Uninstall | `uninstall spotify` runs the program's own uninstaller (Enter twice); Ctrl+K or the next row opens Geek Uninstaller to sweep leftovers. `uninstall` alone lists everything installed (Win32 + Store) |
+| Services | `service spooler`, `restart spooler`, `stop wuauserv`, `start bits` (asks for admin) |
+| Processes | `kill chrome` (force, Enter twice), `close discord` (lets it save), `top ram`, `top cpu`, `restart explorer` |
+| Sound | `audio` lists outputs — Enter switches (e.g. to your WF-1000XM6); `switch to headphones`; `volume 30`, `volume up` |
+| Screen | `brightness 60`, `brightness up` — laptop panel and external monitors (DDC/CI) |
+| Power | `power plan`, `high performance`, `balanced` |
+| Bluetooth | `bluetooth` lists paired devices and whether they're connected |
+| Quick toggles | `airplane mode on/off`, `mobile hotspot on/off`, `wifi on/off`, `bluetooth on/off`, `quick settings`, `notification center`, `project` (second screen), `cast`, `live captions`, `voice typing`, `task view`, `show desktop`, `widgets`, `magnifier` |
+| System info | `ip` (local IPv4/IPv6; public IP only when you press Enter on it), `battery`, `uptime`, `specs` (Windows, CPU, RAM, GPUs), `wifi` (current network, saved networks — Enter connects) |
+| Terminal & WSL | your Windows Terminal profiles (`terminal ubuntu`, `wt powershell`) and WSL distros (`wsl`, `ubuntu`) |
+| Startup apps | `startup` lists what starts with Windows; Enter turns it on/off exactly like Task Manager |
+| Environment | `env`, `env path` (every PATH entry), `%appdata%`, "Edit environment variables" |
+| Emoji | `emoji fire`, `:thumbs up` — Enter pastes into the app you came from |
+| OpenRouter | `openrouter key sk-or-…` saves your key in **Windows Credential Manager** (never in settings or history), `use openrouter` / `use local ai` switches what `ai:` asks, `openrouter model google/gemini-2.5-flash` picks the model (default `openrouter/auto`) |
 
 Updates: Glare checks this repo's releases daily and shows a notification; click it (or the tray menu) to install.
 

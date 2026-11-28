@@ -278,6 +278,7 @@ pub fn kind_label(r: &SearchResult) -> String {
         Category::Music => "Music",
         Category::OtherFiles => "File",
         Category::Actions => "Action",
+        Category::System => "System",
         Category::Clipboard => "Clipboard",
         Category::Browser => "Bookmark",
         Category::History | Category::Recent => "Search History",

@@ -13,7 +13,7 @@ use crate::search::result::*;
 use crate::search::store::Store;
 use crate::search::extra::{AiRowProvider, ClipboardProvider, CommandProvider};
 use crate::search::quick::QuickProvider;
-use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, files, icons, import, install, layouts, live, prewarm, settings, system, update, util};
+use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, install, layouts, live, ops, prewarm, programs, services, settings, sysinfo, system, terminal, tools, update, util};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -115,6 +115,13 @@ pub enum Tier {
     Lite,
 }
 
+/// Ctrl+K: the other things you can do with the selected result.
+struct Menu {
+    saved: Vec<SearchResult>,
+    saved_selected: usize,
+    origin: SearchResult,
+}
+
 /// The big preview card (when QuickLook isn't installed).
 struct Peek {
     key: String,
@@ -180,6 +187,7 @@ struct App {
     icons: HashMap<String, Option<ID2D1Bitmap1>>,
     icon_pending: HashSet<String>,
     peek: Option<Peek>,
+    menu: Option<Menu>,
     quicklook: Option<String>,
     status: String,
 
@@ -263,7 +271,9 @@ pub fn run() {
     engine.add(Arc::new(live::LiveProvider::new(cfg.default_city.clone(), cfg.default_currency.clone())));
     let browser = browser::BrowserProvider::new();
     engine.add(browser.clone());
+    add_windows_providers(&mut engine, &apps, &cfg);
     let engine = Arc::new(engine);
+    *crate::search::extra::AI_LABEL.write() = ai::provider_label(&cfg);
 
     prewarm::start();
     capture::request_borderless();
@@ -338,6 +348,7 @@ pub fn run() {
         icons: HashMap::new(),
         icon_pending: HashSet::new(),
         peek: None,
+        menu: None,
         quicklook: find_quicklook(),
         status: String::new(),
         hit: HitMap { rows: vec![], chips: vec![] },
@@ -374,6 +385,7 @@ pub fn run() {
     let st = store.clone();
     let ap = apps.clone();
     apps.refresh_if_stale(Duration::ZERO, move || {
+        tools::set_known_exes(ap.apps().iter().filter_map(|a| a.exe.clone()).collect());
         if st.meta("imported_userassist").is_none() {
             let n = import::import_userassist(&st, &ap.apps());
             st.set_meta("imported_userassist", &n.to_string());
@@ -487,6 +499,7 @@ fn self_test(out: &str) -> i32 {
     engine.add(Arc::new(CommandProvider));
     engine.add(Arc::new(AiRowProvider));
     engine.add(Arc::new(live::LiveProvider::new("Sofia".into(), "EUR".into())));
+    add_windows_providers(&mut engine, &apps, &Config::default());
     let br = browser::BrowserProvider::new();
     br.load_now();
     let _ = writeln!(r, "[INFO] browsers: {} bookmarks/history entries", br.count());
@@ -531,6 +544,64 @@ fn self_test(out: &str) -> i32 {
         let pass = res.first().map(|x| expect.is_empty() || x.title.starts_with(expect)).unwrap_or(false);
         check(&format!("search '{q}'"), pass, format!("{} results in {:?}, top = {top}", res.len(), t.elapsed()), &mut r);
     }
+    // Version B: integrations with the rest of Windows
+    for (q, min, expect) in [
+        ("uninstall", 2usize, "Uninstall"),
+        ("top ram", 3, ""),
+        ("service spooler", 1, ""),
+        ("restart spooler", 1, "Restart"),
+        ("ip", 2, ""),
+        ("specs", 3, ""),
+        ("emoji fire", 1, "🔥"),
+        ("env path", 2, ""),
+        ("startup", 1, ""),
+        ("space", 1, ""),
+        ("power plan", 1, ""),
+        ("volume 30", 1, "Set volume to 30%"),
+        ("brightness 50", 1, "Set brightness to 50%"),
+        ("battery", 1, ""),
+        ("uptime", 1, "Up "),
+        ("wifi", 1, ""),
+        ("restart explorer", 1, "Restart Windows Explorer"),
+        ("airplane mode on", 1, "Airplane mode on"),
+        ("use openrouter", 1, "Answer ai: with OpenRouter"),
+        ("top cpu", 2, "CPU"),
+    ] {
+        let qq = Query::parse(q, Filter::None);
+        let t = Instant::now();
+        let mut all = engine.search(&qq, false, &cancel);
+        all.extend(engine.search(&qq, true, &cancel));
+        let res = engine.rank(&qq, all);
+        let top = res.first().map(|x| format!("{} | {}", x.title, x.subtitle)).unwrap_or_default();
+        // the expected row must be first (commands outrank learned guesses)
+        let pass = res.len() >= min && res.first().map(|x| expect.is_empty() || x.title.starts_with(expect)).unwrap_or(false);
+        check(&format!("search '{q}'"), pass, format!("{} results in {:?}, top = {top}", res.len(), t.elapsed()), &mut r);
+    }
+    // a typed key must reach nothing but the save row
+    let qq = Query::parse("openrouter key sk-or-v1-0000000000000000000000", Filter::None);
+    let mut all = engine.search(&qq, false, &cancel);
+    all.extend(engine.search(&qq, true, &cancel));
+    let res = engine.rank(&qq, all);
+    check("secret query isolated", res.len() == 1 && res[0].title == "Save OpenRouter API key", format!("{} rows: {:?}", res.len(), res.iter().map(|x| x.title.clone()).collect::<Vec<_>>()), &mut r);
+    let saved = crate::win::creds::save("Glare/SelfTest", "secret-123").is_ok();
+    let back = crate::win::creds::load("Glare/SelfTest");
+    let gone = crate::win::creds::delete("Glare/SelfTest");
+    check("credential manager", saved && back.as_deref() == Some("secret-123") && gone, format!("save {saved}, load {:?}, delete {gone}", back.map(|_| "ok")), &mut r);
+    let procs = services::processes();
+    check("processes", procs.len() > 10, format!("{} programs running, biggest {} ({})", procs.len(), procs.first().map(|g| g.exe.clone()).unwrap_or_default(), procs.first().map(|g| services::mb(g.mem)).unwrap_or_default()), &mut r);
+    check("protected processes", services::kill("csrss.exe").is_err(), "csrss.exe refused".into(), &mut r);
+    let svcs = services::services();
+    check("services", svcs.len() > 50, format!("{} services", svcs.len()), &mut r);
+    let _ = writeln!(r, "[INFO] audio outputs: {:?}, volume {:?}", devices::outputs().iter().map(|d| d.name.clone()).collect::<Vec<_>>(), devices::volume());
+    let _ = writeln!(r, "[INFO] power plans: {:?}", devices::plans().iter().map(|p| format!("{}{}", p.name, if p.active { " *" } else { "" })).collect::<Vec<_>>());
+    let _ = writeln!(r, "[INFO] bluetooth devices: {}", devices::bluetooth_devices().len());
+    let _ = writeln!(r, "[INFO] installed programs: {}", programs::installed(&apps).len());
+    let _ = writeln!(r, "[INFO] Everything running: {}, WizTree: {:?}, Geek: {:?}", everything::available(), tools::find(tools::Tool::WizTree), tools::find(tools::Tool::Geek));
+    let _ = writeln!(r, "[INFO] terminal profiles: {:?}, WSL: {:?}", terminal::terminal_profiles(), terminal::wsl_distros());
+    let _ = writeln!(r, "[INFO] startup items: {}", terminal::startup_items().len());
+    let _ = writeln!(r, "[INFO] {} · {} · {:.0} GB RAM · GPUs {:?}", sysinfo::windows_version(), sysinfo::cpu_name(), sysinfo::ram_gb(), sysinfo::gpus());
+    let _ = writeln!(r, "[INFO] drives: {:?}", tools::drives().iter().map(|d| format!("{} {} free", d.root, tools::gb(d.free))).collect::<Vec<_>>());
+
     let qq = Query::parse("anything", Filter::Actions);
     let n_actions = engine.search(&Query::parse("", Filter::Actions), false, &cancel).len();
     let _ = qq;
@@ -612,6 +683,19 @@ fn self_test(out: &str) -> i32 {
     } else {
         1
     }
+}
+
+/// Version B: Everything, WizTree/drives, programs (uninstall), services & processes, devices,
+/// system info, Terminal/WSL/startup/env/emoji.
+fn add_windows_providers(engine: &mut Engine, apps: &Arc<AppsProvider>, cfg: &Config) {
+    engine.add(everything::EverythingProvider::new(cfg.excluded_paths.clone(), cfg.max_file_results));
+    engine.add(tools::shared());
+    engine.add(programs::ProgramsProvider::new(apps.clone()));
+    engine.add(Arc::new(services::ServicesProvider));
+    engine.add(Arc::new(services::CpuProvider));
+    engine.add(Arc::new(devices::DevicesProvider));
+    engine.add(Arc::new(sysinfo::SysInfoProvider));
+    engine.add(terminal::TerminalProvider::new());
 }
 
 fn working_set_mb() -> f64 {
@@ -853,6 +937,65 @@ fn read_theme() -> Theme {
 
 // ------------------------------------------------------------------ App behaviour
 
+/// Everything else you can do with a result (Ctrl+K / right-click).
+fn build_menu(r: &SearchResult, quicklook: bool) -> Vec<SearchResult> {
+    let mut v: Vec<SearchResult> = Vec::new();
+    let mut add = |key: &str, title: String, glyph: char, action: Action, confirm: bool| {
+        let mut row = SearchResult::new(format!("menu:{key}"), title, Category::Actions).icon(Icon::Glyph(glyph)).action(action).not_learnable();
+        if confirm {
+            row = row.confirm().sub("Enter twice");
+        }
+        v.push(row);
+    };
+    if !matches!(r.action, Action::None) {
+        add("open", format!("Open {}", r.title), '\u{E8A7}', r.action.clone(), r.confirm);
+    }
+    let path = r.reveal.clone().or_else(|| match &r.preview {
+        Preview::File { path } | Preview::Folder { path } => Some(path.clone()),
+        Preview::App { exe } => exe.clone(),
+        _ => None,
+    });
+    let is_app = r.key.starts_with("app:") || matches!(r.preview, Preview::App { .. });
+    if let Some(p) = &path {
+        let is_dir = matches!(r.preview, Preview::Folder { .. }) || std::path::Path::new(p).is_dir();
+        add("reveal", "Show in File Explorer".into(), '\u{E838}', Action::Do { op: "reveal".into(), arg: p.clone() }, false);
+        add("copypath", "Copy path".into(), '\u{E8C8}', Action::Do { op: "copy".into(), arg: p.clone() }, false);
+        if is_app || p.to_lowercase().ends_with(".exe") {
+            add("admin", "Run as administrator".into(), '\u{E7EF}', Action::Do { op: "admin".into(), arg: p.clone() }, false);
+        }
+        if is_dir {
+            let w = tools::wiztree_row(p, tools::find(tools::Tool::WizTree).is_some(), 0.5);
+            add("wiztree", w.title, '\u{EDA2}', w.action, false);
+        }
+    }
+    if is_app {
+        add("uninstall", format!("Uninstall {}…", r.title), '\u{E74D}', Action::SetQuery(format!("uninstall {}", r.title)), false);
+        add("geek", "Clean up with Geek Uninstaller".into(), '\u{E74D}', Action::Do { op: "geek".into(), arg: if path.is_none() { "store".into() } else { String::new() } }, false);
+    }
+    for (i, (t, a)) in r.extra.iter().enumerate() {
+        let risky = matches!(a, Action::Do { op, .. } if op == "kill" || op == "uninstall");
+        add(&format!("x{i}"), t.clone(), '\u{E8A7}', a.clone(), risky);
+    }
+    if let Action::Calc { copy, input, .. } = &r.action {
+        add("calc", "Open in Windows Calculator".into(), '\u{E8EF}', Action::Do { op: "calc".into(), arg: input.clone() }, false);
+        add("desmos", "Graph in Desmos".into(), '\u{E9D2}', Action::Do { op: "desmos".into(), arg: input.clone() }, false);
+        if !copy.is_empty() {
+            add("copy", format!("Copy {copy}"), '\u{E8C8}', Action::Do { op: "copy".into(), arg: copy.clone() }, false);
+        }
+    } else if let Some(c) = &r.copy {
+        if path.as_deref() != Some(c.as_str()) {
+            add("copy", format!("Copy “{}”", c.chars().take(60).collect::<String>()), '\u{E8C8}', Action::Do { op: "copy".into(), arg: c.clone() }, false);
+        }
+    }
+    if path.is_some() || !matches!(r.preview, Preview::None) {
+        add("peek", if quicklook { "Peek in QuickLook (Shift+Space)".into() } else { "Peek (Shift+Space)".into() }, '\u{E8FF}', Action::Do { op: "peek".into(), arg: r.key.clone() }, false);
+    }
+    for (i, row) in v.iter_mut().enumerate() {
+        row.score = 1.0 - i as f64 * 0.01;
+    }
+    v
+}
+
 fn primary_scale() -> f32 {
     unsafe {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -1056,7 +1199,7 @@ impl App {
                 }
                 self.theme = read_theme();
                 // opens as the bar alone
-                if !self.editor.is_empty() {
+                if !self.editor.is_empty() && !crate::search::extra::is_secret_query(&self.editor.text()) {
                     self.last_query = self.editor.text();
                 }
                 self.editor.set("");
@@ -1072,6 +1215,7 @@ impl App {
                 self.inline = None;
                 self.ghost = None;
                 self.peek = None;
+                self.menu = None;
                 self.status.clear();
                 self.pending_confirm = None;
                 if self.stream.as_ref().map(|s| !s.running).unwrap_or(false) {
@@ -1276,6 +1420,10 @@ impl App {
         if self.closing.is_some() {
             return;
         }
+        if let Some(m) = &mut self.menu {
+            m.saved = r.results; // keep the menu on screen; Esc goes back to fresh results
+            return;
+        }
         let prev_key = self.results.get(self.selected).map(|x| x.key.clone());
         let was_empty = self.results.is_empty();
         let prev_keys: HashSet<String> = self.results.iter().map(|r| r.key.clone()).collect();
@@ -1419,6 +1567,9 @@ impl App {
     // ---------------- peek ----------------
 
     fn toggle_peek(&mut self) {
+        if self.menu.is_some() {
+            return;
+        }
         if self.peek.is_some() {
             self.peek = None;
             self.content.set(0.0);
@@ -1674,6 +1825,7 @@ impl App {
         self.ghost = None;
         self.inline = None;
         self.peek = None;
+        self.menu = None;
         self.search();
         self.render();
     }
@@ -1692,6 +1844,51 @@ impl App {
             self.peek = None;
             self.toggle_peek();
         }
+        self.render();
+    }
+
+    // ---------------- Ctrl+K action menu ----------------
+
+    fn toggle_menu(&mut self) {
+        if self.menu.is_some() {
+            self.close_menu();
+            return;
+        }
+        let Some(r) = self.results.get(self.selected).cloned() else { return };
+        let rows = build_menu(&r, self.quicklook.is_some());
+        let saved = std::mem::replace(&mut self.results, rows);
+        self.menu = Some(Menu { saved, saved_selected: self.selected, origin: r.clone() });
+        self.status = format!("Actions for “{}” · Esc goes back", r.title);
+        self.after_list_swap();
+    }
+
+    fn close_menu(&mut self) {
+        let Some(m) = self.menu.take() else { return };
+        self.results = m.saved;
+        self.selected = m.saved_selected.min(self.results.len().saturating_sub(1));
+        if let Some(i) = self.results.iter().position(|x| x.key == m.origin.key) {
+            self.selected = i;
+        }
+        self.status.clear();
+        self.pending_confirm = None;
+        self.after_list_swap();
+    }
+
+    fn after_list_swap(&mut self) {
+        self.lines = view::lines(&self.results);
+        let now = Instant::now();
+        self.row_born.clear();
+        for (k, r) in self.results.iter().enumerate() {
+            self.row_born.insert(r.key.clone(), now + Duration::from_millis((k as u64).min(8) * 18));
+        }
+        if self.menu.is_some() {
+            self.selected = 0;
+            self.navigated = false;
+            self.set_echo(None);
+        }
+        self.scroll.to(0.0);
+        self.retarget(true);
+        self.request_icons();
         self.render();
     }
 
@@ -1738,8 +1935,69 @@ impl App {
         }
         self.pending_confirm = None;
         self.status.clear();
+        if self.menu.is_some() {
+            self.close_menu();
+        }
+        self.execute_result(r, ctrl, shift);
+    }
+
+    fn execute_result(&mut self, r: SearchResult, ctrl: bool, shift: bool) {
         let text = self.editor.text();
         match &r.action {
+            Action::Do { op, arg } => {
+                let (op, arg) = (op.clone(), arg.clone());
+                match op.as_str() {
+                    "peek" => {
+                        if let Some(i) = self.results.iter().position(|x| x.key == arg) {
+                            self.selected = i;
+                        }
+                        self.toggle_peek();
+                        return;
+                    }
+                    "ai_provider" | "ai_model" => {
+                        if op == "ai_provider" {
+                            self.cfg.ai_provider = arg.clone();
+                        } else {
+                            self.cfg.openrouter_model = arg.clone();
+                            self.cfg.ai_provider = "openrouter".into();
+                        }
+                        self.cfg.save();
+                        *crate::search::extra::AI_LABEL.write() = ai::provider_label(&self.cfg);
+                        system::notify(self.hwnd, "Glare AI", &format!("ai: now asks {}", ai::provider_label(&self.cfg)));
+                        self.hide();
+                        return;
+                    }
+                    "calc" | "desmos" => {
+                        let calc = Action::Calc { copy: String::new(), input: arg, equation: op == "desmos" };
+                        let r2 = SearchResult::new("calc:menu", "", Category::Answer).action(calc);
+                        self.execute_result(r2, true, op == "desmos");
+                        return;
+                    }
+                    _ => {}
+                }
+                if op == "save_key" {
+                    // the key never stays anywhere: not in the box, history or recall
+                    self.editor.set("");
+                    self.last_query.clear();
+                }
+                self.hide();
+                let hv = self.hwnd.0 as isize;
+                std::thread::spawn(move || match ops::run(&op, &arg) {
+                    Ok(m) if !m.is_empty() => system::notify(HWND(hv as _), "Glare", &m),
+                    Err(e) => system::notify(HWND(hv as _), "Glare", &e),
+                    _ => {}
+                });
+                return;
+            }
+            Action::Paste(t) => {
+                util::set_clipboard_text(t);
+                let prev = HWND(self.prev_foreground as _);
+                self.hide();
+                if !ctrl {
+                    clipboard::paste_into(prev);
+                }
+                return;
+            }
             Action::SetQuery(s) => {
                 self.editor.set(s);
                 self.edited();
@@ -1966,7 +2224,9 @@ impl App {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => {
-                if self.peek.is_some() {
+                if self.menu.is_some() {
+                    self.close_menu();
+                } else if self.peek.is_some() {
                     self.toggle_peek();
                 } else if self.stream.as_ref().map(|s| s.running).unwrap_or(false) {
                     self.runner.stop();
@@ -2091,6 +2351,7 @@ impl App {
                 self.edited();
             }
             k if ctrl && k.0 == 'Y' as u16 => self.toggle_peek(),
+            k if ctrl && k.0 == 'K' as u16 => self.toggle_menu(),
             k if ctrl && k.0 == 'P' as u16 => {
                 // pin / unpin a clipboard item
                 if let Some(id) = self.results.get(self.selected).and_then(|r| r.key.strip_prefix("clip:")).and_then(|i| i.parse::<i64>().ok()) {
@@ -2202,6 +2463,16 @@ impl App {
         let panel = view::panel_rect(self.panel.v);
         if !pt(&view::bar_rect()) && !(self.panel.v > 4.0 && pt(&panel)) {
             self.hide();
+        }
+    }
+
+    fn right_click(&mut self, x: f32, y: f32) {
+        if let Some((_, i)) = self.hit.rows.iter().find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).cloned() {
+            if self.menu.is_some() {
+                self.close_menu();
+            }
+            self.selected = i;
+            self.toggle_menu();
         }
     }
 
@@ -2452,6 +2723,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_RELOAD => {
+            tools::set_known_exes(a.apps.apps().iter().filter_map(|x| x.exe.clone()).collect());
             if a.visible {
                 a.search();
             }
@@ -2538,6 +2810,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
             a.mouse_move(x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN if a.closing.is_none() => {
+            let (x, y) = xy(lp);
+            a.right_click(x, y);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
