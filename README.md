@@ -70,6 +70,12 @@ happened to `%LOCALAPPDATA%\Glare\glare.log`, restarts itself and steps down one
 **Full** (live glass) → **Snapshot** (glass over a snapshot) → **Lite** → **Software** (no GPU driver at
 all). The tray menu shows the level and has **Try full glass again** and **Open log file**.
 
+Every crash leaves a **crash report** in `%LOCALAPPDATA%\Glare\crashes` that starts with what to fix:
+the function and source line, the module that crashed (GPU driver? Windows? an overlay?), what Glare was
+doing, your GPU + driver version, monitors and the end of the log. Click the notification to open it, or
+use tray → **Open last crash report** / **Copy last crash report**. A bug in one part (a search provider,
+the icon loader) is caught: it gets a report and Glare keeps running.
+
 If another launcher (Flow Launcher, PowerToys Run…) holds Alt+Space, Glare tells you which one, listens
 on **Ctrl+Alt+Space** meanwhile (`fallback_hotkey`), and takes Alt+Space by itself as soon as it's free.
 

@@ -5,6 +5,7 @@ use super::capture::{self, Live, WM_APP_FRAME};
 use super::editor::Editor;
 use super::anim::{ease_out, Spring};
 use super::gfx::{GlassConsts, Gfx};
+use super::crash;
 use super::guard::{self, Stage};
 use crate::adapt::Level;
 use super::view::{self, Fonts, Frame, HitMap, Line, Painter, Theme};
@@ -54,6 +55,13 @@ const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 static UPDATE_FOUND: Mutex<Option<update::Update>> = Mutex::new(None);
+
+/// What clicking the last tray notification does.
+enum Balloon {
+    None,
+    Update,
+    Open(std::path::PathBuf),
+}
 
 /// Live output shown in the preview area (PowerShell or an AI chat).
 struct StreamView {
@@ -215,6 +223,7 @@ struct App {
     device_losses: u32,
     /// live capture failed to start once in this run: don't retry on every open
     live_failed: bool,
+    balloon: Balloon,
     mouse_in_bar: bool,
     tracking_mouse: bool,
     swallow_space: bool,
@@ -326,6 +335,8 @@ pub fn run() {
     unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
+    guard::set_window(hwnd);
+    crash::collect_system_info_later();
 
     // workers
     let (req_tx, req_rx) = unbounded::<SearchReq>();
@@ -407,6 +418,7 @@ pub fn run() {
         started: Instant::now(),
         device_losses: 0,
         live_failed: false,
+        balloon: Balloon::None,
         mouse_in_bar: false,
         tracking_mouse: false,
         swallow_space: false,
@@ -453,10 +465,11 @@ pub fn run() {
     }
 
     log(&format!("started {} | graphics: {} | hotkey {}: {}", update::version(), a.level.label(), a.cfg.hotkey, if a.hotkey_ok { "ok" } else { "taken" }));
-    if recovered.is_some() {
+    if let Some(report) = guard::take_unseen_report() {
         let st = guard::state();
-        let what = if st.level == Level::Full { "Details are in glare.log (tray → Open log file).".to_string() } else { format!("It now uses: {}. Tray → Graphics to try full glass again.", st.level.label()) };
-        system::notify(hwnd, "Glare restarted after a crash", &what);
+        let level = if st.level == Level::Full { String::new() } else { format!(" Graphics now: {}.", st.level.label()) };
+        let title = if recovered.is_some() { "Glare restarted after a crash" } else { "Glare crashed last time" };
+        a.notify_open(title, &format!("Click to open the crash report: it says what failed and where.{level}"), report);
     } else if let Some(n) = graphics_note {
         system::notify(hwnd, "Glare", &n);
     }
@@ -618,6 +631,17 @@ fn self_test(out: &str) -> i32 {
             }
             let st = guard::state();
             let _ = writeln!(r, "[INFO] graphics level on this machine: {} {}", st.level.label(), st.reason);
+
+            // a bug in one part is contained: report written, Glare keeps running
+            let caught: Option<u32> = crate::catch::guarded("self-test", || panic!("contained panic (self-test)"));
+            let report = crash::latest().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            let fix = report.lines().find(|l| l.starts_with("Fix here")).unwrap_or("").to_string();
+            check(
+                "contained panic → report, keeps running",
+                caught.is_none() && report.contains("kept running") && fix.contains("app.rs"),
+                if fix.is_empty() { "no report".into() } else { fix },
+                &mut r,
+            );
             gfx_fonts = Some((g, fonts));
         }
         // build machines have no desktop/GPU: report, don't fail (shaders are checked above)
@@ -983,63 +1007,66 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                 while let Ok(newer) = rx.try_recv() {
                     req = newer;
                 }
-                let q = Query::parse(&req.raw, req.filter);
-                // an empty bar shows nothing (no suggestions) unless a category is picked
-                if q.is_empty() && q.filter == Filter::None && q.prefix.is_none() {
-                    let _ = tx.send(SearchResp { gen: req.gen, results: Vec::new(), ghost: None, inline: None, norm: String::new() });
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
-                    }
-                    continue;
-                }
-                let fast = engine.search(&q, false, &req.cancel);
-                if req.cancel.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let post = |results: Vec<SearchResult>| {
-                    let top = results.first().and_then(|r| r.completion.clone());
-                    let ghost = if q.prefix.is_some() {
-                        if q.text.is_empty() { None } else { complete::complete(req.raw.trim_start(), None, &store) }
-                    } else if q.text.is_empty() || !req.raw.trim_end().ends_with(q.text.as_str()) || req.raw.ends_with(' ') {
-                        None
-                    } else {
-                        complete::complete(&q.text, top.as_deref(), &store)
-                    };
-                    let inline = results.first().filter(|r| r.category == Category::Answer).map(|r| {
-                        if r.title.starts_with(|c: char| c.is_alphabetic()) {
-                            format!("→ {}", r.title)
-                        } else {
-                            format!("= {}", r.title)
+                // one bad search (a bug, odd data) is reported and skipped; the worker lives on
+                crate::catch::guarded("search", || {
+                    let q = Query::parse(&req.raw, req.filter);
+                    // an empty bar shows nothing (no suggestions) unless a category is picked
+                    if q.is_empty() && q.filter == Filter::None && q.prefix.is_none() {
+                        let _ = tx.send(SearchResp { gen: req.gen, results: Vec::new(), ghost: None, inline: None, norm: String::new() });
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
                         }
-                    });
-                    let ghost = if inline.is_some() { None } else { ghost };
-                    let _ = tx.send(SearchResp { gen: req.gen, results, ghost, inline, norm: q.norm.clone() });
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
+                        return;
                     }
-                };
-                let ranked = engine.rank(&q, fast.clone());
-                post(ranked);
-                if engine.has_slow(&q) {
-                    // debounce: only hit the index once typing pauses
-                    let t = Instant::now();
-                    while t.elapsed() < Duration::from_millis(110) {
-                        if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
-                        continue;
-                    }
-                    let slow = engine.search(&q, true, &req.cancel);
+                    let fast = engine.search(&q, false, &req.cancel);
                     if req.cancel.load(Ordering::Relaxed) {
-                        continue;
+                        return;
                     }
-                    let mut all = fast;
-                    all.extend(slow);
-                    post(engine.rank(&q, all));
-                }
+                    let post = |results: Vec<SearchResult>| {
+                        let top = results.first().and_then(|r| r.completion.clone());
+                        let ghost = if q.prefix.is_some() {
+                            if q.text.is_empty() { None } else { complete::complete(req.raw.trim_start(), None, &store) }
+                        } else if q.text.is_empty() || !req.raw.trim_end().ends_with(q.text.as_str()) || req.raw.ends_with(' ') {
+                            None
+                        } else {
+                            complete::complete(&q.text, top.as_deref(), &store)
+                        };
+                        let inline = results.first().filter(|r| r.category == Category::Answer).map(|r| {
+                            if r.title.starts_with(|c: char| c.is_alphabetic()) {
+                                format!("→ {}", r.title)
+                            } else {
+                                format!("= {}", r.title)
+                            }
+                        });
+                        let ghost = if inline.is_some() { None } else { ghost };
+                        let _ = tx.send(SearchResp { gen: req.gen, results, ghost, inline, norm: q.norm.clone() });
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
+                        }
+                    };
+                    let ranked = engine.rank(&q, fast.clone());
+                    post(ranked);
+                    if engine.has_slow(&q) {
+                        // debounce: only hit the index once typing pauses
+                        let t = Instant::now();
+                        while t.elapsed() < Duration::from_millis(110) {
+                            if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
+                            return;
+                        }
+                        let slow = engine.search(&q, true, &req.cancel);
+                        if req.cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut all = fast;
+                        all.extend(slow);
+                        post(engine.rank(&q, all));
+                    }
+                });
             }
         })
         .ok();
@@ -1052,7 +1079,7 @@ fn spawn_icon_worker(rx: Receiver<IconReq>, tx: Sender<IconResp>, hwnd: HWND) {
         .spawn(move || {
             util::com_init_sta();
             while let Ok(r) = rx.recv() {
-                let px = icons::load(&r.parsing, r.size, r.thumb);
+                let px = crate::catch::guarded("icons", || icons::load(&r.parsing, r.size, r.thumb)).flatten();
                 let _ = tx.send(IconResp { key: r.key, px });
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_ICON, WPARAM(0), LPARAM(0));
@@ -1258,6 +1285,12 @@ impl App {
             }
         }
         log(&format!("hotkey {} is taken{}", self.cfg.hotkey, if self.hotkey_fallback { format!(", using {} until it's free", self.cfg.fallback_hotkey) } else { String::new() }));
+    }
+
+    /// A notification that opens `path` when clicked.
+    fn notify_open(&mut self, title: &str, text: &str, path: std::path::PathBuf) {
+        system::notify(self.hwnd, title, text);
+        self.balloon = Balloon::Open(path);
     }
 
     /// T_HOTKEY: try to take the real hotkey back.
@@ -2789,6 +2822,12 @@ impl App {
                 let _ = AppendMenuW(m, MF_STRING, 11, w!("Try full glass again"));
             }
             let _ = AppendMenuW(m, MF_STRING, 12, w!("Open log file"));
+            let reports = crash::count();
+            if reports > 0 {
+                let _ = AppendMenuW(m, MF_STRING, 13, w!("Open last crash report"));
+                let _ = AppendMenuW(m, MF_STRING, 14, w!("Copy last crash report"));
+                let _ = AppendMenuW(m, MF_STRING, 15, &HSTRING::from(format!("Crash reports folder ({reports})")));
+            }
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(m, MF_STRING, 9, w!("Quit Glare"));
             let mut pt = POINT::default();
@@ -2815,6 +2854,20 @@ impl App {
                 }
                 12 => {
                     util::shell_open(&config::data_dir().join("glare.log").to_string_lossy(), None, None);
+                }
+                13 => {
+                    if let Some(p) = crash::latest() {
+                        util::shell_open(&p.to_string_lossy(), None, None);
+                    }
+                }
+                14 => {
+                    let text = crash::latest().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+                    if !text.is_empty() && util::set_clipboard_text(&text) {
+                        system::notify(self.hwnd, "Glare", "Crash report copied: paste it wherever you want to look into it.");
+                    }
+                }
+                15 => {
+                    util::shell_open(&crash::dir().to_string_lossy(), None, None);
                 }
                 4 => {
                     let n = import::import_userassist(&self.store, &self.apps.apps());
@@ -2932,7 +2985,13 @@ fn remove_tray_icon(hwnd: HWND) {
 
 // ------------------------------------------------------------------ window procedure
 
+/// Every window message runs guarded: a bug in one handler gets a crash report and Glare keeps
+/// running, instead of the panic ending the whole process.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::catch::guarded("window", || unsafe { handle_message(hwnd, msg, wp, lp) }).unwrap_or(LRESULT(0))
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(a) = app() else { return DefWindowProcW(hwnd, msg, wp, lp) };
     let scale = a.scale;
     let xy = |lp: LPARAM| -> (f32, f32) {
@@ -2983,9 +3042,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(u) => {
                     system::notify(hwnd, "Glare update available", &format!("{} — click to install, or use the tray menu.", u.name));
                     a.update = Some(u);
+                    a.balloon = Balloon::Update;
                 }
                 None if wp.0 == 1 => system::notify(hwnd, "Glare", &format!("You're on the newest version ({}).", update::version())),
                 None => {}
+            }
+            LRESULT(0)
+        }
+        guard::WM_APP_REPORT => {
+            if let Some((path, area)) = guard::take_pending_report() {
+                a.notify_open(&format!("Something in Glare failed: {area}"), "Glare caught it and kept running. Click to open the report.", path);
             }
             LRESULT(0)
         }
@@ -3003,11 +3069,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_TRAY => {
             match (lp.0 & 0xFFFF) as u32 {
                 WM_LBUTTONUP => a.show(),
-                NIN_BALLOONUSERCLICK => {
-                    if a.update.is_some() {
-                        a.install_update();
+                NIN_BALLOONUSERCLICK => match std::mem::replace(&mut a.balloon, Balloon::None) {
+                    Balloon::Update if a.update.is_some() => a.install_update(),
+                    Balloon::Open(p) => {
+                        util::shell_open(&p.to_string_lossy(), None, None);
                     }
-                }
+                    _ => {}
+                },
                 WM_RBUTTONUP | WM_CONTEXTMENU => a.tray_menu(),
                 _ => {}
             }

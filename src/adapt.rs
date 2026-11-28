@@ -71,6 +71,9 @@ pub struct GraphicsState {
     pub last_crash: i64,
     /// When Glare last restarted itself after a crash (unix seconds)
     pub last_restart: i64,
+    /// Newest crash report (full path), and whether the user has been told about it yet
+    pub last_report: String,
+    pub unseen_report: bool,
 }
 
 /// Minimum time between two automatic restarts when a crash did not lower the level

@@ -1,7 +1,9 @@
 //! Crash safety for the renderer (see `crate::adapt` and docs/adr/0005-adaptive-graphics.md).
 //!
-//! - Every crash, a Rust panic or a native exception (e.g. inside a GPU driver), is written to
-//!   glare.log with the module, offset and the stage Glare was in.
+//! - Every crash, a Rust panic or a native exception (e.g. inside a GPU driver), gets a crash
+//!   report (`ui::crash`: function + source line, module, GPU/driver, stacks) and a line in glare.log.
+//! - A panic inside a guarded part (`crate::catch`: search providers, icon loading, window
+//!   messages) is contained: it gets a report, and Glare keeps running.
 //! - Risky graphics stages leave a small breadcrumb file until they have worked once in this
 //!   process. If Glare dies inside one, even in a way no handler sees, the next start finds it.
 //! - A crash in a graphics stage steps the graphics level down one notch (live glass → snapshot
@@ -10,12 +12,19 @@
 use crate::adapt::{GraphicsState, Level};
 use crate::config;
 use crate::ui::app::log;
+use crate::ui::crash;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
-use windows::Win32::Foundation::HMODULE;
+use std::sync::atomic::AtomicIsize;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::*;
-use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+/// Posted to Glare's window after a contained failure was reported (show a notification).
+pub const WM_APP_REPORT: u32 = WM_APP + 9;
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static PENDING_REPORT: Mutex<Option<(std::path::PathBuf, String)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -102,6 +111,7 @@ fn build() -> u32 {
 pub fn install(opts: Opts) {
     let _ = OPTS.set(opts);
     let _ = MAIN_THREAD.set(std::thread::current().id());
+    crash::remember_main_thread();
     std::panic::set_hook(Box::new(|info| {
         let msg = info
             .payload()
@@ -109,16 +119,16 @@ pub fn install(opts: Opts) {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic".into());
-        let at = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
         let t = std::thread::current();
         let main = MAIN_THREAD.get() == Some(&t.id());
-        // release builds use panic = "abort": any panic ends the whole process
-        let fatal = main || cfg!(panic = "abort");
-        let who = if main { "main thread".to_string() } else { format!("thread {}", t.name().unwrap_or("?")) };
-        if fatal {
-            on_crash(&format!("panic on {who}: {msg}{at}"));
-        } else {
-            log(&format!("panic on {who} (thread ended, Glare keeps running): {msg}{at}"));
+        let stack = crash::stack_here();
+        match crate::catch::area() {
+            // inside a guarded part: caught right after this hook, Glare keeps running
+            Some(area) => contained(area, &msg, &at, &stack),
+            // an unguarded Glare thread just ends; the app goes on without it
+            None if !main && !cfg!(panic = "abort") => contained("background thread", &msg, &at, &stack),
+            None => on_fatal(&format!("panic: {msg}"), &format!("at {at}"), Some(&at), &stack, None),
         }
     }));
     unsafe {
@@ -129,13 +139,48 @@ pub fn install(opts: Opts) {
     }
 }
 
-unsafe extern "system" fn on_exception(info: *const EXCEPTION_POINTERS) -> i32 {
-    let (code, addr) = unsafe {
-        match info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) {
-            Some(r) => (r.ExceptionCode.0 as u32, r.ExceptionAddress as usize),
-            None => (0, 0),
-        }
+/// Glare's window: contained failures are announced to it.
+pub fn set_window(hwnd: HWND) {
+    WINDOW.store(hwnd.0 as isize, Ordering::Release);
+}
+
+/// (report, what failed) for the notification after WM_APP_REPORT.
+pub fn take_pending_report() -> Option<(std::path::PathBuf, String)> {
+    PENDING_REPORT.lock().take()
+}
+
+/// A panic that `crate::catch` contains: report it (once per place per run), keep running.
+fn contained(area: &'static str, msg: &str, at: &str, stack: &[usize]) {
+    log(&format!("FAILURE in {area} (contained, Glare keeps running): {msg} at {at}"));
+    if !crash::should_report_contained(&format!("{area}|{at}")) {
+        return;
+    }
+    let stage = current_stage();
+    let report = crash::Report {
+        fatal: false,
+        error: format!("panic: {msg}"),
+        detail: format!("at {at}"),
+        stage: &stage,
+        area: Some(area),
+        location: Some(at),
+        thread: crash::thread_name(),
+        graphics: level().label().to_string(),
+        restarting: false,
     };
+    if let Some(p) = crash::write(&report, stack, None) {
+        log(&format!("report: {}", p.display()));
+        *PENDING_REPORT.lock() = Some((p, area.to_string()));
+        let w = WINDOW.load(Ordering::Acquire);
+        if w != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(w as _)), WM_APP_REPORT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn on_exception(info: *const EXCEPTION_POINTERS) -> i32 {
+    let code = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()).map(|r| r.ExceptionCode.0 as u32).unwrap_or(0) };
     let what = match code {
         0xC000_0005 => " (access violation)",
         0xC000_00FD => " (stack overflow)",
@@ -143,31 +188,13 @@ unsafe extern "system" fn on_exception(info: *const EXCEPTION_POINTERS) -> i32 {
         0xC000_001D => " (illegal instruction)",
         _ => "",
     };
-    on_crash(&format!("exception 0x{code:08X}{what} at {}", module_at(addr)));
+    let (stack, detail) = unsafe { (crash::stack_of(info), crash::exception_detail(info)) };
+    on_fatal(&format!("exception 0x{code:08X}{what}"), &detail, None, &stack, Some(info));
     if OPTS.get().map(|o| o.quiet).unwrap_or(false) {
         1 // EXCEPTION_EXECUTE_HANDLER: end quietly, no Windows report
     } else {
         0 // EXCEPTION_CONTINUE_SEARCH: Windows still records its crash report
     }
-}
-
-/// "nvwgf2umx.dll+0x1A2B3C"
-fn module_at(addr: usize) -> String {
-    if addr == 0 {
-        return "unknown address".into();
-    }
-    unsafe {
-        let mut h = HMODULE::default();
-        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-        if GetModuleHandleExW(flags, windows::core::PCWSTR(addr as *const u16), &mut h).is_ok() {
-            let mut buf = [0u16; 260];
-            let n = GetModuleFileNameW(Some(h), &mut buf) as usize;
-            let path = String::from_utf16_lossy(&buf[..n]);
-            let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-            return format!("{name}+0x{:X}", addr - h.0 as usize);
-        }
-    }
-    format!("0x{addr:X}")
 }
 
 fn current_stage() -> String {
@@ -181,8 +208,9 @@ fn current_stage() -> String {
     String::new()
 }
 
-/// Record a crash, step the graphics down if it happened in a graphics stage, and restart.
-fn on_crash(detail: &str) {
+/// A crash that ends Glare: step the graphics down if it happened in a graphics stage, write the
+/// crash report, and restart.
+fn on_fatal(error: &str, detail: &str, location: Option<&str>, stack: &[usize], exc: Option<*const EXCEPTION_POINTERS>) {
     if HANDLING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -190,23 +218,42 @@ fn on_crash(detail: &str) {
     let now = crate::search::store::now();
     let mut st = load_file();
     let before = st.level;
-    let lowered = st.record_crash(&stage, detail, build(), now);
+    let lowered = st.record_crash(&stage, format!("{error} {detail}").trim(), build(), now);
     let opts = OPTS.get().copied().unwrap_or_default();
     let restart = opts.restart && st.may_restart(lowered, now);
     if restart {
         st.last_restart = now;
     }
+    // the essentials first, in case writing the report itself fails
     save_file(&st);
     let _ = std::fs::remove_file(stage_path());
     let _ = std::fs::remove_file(live_path());
     log(&format!(
-        "CRASH {detail} | stage: {} | graphics: {} | version {}",
+        "CRASH {error} {detail} | stage: {} | graphics: {} | version {}",
         if stage.is_empty() { "idle" } else { &stage },
         before.label(),
         crate::win::update::version()
     ));
     if lowered {
         log(&format!("graphics stepped down: {} -> {}", before.label(), st.level.label()));
+    }
+    let graphics = if lowered { format!("{} -> now {}", before.label(), st.level.label()) } else { before.label().to_string() };
+    let report = crash::Report {
+        fatal: true,
+        error: error.to_string(),
+        detail: detail.to_string(),
+        stage: &stage,
+        area: None,
+        location,
+        thread: crash::thread_name(),
+        graphics,
+        restarting: restart,
+    };
+    if let Some(p) = crash::write(&report, stack, exc) {
+        log(&format!("crash report: {}", p.display()));
+        st.last_report = p.to_string_lossy().to_string();
+        st.unseen_report = true;
+        save_file(&st);
     }
     if restart {
         restart_after_crash(stage.starts_with("show") || stage.starts_with("draw") || stage.starts_with("live"));
@@ -267,6 +314,18 @@ pub fn step_down(reason: &str) -> Option<Level> {
         return Some(st.level);
     }
     None
+}
+
+/// The newest crash report the user hasn't been told about yet (marks it as told).
+pub fn take_unseen_report() -> Option<std::path::PathBuf> {
+    let mut g = STATE.lock();
+    let st = g.get_or_insert_with(load_file);
+    if !st.unseen_report || st.last_report.is_empty() {
+        return None;
+    }
+    st.unseen_report = false;
+    save_file(st);
+    Some(std::path::PathBuf::from(&st.last_report)).filter(|p| p.exists())
 }
 
 /// Tray → "Try full glass again".
@@ -340,6 +399,7 @@ pub fn clean_exit() {
 }
 
 /// `glare.exe --crashtest`: crash inside a graphics stage on purpose (CI checks the result).
+#[inline(never)]
 pub fn crash_test() -> ! {
     let _g = enter(Stage::DrawFull);
     unsafe {

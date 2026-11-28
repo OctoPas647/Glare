@@ -1,0 +1,12 @@
+[package]
+name = "glare-symtab"
+version = "0.1.0"
+edition = "2021"
+description = "Build step: turns glare.pdb into a compact symbol table appended to Glare.exe, so crash reports show function names and source lines"
+publish = false
+
+[workspace]
+
+[dependencies]
+pdb = "0.8"
+rustc-demangle = "0.1"

@@ -5,8 +5,12 @@ use super::math;
 use super::result::*;
 use super::store::Store;
 use super::units;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// A provider that panics this many times is switched off until Glare restarts.
+pub const MAX_PROVIDER_FAILURES: u32 = 3;
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -21,11 +25,13 @@ pub trait Provider: Send + Sync {
 pub struct Engine {
     pub store: Arc<Store>,
     providers: Vec<Arc<dyn Provider>>,
+    /// panics per provider in this run (see `crate::catch`)
+    failures: Mutex<HashMap<&'static str, u32>>,
 }
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Engine {
-        let mut e = Engine { store: store.clone(), providers: Vec::new() };
+        let mut e = Engine { store: store.clone(), providers: Vec::new(), failures: Mutex::new(HashMap::new()) };
         e.add(Arc::new(MathProvider { utc_offset: store.utc_offset() }));
         e.add(Arc::new(HistoryProvider { store }));
         e.add(Arc::new(WebProvider));
@@ -34,6 +40,31 @@ impl Engine {
 
     pub fn add(&mut self, p: Arc<dyn Provider>) {
         self.providers.push(p);
+    }
+
+    /// One provider's results. A panic inside it (a bug, odd data on this PC) costs only its
+    /// results for this search; after `MAX_PROVIDER_FAILURES` it is switched off for this run.
+    fn run(&self, p: &Arc<dyn Provider>, q: &Query, cancel: &AtomicBool) -> Vec<SearchResult> {
+        let name = p.name();
+        if self.failures.lock().map(|f| f.get(name).copied().unwrap_or(0) >= MAX_PROVIDER_FAILURES).unwrap_or(false) {
+            return Vec::new();
+        }
+        match crate::catch::guarded(name, || p.search(q, cancel)) {
+            Some(v) => v,
+            None => {
+                if let Ok(mut f) = self.failures.lock() {
+                    *f.entry(name).or_insert(0) += 1;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Providers that failed in this run and how often.
+    pub fn failures(&self) -> Vec<(&'static str, u32)> {
+        let mut v: Vec<_> = self.failures.lock().map(|f| f.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
+        v.sort();
+        v
     }
 
     pub fn has_slow(&self, q: &Query) -> bool {
@@ -46,7 +77,7 @@ impl Engine {
         if super::extra::is_secret_query(&q.text) {
             if !slow {
                 for p in self.providers.iter().filter(|p| p.name() == "ai") {
-                    out.extend(p.search(q, cancel));
+                    out.extend(self.run(p, q, cancel));
                 }
             }
             return out;
@@ -57,7 +88,7 @@ impl Engine {
             let ps: Vec<&Arc<dyn Provider>> = self.providers.iter().filter(|p| p.slow() && p.accepts(q)).collect();
             if ps.len() > 1 {
                 std::thread::scope(|s| {
-                    let hs: Vec<_> = ps.iter().map(|p| s.spawn(move || p.search(q, cancel))).collect();
+                    let hs: Vec<_> = ps.iter().map(|p| s.spawn(move || self.run(p, q, cancel))).collect();
                     for h in hs {
                         if let Ok(v) = h.join() {
                             out.extend(v);
@@ -72,7 +103,7 @@ impl Engine {
         }
         for p in &self.providers {
             if p.slow() == slow && p.accepts(q) {
-                out.extend(p.search(q, cancel));
+                out.extend(self.run(p, q, cancel));
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return Vec::new();
                 }
@@ -172,6 +203,41 @@ pub fn app_from_key(key: &str, title: &str, exe: Option<&str>) -> Option<SearchR
         r.copy = Some(e.to_string());
     }
     Some(r)
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    struct Boom;
+    impl Provider for Boom {
+        fn name(&self) -> &'static str {
+            "boom"
+        }
+        fn accepts(&self, _q: &Query) -> bool {
+            true
+        }
+        fn search(&self, _q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+            panic!("provider bug")
+        }
+    }
+
+    #[test]
+    fn a_panicking_provider_costs_only_its_results() {
+        let mut e = Engine::new(Arc::new(Store::in_memory()));
+        e.add(Arc::new(Boom));
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let q = Query::parse("2+2", Filter::None);
+        let cancel = AtomicBool::new(false);
+        for _ in 0..5 {
+            let r = e.search(&q, false, &cancel);
+            assert!(r.iter().any(|x| x.title == "4"), "other providers still answer");
+        }
+        std::panic::set_hook(prev);
+        // switched off after MAX_PROVIDER_FAILURES, not called again
+        assert_eq!(e.failures(), vec![("boom", MAX_PROVIDER_FAILURES)]);
+    }
 }
 
 // ---------------------------------------------------------------- built-in providers

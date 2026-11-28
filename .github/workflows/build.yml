@@ -21,13 +21,21 @@ jobs:
           cache: true
           rustflags: ""
 
-      - name: Unit tests (search core)
-        run: cargo test --lib --release
+      - name: Unit tests (search core, adaptive graphics, symbol table)
+        run: |
+          cargo test --lib --release
+          cargo test --manifest-path tools/symtab/Cargo.toml
 
       - name: Build
         run: cargo build --release
         env:
           GLARE_BUILD: ${{ github.run_number }}
+
+      - name: Symbol table for crash reports (glare.pdb -> appended to glare.exe)
+        shell: pwsh
+        run: |
+          cargo run --release --manifest-path tools/symtab/Cargo.toml -- target\release\glare.pdb target\release\glare.exe "$PWD"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Self-test (shaders, glass frame, providers)
         id: selftest
@@ -45,22 +53,29 @@ jobs:
         run: |
           $dir = "$env:LOCALAPPDATA\Glare"
           Remove-Item "$dir\graphics.json", "$dir\stage", "$dir\stage-live" -ErrorAction SilentlyContinue
+          Remove-Item "$dir\crashes" -Recurse -ErrorAction SilentlyContinue
           $p = Start-Process -FilePath target\release\glare.exe -ArgumentList "--crashtest" -PassThru
           if (-not $p.WaitForExit(30000)) { $p.Kill(); $line = "[FAIL] crash recovery: glare.exe --crashtest hung" }
           else {
             $state = if (Test-Path "$dir\graphics.json") { Get-Content "$dir\graphics.json" -Raw | ConvertFrom-Json } else { $null }
             $logged = (Test-Path "$dir\glare.log") -and (Select-String -Path "$dir\glare.log" -Pattern 'CRASH exception 0xC0000005' -Quiet)
             $crumb = Test-Path "$dir\stage"
-            if ($state -and $state.level -eq 'snapshot' -and $logged -and -not $crumb) {
-              $line = "[PASS] crash recovery: crash logged, graphics stepped down to '$($state.level)', exit code $($p.ExitCode)"
+            $report = Get-ChildItem "$dir\crashes\crash-*.txt" -ErrorAction SilentlyContinue | Select-Object -First 1
+            $text = if ($report) { Get-Content $report.FullName -Raw } else { "" }
+            # the report must name the function and source line that crashed, from the symbol table
+            $named = $text -match 'Fix here\s*:\s*glare::ui::guard::crash_test' -and $text -match 'guard\.rs:\d+'
+            $dump = Test-Path "$dir\crashes\crash-*.dmp"
+            if ($state -and $state.level -eq 'snapshot' -and $logged -and -not $crumb -and $named -and $dump) {
+              $line = "[PASS] crash recovery: crash logged, report names crash_test (guard.rs) + minidump, graphics stepped down to '$($state.level)', exit code $($p.ExitCode)"
             } else {
-              $line = "[FAIL] crash recovery: level='$($state.level)' logged=$logged breadcrumb-left=$crumb exit=$($p.ExitCode)"
+              $line = "[FAIL] crash recovery: level='$($state.level)' logged=$logged breadcrumb-left=$crumb report-names-function=$named minidump=$dump exit=$($p.ExitCode)"
             }
           }
           Remove-Item "$dir\graphics.json", "$dir\stage", "$dir\stage-live" -ErrorAction SilentlyContinue
           $line
           Add-Content selftest.txt $line
           Select-String -Path "$dir\glare.log" -Pattern 'CRASH|stepped down' | ForEach-Object { "  log: $($_.Line)" } | Add-Content selftest.txt
+          if ($text) { Add-Content selftest.txt "`n--- crash report written by --crashtest ---"; Add-Content selftest.txt $text }
           if ($line -like '`[FAIL`]*') { "::warning title=crash recovery::$line" }
           "ok=$(if ($line -like '`[PASS`]*') {'true'} else {'false'})" >> $env:GITHUB_OUTPUT
 
@@ -69,6 +84,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\glare.exe dist\Glare.exe
+          Copy-Item target\release\glare.pdb dist\glare.pdb
           Copy-Item selftest.txt dist\selftest.txt
           "::notice title=size::Glare.exe is {0:N2} MB" -f ((Get-Item dist\Glare.exe).Length / 1MB)
 
@@ -98,3 +114,4 @@ jobs:
           files: |
             dist/Glare.exe
             dist/selftest.txt
+            dist/glare.pdb
