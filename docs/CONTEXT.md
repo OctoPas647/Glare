@@ -57,7 +57,7 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
 
-## Builds (milestones)
+## Builds (milestones) — all three shipped 2026-11-28
 
 1. **Build 1 — Core + Files** (first install, replaces Flow Launcher)
    liquid-glass bar and panel with live refraction, apps, every Windows setting / Control Panel task / system tool,

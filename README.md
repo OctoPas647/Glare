@@ -8,7 +8,7 @@ Direct3D 11 + DirectComposition + DirectWrite. Press **Alt+Space**.
 Download `Glare.exe` from the [latest release](https://github.com/OctoPas647/glare/releases/latest) and run it once.
 It copies itself to `%LOCALAPPDATA%\Programs\Glare`, adds a Start menu entry and sits in the tray.
 
-## What it finds (build 1)
+## What it finds
 
 | Type | Examples |
 |------|----------|
@@ -51,10 +51,19 @@ unless you pick "Search the web".
 `%APPDATA%\Glare\settings.json` (tray → Settings file, or Ctrl+,): hotkey, `glass_tint` (0 = ultra-clear,
 1 = fully tinted), `refraction`, `blur`, `show_borders`, `live_backdrop`, excluded paths, and more.
 
-## Roadmap
+## Actions, clipboard, PowerShell, AI (builds 2–3)
 
-- Build 2: clipboard history, quick actions, timers & reminders, `command:` PowerShell
-- Build 3: `ai:` / "Look with LLM" (local llama.cpp, on demand), weather / currency / dictionary,
-  browser bookmarks & history, update notifications
+| Type | Examples |
+|------|----------|
+| Clipboard history (Ctrl+4) | text, files and images; Enter pastes into the app you came from, Ctrl+Enter copies, Ctrl+P pins, Shift+Del forgets. Password-manager content is never recorded |
+| Actions (Ctrl+3) | `timer 10m`, `remind me at 18:30 to train`, `remind me in 20 min to call mom`, `lock`, `sleep`, `restart` (Enter twice), `volume up`, `next track`, `wifi off`, `bluetooth on`, `dark mode`, `empty recycle bin`, `screenshot`, `downloads` |
+| Notes & mail | `note buy protein` appends to *Documents\Glare Notes.md*; `email someone@x.com subject` |
+| Quick Keys | `yt cats`, `gh`, `maps sofia`, `tr hello` — add your own in settings (`{q}` = what you type after the key) |
+| PowerShell | `command: Get-Process` runs in a fresh PowerShell (pwsh 7 if installed), output streams into the panel, `cd` is remembered; Ctrl+Enter opens a terminal, Ctrl+Shift+Enter runs as admin; deleting/formatting/power commands need Enter twice; Esc stops |
+| Local AI | `ai: question` or the **Look with LLM** row (off otherwise). Talks to llama.cpp at `127.0.0.1:9931`; if nothing is running Glare starts `llama-server` with the newest model in `D:\AI` and stops it after 10 idle minutes. Enter asks follow-ups, Esc ends the chat |
+| Live answers (only when you clearly ask) | `100 usd to eur`, `time in tokyo`, `weather`, `weather london`, `define serendipity` |
+| Browsers | bookmarks + history from Chrome, Brave, Vivaldi, Opera/GX and Firefox (read locally) |
+
+Updates: Glare checks this repo's releases daily and shows a notification; click it (or the tray menu) to install.
 
 Design decisions: [`docs/CONTEXT.md`](docs/CONTEXT.md) and [`docs/adr/`](docs/adr).
