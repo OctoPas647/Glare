@@ -227,7 +227,14 @@ impl Provider for QuickProvider {
             );
         }
         if let Some((due, what)) = parse_reminder(text, self.utc_offset) {
-            let when = if due - now() < 86400 { format!("at {}", fmt_clock(due, self.utc_offset)) } else { format!("tomorrow at {}", fmt_clock(due, self.utc_offset)) };
+            let left = due - now();
+            let when = if left <= 6 * 3600 {
+                format!("in {} (at {})", fmt_duration(left.max(0) as u64), fmt_clock(due, self.utc_offset))
+            } else if left < 86400 {
+                format!("at {}", fmt_clock(due, self.utc_offset))
+            } else {
+                format!("tomorrow at {}", fmt_clock(due, self.utc_offset))
+            };
             out.push(
                 SearchResult::new(format!("remind:{due}"), format!("Remind me {when}: {what}"), Category::Actions)
                     .sub("Reminder · survives restarts")
@@ -328,7 +335,7 @@ impl Provider for QuickProvider {
                 }
             }
             if listing && q.is_empty() {
-                sc = 0.5;
+                sc = 0.56;
             }
             if sc > 0.5 {
                 out.push(self.sys(s, sc));
@@ -340,7 +347,7 @@ impl Provider for QuickProvider {
                 sc = 0.6;
             }
             if listing && q.is_empty() {
-                sc = 0.4;
+                sc = 0.56;
             }
             if sc > 0.55 {
                 out.push(
@@ -391,6 +398,13 @@ mod tests {
         assert_eq!(parse_duration("10"), Some(600));
         assert_eq!(parse_duration("abc"), None);
         assert_eq!(parse_duration("5 apples"), None);
+    }
+    #[test]
+    fn actions_list() {
+        let p = QuickProvider { quick_keys: Default::default(), utc_offset: 0, notes_path: "n.md".into(), store: std::sync::Arc::new(crate::search::store::Store::in_memory()) };
+        let q = Query::parse("", Filter::Actions);
+        let n = p.search(&q, &AtomicBool::new(false)).len();
+        assert!(n > 20, "{n}");
     }
     #[test]
     fn reminders() {
