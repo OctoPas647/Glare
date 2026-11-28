@@ -88,7 +88,6 @@ struct IconResp {
 struct App {
     hwnd: HWND,
     cfg: Config,
-    engine: Arc<Engine>,
     store: Arc<Store>,
     apps: Arc<AppsProvider>,
     gfx: Option<Gfx>,
@@ -209,7 +208,6 @@ pub fn run() {
     let mut a = Box::new(App {
         hwnd,
         cfg,
-        engine,
         store: store.clone(),
         apps: apps.clone(),
         gfx: None,
@@ -565,10 +563,6 @@ impl App {
         }
         let (mods, vk) = parse_hotkey(&self.cfg.hotkey);
         self.hotkey_ok = unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID, mods | MOD_NOREPEAT, vk).is_ok() };
-    }
-
-    fn px(&self, v: f32) -> f32 {
-        v * self.scale
     }
 
     fn ensure_gfx(&mut self, w: u32, h: u32) {

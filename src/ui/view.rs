@@ -101,9 +101,7 @@ pub struct Fonts {
     pub p_mono: IDWriteTextFormat,
     pub big: IDWriteTextFormat,
     pub icon: IDWriteTextFormat,
-    pub icon_big: IDWriteTextFormat,
     pub chip: IDWriteTextFormat,
-    pub icon_family: String,
 }
 
 fn font_exists(dw: &IDWriteFactory, name: &str) -> bool {
@@ -144,9 +142,8 @@ impl Fonts {
         let icons = if font_exists(dw, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
         let chip = fmt(dw, icons, 15.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
         let icon = fmt(dw, icons, 18.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
-        let icon_big = fmt(dw, icons, 56.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
         unsafe {
-            for f in [&chip, &icon, &icon_big] {
+            for f in [&chip, &icon] {
                 let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
@@ -161,9 +158,7 @@ impl Fonts {
             p_mono: fmt(dw, mono, 11.5, DWRITE_FONT_WEIGHT_NORMAL, false, false),
             big: fmt(dw, display, 40.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, true, true),
             icon,
-            icon_big,
             chip,
-            icon_family: icons.into(),
         }
     }
 }

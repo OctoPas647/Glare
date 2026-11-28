@@ -12,13 +12,14 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # installs Rust and turns compiler errors into annotations
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
           cache: true
+          rustflags: ""
 
       - name: Unit tests (search core)
         run: cargo test --lib --release

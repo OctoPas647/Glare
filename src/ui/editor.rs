@@ -11,9 +11,6 @@ impl Editor {
     pub fn text(&self) -> String {
         self.chars.iter().collect()
     }
-    pub fn len(&self) -> usize {
-        self.chars.len()
-    }
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
     }
