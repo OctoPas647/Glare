@@ -5,6 +5,8 @@ written in Rust and tuned for the lowest possible RAM and latency.
 
 Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop PC (RTX 5080).
 
+Start here for code changes: **`docs/CODEMAP.md`** (what is where and how it works).
+
 ## Glossary
 
 - **Bar** — the glass search field that appears on the hotkey.
@@ -102,6 +104,46 @@ Owner: OctoPas647. Machines: ASUS TUF F15 laptop (RTX 3050 Mobile) and a desktop
 ## Open questions
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
+
+### Round 3 (asked 2026-11-29) — settings + speed. Nothing built yet; being grilled.
+
+Request, in the owner's words (shortened):
+- **Settings**, in two big groups.
+  - **Looks** (how it looks and feels). While changing them, a small window opens in the **top-left of
+    the screen** showing exactly what the change does to the bar. Items:
+    1. animations; 2. moving the bar (static or draggable, auto-align with 2+ monitors, one main monitor
+    or the one with the mouse / the open program); 3. size in px (wide, tall); 4. corner roundness;
+    5. hover behaviour (do the buttons appear on mouse-over); 6. **looks of previous macOS Spotlight
+    versions to choose from**; 7. transparency + frost — **every look setting LToTS has**.
+  - **Other**: 1. Enter on an app that's already open **switches to it (Alt+Tab) by default**, or opens a
+    new one; 2. **every earlier decision becomes a toggle**; 3. everything tweakable, plus **integrations
+    with other apps, not only Windows ones**.
+- **Improvements**: 1. app switching as fast as possible; 2. searching uses the **P-cores** more (like
+  Apple's QoS); 3. holding ↓ — the highlight must move **with** the text, not fall behind.
+
+Answers (grilling, 2026-11-29):
+
+| # | Decision | Source |
+|---|----------|--------|
+| 60 | Settings live in a **native glass settings window** drawn by Glare's own renderer (no web view); opened from the tray, Ctrl+, or typing `settings`. While a Looks setting changes, a **live copy of the real bar** with sample results shows in the top-left corner | Q30 |
+| 61 | Look presets of older Spotlights, each a full preset (shape, size, glass, fonts, where it opens): **Classic 10.4–10.9** (drops from the top-right), **Yosemite→Mojave**, **Big Sur→Sequoia**, **Tahoe 26**; today's macOS 27 look stays the default | Q31 |
+| 62 | Enter on an app that's already running **brings its most recently used window to the front** (restores it if minimised) — the default; **Shift+Enter always opens a new one**; a setting switches the default to "always open new" | Q32 |
+| 63 | Delivery: **Version C** = scroll fix, switch-to-open-app, faster switching, P-cores; **Version D** = settings window + Looks; **Version E** = toggles for every decision + integrations. Each pushed to main and released separately; docs pushed with `[skip ci]` | Q33 |
+| 64 | Position default: **monitor under the mouse**, and the bar is **draggable**: snaps to the monitor's centre lines, the spot is remembered **per monitor**; double-click the bar's empty edge resets it. Other choices in Looks: monitor of the active program, one main monitor, fixed (old behaviour) | Q34 |
+| 65 | **Apple-style QoS**: typing/search/UI threads run at high QoS and *prefer* the P-cores (Intel hybrid) or the preferred cores (Ryzen CPPC) while searching; background work (prewarm, browser refresh, imports, index, clipboard prune) runs **EcoQoS** on E-cores. Soft preference (CPU sets), never a hard pin | Q35 |
+| 66 | Integrations (Version E): **game launchers** (Steam, Epic, Xbox, GOG), **dev tools** (VS Code/JetBrains recent projects, GitHub repos, Terminal/SSH hosts), **media & chat** (Spotify, Discord, Telegram), **home setup** (Tailscale devices, Immich, local AI in D:\AI), plus **smart-home systems and self-hosted apps** | Q36 |
+| 67 | Every earlier decision becomes a toggle, **except two locked ones**: secrets typed in the bar never leave the PC (53), Windows-critical processes can't be ended (54) | Q37 |
+| 68 | Holding ↓: **locked + glide** — whenever the List has to scroll, highlight and text move as one piece; the highlight glides on its own only inside the visible rows. Animations tick at the **monitor's refresh rate** instead of the ~64 Hz timer | Q38 |
+| 69 | "Fast switching" = **Enter → app in front** (its window is found while you type; it comes forward before the close animation) **and Alt+Space → bar ready sooner** (capture start moved off the path to the first frame) | Q39 |
+| 70 | Smart home (Version E): **Home Assistant, Xiaomi Mi Home, Google Home** | Q40 |
+| 71 | Self-hosted apps (Version E): **auto-detected in the background** on the owner's own Tailscale devices (Immich, Jellyfin, Nextcloud, Home Assistant, …). This is the one exception to decision 24, limited to his tailnet, and it gets a toggle like everything else | Q41 |
+
+Version D (settings window + Looks) and Version E (toggles + integrations) get their own grilling
+round before they are built.
+
+LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
+reset, accent + glow colour (HSV + swatches), blur, refraction, frost/tint, rim light, corner roundness,
+dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outlines, "everything changes live".
 
 ## Versions after the first three builds
 
