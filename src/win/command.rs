@@ -49,17 +49,19 @@ impl Sink {
     }
 }
 
+/// pwsh 7 when installed (or chosen), else Windows PowerShell — Behaviour → Tools & keys.
 pub fn shell_exe() -> &'static str {
-    static EXE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    EXE.get_or_init(|| {
-        let has_pwsh = std::env::var("PATH").unwrap_or_default().split(';').any(|d| std::path::Path::new(d).join("pwsh.exe").exists())
-            || std::path::Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe").exists();
-        if has_pwsh {
-            "pwsh.exe"
-        } else {
-            "powershell.exe"
-        }
-    })
+    static HAS_PWSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let has = *HAS_PWSH.get_or_init(|| {
+        std::env::var("PATH").unwrap_or_default().split(';').any(|d| std::path::Path::new(d).join("pwsh.exe").exists())
+            || std::path::Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe").exists()
+    });
+    match crate::switches::with(|s| s.powershell.clone()).as_str() {
+        "windows" => "powershell.exe",
+        "pwsh" if has => "pwsh.exe",
+        _ if has => "pwsh.exe",
+        _ => "powershell.exe",
+    }
 }
 
 pub fn base64(data: &[u8]) -> String {

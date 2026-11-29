@@ -9,6 +9,9 @@ static WORDS_BG: &str = include_str!("../../resources/words_bg.txt");
 
 /// Returns the text to append after what the user typed (the grey "ghost"), or None.
 pub fn complete(typed: &str, top_completion: Option<&str>, store: &Store) -> Option<String> {
+    if !crate::switches::with(|s| s.tab_completion) {
+        return None;
+    }
     if typed.is_empty() || typed.ends_with(' ') && typed.trim().is_empty() {
         return None;
     }
@@ -44,6 +47,10 @@ pub fn complete(typed: &str, top_completion: Option<&str>, store: &Store) -> Opt
         return None;
     }
     let cyrillic = lc.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let (en, bg) = crate::switches::with(|s| (s.words_en, s.words_bg));
+    if (cyrillic && !bg) || (!cyrillic && !en) {
+        return None;
+    }
     let list = if cyrillic { WORDS_BG } else { WORDS_EN };
     // lists are ordered by frequency: first hit is the most common word
     for w in list.lines() {

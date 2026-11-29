@@ -34,6 +34,9 @@ pub fn start() {
 
 /// Queue an exe for prewarming (ignored if warmed in the last 15 minutes).
 pub fn request(exe: &str) {
+    if !crate::switches::with(|s| s.prewarm) {
+        return;
+    }
     let key = exe.to_lowercase();
     let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
     {

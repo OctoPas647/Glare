@@ -41,6 +41,8 @@ enum Focus {
     Text(&'static str),
     FontFilter,
     Rename,
+    /// editing a Quick Key ("key = url"): Some(row) or the "add" field
+    QuickKey(Option<usize>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -73,6 +75,12 @@ enum Hit {
     /// 0 light, 1 dark, 2 battery, 3 this monitor; None = no rule
     Rule(u8, Option<String>),
     Button(&'static str),
+    Source(&'static str),
+    Browser(&'static str),
+    Guard(&'static str),
+    Danger(&'static str),
+    QuickEdit(Option<usize>),
+    QuickDel(String),
 }
 
 /// Extra text formats for the window (the bar's `Fonts` covers icons and body text).
@@ -141,6 +149,8 @@ pub struct SettingsWin {
     font_open: bool,
     font_filter: Editor,
     capture_hotkey: Option<u8>,
+    /// a protective switch or a Forget button waiting for its second click
+    confirm: Option<&'static str>,
     snap: capture::Snap,
     mouse: (f32, f32),
 }
@@ -269,6 +279,7 @@ impl App {
             font_open: false,
             font_filter: Editor::default(),
             capture_hotkey: None,
+            confirm: None,
             snap: capture::Snap::new(),
             mouse: (-1.0, -1.0),
         });
@@ -378,6 +389,18 @@ impl App {
                 system::notify(self.hwnd, "Glare", &self.hotkey_message());
             }
         }
+        if before.switches != self.cfg.switches {
+            crate::switches::set(self.cfg.switches.clone());
+            if before.switches.off_sources != self.cfg.switches.off_sources || before.switches.off_browsers != self.cfg.switches.off_browsers {
+                self.search(); // the open bar / preview shows the change at once
+            }
+        }
+        if before.web_search_url != self.cfg.web_search_url {
+            *live::SEARCH_URL.write() = self.cfg.web_search_url.clone();
+        }
+        if before.quick_keys != self.cfg.quick_keys {
+            *self.quick_keys.write() = self.cfg.quick_keys.clone();
+        }
         if before.ai_provider != self.cfg.ai_provider || before.openrouter_model != self.cfg.openrouter_model {
             *crate::search::extra::AI_LABEL.write() = ai::provider_label(&self.cfg);
         }
@@ -410,7 +433,7 @@ impl App {
         // a jump to one setting: scroll to it once its place is known, and flash it
         if let Some(id) = sw.jump.take() {
             if let Some(y) = sw.hits.iter().find_map(|(r, h)| match h {
-                Hit::Slider(i, ..) | Hit::Toggle(i) | Hit::Text(i) | Hit::Reset(i) | Hit::Pill(i, _) if *i == id => Some(r.top),
+                Hit::Slider(i, ..) | Hit::Toggle(i) | Hit::Text(i) | Hit::Reset(i) | Hit::Pill(i, _) | Hit::Guard(i) | Hit::Danger(i) if *i == id => Some(r.top),
                 _ => None,
             }) {
                 sw.scroll = (sw.scroll + y - (INSET + HEADER + 90.0)).clamp(0.0, (sw.content_h - (H - HEADER - 2.0 * INSET)).max(0.0));
@@ -722,6 +745,46 @@ impl SettingsWin {
                 self.reset_button(p, sf, it, cfg, x + w - 26.0, y, hits);
                 h.max(28.0)
             }
+            Kind::Source(name) => self.switch(p, sf, it, cfg, cfg.switches.source_on(name), Hit::Source(name), x, y, w, lw, hits),
+            Kind::Browser(name) => self.switch(p, sf, it, cfg, !cfg.switches.off_browsers.contains(name), Hit::Browser(name), x, y, w, lw, hits),
+            Kind::Guard { get, warning, .. } => {
+                let on = get(cfg);
+                let mut h = self.switch(p, sf, it, cfg, on, Hit::Guard(it.id), x, y, w, lw, hits);
+                // the warning: red while waiting for the confirming click, grey while it's off
+                let waiting = self.confirm == Some(it.id);
+                if waiting || !on {
+                    let msg = if waiting { format!("{warning}  Click the switch again to turn it off.") } else { warning.to_string() };
+                    if let Some(lay) = p.layout(&msg, &sf.help, w - 40.0, 80.0) {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        unsafe {
+                            let _ = lay.GetMetrics(&mut m);
+                        }
+                        let r = rect(x - 6.0, y + h + 2.0, x + w - 34.0, y + h + 10.0 + m.height);
+                        p.fill_round(r, 8.0, view::rgba(0.9, 0.2, 0.2, if waiting { 0.22 } else { 0.12 }));
+                        p.draw_layout(&lay, x + 4.0, y + h + 6.0, if waiting { view::rgba(0.95, 0.3, 0.3, 1.0) } else { th.text2 });
+                        h += m.height + 14.0;
+                    }
+                }
+                h
+            }
+            Kind::Danger(id) => {
+                let waiting = self.confirm == Some(id);
+                let label = if waiting { "Click again to forget — this can't be undone" } else { it.label };
+                let bw = p.width_of(label, &sf.pill) + 34.0;
+                let r = rect(x, y, x + bw, y + 30.0);
+                let hd = Hit::Danger(id);
+                let red = view::rgba(0.86, 0.22, 0.22, if waiting { 0.95 } else if self.hot.as_ref() == Some(&hd) { 0.35 } else { 0.18 });
+                p.fill_round(r, 15.0, red);
+                p.text(label, &sf.pill, r, if waiting { view::rgba(1.0, 1.0, 1.0, 1.0) } else { th.text });
+                hits.push((r, hd));
+                if !it.help.is_empty() {
+                    if let Some(lay) = p.layout(it.help, &sf.help, (x + w - r.right - 14.0).max(80.0), 60.0) {
+                        p.draw_layout(&lay, r.right + 14.0, y + 2.0, th.text3);
+                    }
+                }
+                36.0
+            }
+            Kind::QuickKeys => self.quick_keys(p, sf, it, cfg, x, y, w, hits),
             Kind::Color(which) => self.color(p, sf, it, cfg, which, x, y, w, lw, hits),
             Kind::Font => self.font(p, sf, it, cfg, x, y, w, lw, hits),
             Kind::Profiles => self.profiles(p, sf, a, x, y, w, hits),
@@ -751,6 +814,62 @@ impl SettingsWin {
                 h
             }
         }
+    }
+
+    /// A toggle row whose value isn't a plain getter (sources, browsers, guarded switches).
+    #[allow(clippy::too_many_arguments)]
+    fn switch(&self, p: &Painter, sf: &SFonts, it: &Item, cfg: &Config, on: bool, hit: Hit, x: f32, y: f32, w: f32, lw: f32, hits: &mut Vec<(D2D_RECT_F, Hit)>) -> f32 {
+        let th = p.theme;
+        let _ = lw;
+        let h = self.label(p, sf, it, x, y, w - 120.0);
+        let r = rect(x + w - 34.0 - 46.0, y + 2.0, x + w - 34.0, y + 26.0);
+        p.fill_round(r, 12.0, if on { th.accent } else { th.line });
+        let kx = if on { r.right - 12.0 } else { r.left + 12.0 };
+        circle(p, kx, (r.top + r.bottom) / 2.0, 9.0, view::rgba(1.0, 1.0, 1.0, 0.98));
+        hits.push((rect(x, y, x + w - 34.0, y + h.max(28.0)), hit));
+        self.reset_button(p, sf, it, cfg, x + w - 26.0, y, hits);
+        h.max(28.0)
+    }
+
+    /// Quick Keys: one row per key ("key → url"), click to edit as "key = url", × deletes, and an
+    /// empty row at the end adds one.
+    #[allow(clippy::too_many_arguments)]
+    fn quick_keys(&self, p: &Painter, sf: &SFonts, it: &Item, cfg: &Config, x: f32, y: f32, w: f32, hits: &mut Vec<(D2D_RECT_F, Hit)>) -> f32 {
+        let th = p.theme;
+        let mut yy = y + self.label(p, sf, it, x, y, w - 60.0) + 4.0;
+        let fw = w - 34.0 - 40.0;
+        for (i, (k, v)) in cfg.quick_keys.iter().enumerate() {
+            let r = rect(x, yy, x + fw, yy + 28.0);
+            let editing = self.focus == Focus::QuickKey(Some(i));
+            p.fill_round(r, 8.0, if editing { fade(th.accent, 0.18) } else { th.hover });
+            if editing {
+                outline(p, r, 8.0, th.accent, 1.2);
+                self.edit_text(p, &sf.label, &self.text, true, rect(r.left + 10.0, r.top, r.right - 8.0, r.bottom));
+            } else {
+                let kw = p.width_of(k, &sf.label) + 8.0;
+                p.text(k, &sf.label, rect(r.left + 10.0, r.top, r.left + 10.0 + kw, r.bottom), th.text);
+                p.text(&format!("→  {v}"), &sf.label, rect(r.left + 16.0 + kw, r.top, r.right - 8.0, r.bottom), th.text2);
+            }
+            hits.push((r, Hit::QuickEdit(Some(i))));
+            let d = rect(r.right + 8.0, yy + 1.0, r.right + 34.0, yy + 27.0);
+            let hd = Hit::QuickDel(k.clone());
+            p.fill_round(d, 13.0, if self.hot.as_ref() == Some(&hd) { view::rgba(0.86, 0.22, 0.22, 0.35) } else { th.hover });
+            p.glyph('\u{E711}', &sf.glyph_small, d, th.text2);
+            hits.push((d, hd));
+            yy += 34.0;
+        }
+        let r = rect(x, yy, x + fw, yy + 28.0);
+        let editing = self.focus == Focus::QuickKey(None);
+        p.fill_round(r, 8.0, if editing { fade(th.accent, 0.18) } else { th.hover });
+        if editing {
+            outline(p, r, 8.0, th.accent, 1.2);
+            self.edit_text(p, &sf.label, &self.text, true, rect(r.left + 10.0, r.top, r.right - 8.0, r.bottom));
+        } else {
+            p.text("Add: key = https://…{q}…", &sf.label, rect(r.left + 10.0, r.top, r.right - 8.0, r.bottom), th.text3);
+        }
+        hits.push((r, Hit::QuickEdit(None)));
+        self.reset_button(p, sf, it, cfg, x + w - 26.0, y, hits);
+        yy + 34.0 - y
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1169,7 +1288,7 @@ unsafe fn settings_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let (x, y) = ((pt.x - r.left) as f32 / scale, (pt.y - r.top) as f32 / scale);
             let h = a.settings.as_ref().and_then(|s| s.hit_at(x, y));
             let cur = match h {
-                Some(Hit::Text(_)) | Some(Hit::Search) | Some(Hit::FontFilter) | Some(Hit::RenameBox) => IDC_IBEAM,
+                Some(Hit::Text(_)) | Some(Hit::Search) | Some(Hit::FontFilter) | Some(Hit::RenameBox) | Some(Hit::QuickEdit(_)) => IDC_IBEAM,
                 Some(_) => IDC_HAND,
                 None => IDC_ARROW,
             };
@@ -1249,12 +1368,15 @@ impl App {
         let hit = sw.hit_at(x, y);
         // leaving a text field commits it
         let was = sw.focus;
-        if !matches!(hit, Some(Hit::Text(_)) | Some(Hit::Search) | Some(Hit::FontFilter) | Some(Hit::RenameBox)) && was != Focus::None {
+        if !matches!(hit, Some(Hit::Text(_)) | Some(Hit::Search) | Some(Hit::FontFilter) | Some(Hit::RenameBox) | Some(Hit::QuickEdit(_))) && was != Focus::None {
             self.settings_commit_text();
         }
         let Some(sw) = &mut self.settings else { return };
         if !matches!(hit, Some(Hit::Hotkey(_))) {
             sw.capture_hotkey = None;
+        }
+        if !matches!(hit, Some(Hit::Guard(_)) | Some(Hit::Danger(_))) {
+            sw.confirm = None;
         }
         let Some(h) = hit else {
             self.settings_render();
@@ -1418,7 +1540,72 @@ impl App {
                 });
             }
             Hit::Button(id) => self.settings_button(id),
+            Hit::Source(name) => self.settings_change(|c| {
+                if !c.switches.off_sources.remove(name) {
+                    c.switches.off_sources.insert(name.to_string());
+                }
+            }),
+            Hit::Browser(name) => self.settings_change(|c| {
+                if !c.switches.off_browsers.remove(name) {
+                    c.switches.off_browsers.insert(name.to_string());
+                }
+            }),
+            Hit::Guard(id) => {
+                if let Some(Item { kind: Kind::Guard { get, set, .. }, .. }) = prefs::item(id) {
+                    let (get, set) = (*get, *set);
+                    if !get(&self.cfg) {
+                        sw.confirm = None;
+                        self.settings_change(|c| set(c, true));
+                    } else if sw.confirm == Some(id) {
+                        sw.confirm = None;
+                        self.settings_change(|c| set(c, false));
+                    } else {
+                        sw.confirm = Some(id);
+                        self.settings_render();
+                    }
+                }
+            }
+            Hit::Danger(id) => {
+                if sw.confirm == Some(id) {
+                    sw.confirm = None;
+                    self.settings_forget(id);
+                } else {
+                    sw.confirm = Some(id);
+                    self.settings_render();
+                }
+            }
+            Hit::QuickEdit(row) => {
+                let text = row.and_then(|i| self.cfg.quick_keys.iter().nth(i)).map(|(k, v)| format!("{k} = {v}")).unwrap_or_default();
+                sw.text.set(&text);
+                sw.text.end(false);
+                sw.focus = Focus::QuickKey(row);
+                sw.caret_on = true;
+                self.settings_render();
+            }
+            Hit::QuickDel(key) => self.settings_change(|c| {
+                c.quick_keys.remove(&key);
+            }),
         }
+    }
+
+    /// Forget buttons (decision 123): wipes stored data — not undoable, hence the second click.
+    fn settings_forget(&mut self, id: &str) {
+        match id {
+            "forget_learning" => self.store.forget_learning(),
+            "forget_clips" => {
+                for f in self.store.prune_clips(-1, 0) {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+            "forget_imported" => self.store.forget_imported_history(),
+            "forget_searches" => {
+                self.store.clear_history();
+                self.last_query.clear();
+            }
+            _ => {}
+        }
+        system::notify(self.hwnd, "Glare", "Forgotten.");
+        self.settings_render();
     }
 
     fn settings_button(&mut self, id: &str) {
@@ -1463,6 +1650,27 @@ impl App {
                     if get(&self.cfg) != text {
                         self.settings_change(|c| set(c, &text));
                     }
+                }
+            }
+            Focus::QuickKey(row) => {
+                // "key = url"; an emptied row deletes the key
+                let old = row.and_then(|i| self.cfg.quick_keys.keys().nth(i).cloned());
+                let parsed = text.split_once('=').map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string())).filter(|(k, v)| !k.is_empty() && !k.contains(' ') && !v.is_empty());
+                match (old, parsed) {
+                    (old, Some((k, v))) => {
+                        if self.cfg.quick_keys.get(&k) != Some(&v) || old.as_deref() != Some(k.as_str()) {
+                            self.settings_change(|c| {
+                                if let Some(o) = old {
+                                    c.quick_keys.remove(&o);
+                                }
+                                c.quick_keys.insert(k, v);
+                            });
+                        }
+                    }
+                    (Some(o), None) if text.trim().is_empty() => self.settings_change(|c| {
+                        c.quick_keys.remove(&o);
+                    }),
+                    _ => {}
                 }
             }
             Focus::Rename => {
@@ -1563,7 +1771,7 @@ impl App {
                     }
                 }
                 VK_RETURN => {
-                    if matches!(sw.focus, Focus::Text(_) | Focus::Rename) {
+                    if matches!(sw.focus, Focus::Text(_) | Focus::Rename | Focus::QuickKey(_)) {
                         self.settings_commit_text();
                         return true;
                     }

@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HALF_LIFE_DAYS: f64 = 30.0;
 const MAX_PREFIX: usize = 12;
 
 pub fn now() -> i64 {
@@ -22,7 +21,8 @@ fn decayed(count: f64, last: i64, now: i64) -> f64 {
     if last == 0 {
         count
     } else {
-        count * 0.5f64.powf((now - last) as f64 / (86400.0 * HALF_LIFE_DAYS))
+        let half = crate::switches::with(|s| s.half_life_days as f64).max(0.5);
+        count * 0.5f64.powf((now - last) as f64 / (86400.0 * half))
     }
 }
 
@@ -320,6 +320,24 @@ impl Store {
         let _ = self.db.lock().execute("DELETE FROM history", []);
     }
 
+    /// Forget the history imported from Windows (Explorer search, Win+R, address bar).
+    pub fn forget_imported_history(&self) {
+        let _ = self.db.lock().execute("DELETE FROM history WHERE source IN ('explorer','run','address')", []);
+    }
+
+    /// Forget everything learned: which result you pick for which letters, launch counts and times
+    /// (including what was imported from Windows' UserAssist).
+    pub fn forget_learning(&self) {
+        {
+            let db = self.db.lock();
+            let _ = db.execute_batch("DELETE FROM launches; DELETE FROM launch_events; DELETE FROM choices; DELETE FROM meta WHERE k='imported_userassist';");
+        }
+        let mut m = self.m.lock();
+        m.launches.clear();
+        m.choices.clear();
+        m.hours.clear();
+    }
+
     // ---------- reminders & timers ----------
 
     pub fn add_reminder(&self, due: i64, text: &str) -> i64 {
@@ -431,6 +449,19 @@ fn escape_like(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forgets() {
+        let s = Store::in_memory();
+        s.record_pick("app:x", "X", None, "x");
+        s.add_history("from explorer", "explorer", None, 1.0);
+        s.add_history("typed in glare", "glare", None, 1.0);
+        assert!(s.boost("app:x", "x") > 0.0);
+        s.forget_learning();
+        assert_eq!(s.boost("app:x", "x"), 0.0);
+        s.forget_imported_history();
+        assert!(!s.has_history("from explorer") && s.has_history("typed in glare"));
+    }
+
     #[test]
     fn learns_prefix_choice() {
         let s = Store::in_memory();

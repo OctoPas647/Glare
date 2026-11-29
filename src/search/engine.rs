@@ -101,10 +101,13 @@ impl Engine {
             }
             return out;
         }
+        // sources switched off in the settings (decision 119)
+        let off = crate::switches::with(|s| s.off_sources.clone());
+        let on = |p: &Arc<dyn Provider>| !off.contains(p.name());
         // slow providers (index, Everything, network) wait on I/O: ask them all at once on PCs
         // with enough threads; on a dual-core they run one after another
         if slow && std::thread::available_parallelism().map(|n| n.get() >= 4).unwrap_or(false) {
-            let ps: Vec<&Arc<dyn Provider>> = self.providers.iter().filter(|p| p.slow() && p.accepts(q)).collect();
+            let ps: Vec<&Arc<dyn Provider>> = self.providers.iter().filter(|p| p.slow() && on(p) && p.accepts(q)).collect();
             if ps.len() > 1 {
                 std::thread::scope(|s| {
                     let init = self.thread_init;
@@ -132,7 +135,7 @@ impl Engine {
             }
         }
         for p in &self.providers {
-            if p.slow() == slow && p.accepts(q) {
+            if p.slow() == slow && on(p) && p.accepts(q) {
                 out.extend(self.run(p, q, cancel));
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return Vec::new();
@@ -150,7 +153,8 @@ impl Engine {
         if super::extra::is_secret_query(&q.text) {
             return self.search(q, false, cancel);
         }
-        let ps: Vec<(usize, Arc<dyn Provider>)> = self.providers.iter().enumerate().filter(|(_, p)| !p.slow() && p.accepts(q)).map(|(i, p)| (i, p.clone())).collect();
+        let off = crate::switches::with(|s| s.off_sources.clone());
+        let ps: Vec<(usize, Arc<dyn Provider>)> = self.providers.iter().enumerate().filter(|(_, p)| !p.slow() && !off.contains(p.name()) && p.accepts(q)).map(|(i, p)| (i, p.clone())).collect();
         let buckets = (pool.threads() + 1).min(ps.len());
         if buckets <= 1 {
             return self.search(q, false, cancel);
@@ -191,10 +195,11 @@ impl Engine {
         let mut seen = std::collections::HashSet::new();
         results.retain(|r| seen.insert(r.key.clone()));
 
-        let favorite = if q.is_empty() { None } else { self.store.learned_favorite(&q.norm) };
+        let (learning, commands_first) = crate::switches::with(|s| (s.learning, s.commands_first));
+        let favorite = if q.is_empty() || !learning { None } else { self.store.learned_favorite(&q.norm) };
         for r in &mut results {
             let mut s = r.score;
-            if r.learnable {
+            if r.learnable && learning {
                 s += self.store.boost(&r.key, &q.norm);
             }
             if favorite.as_deref() == Some(r.key.as_str()) {
@@ -210,7 +215,7 @@ impl Engine {
         // an explicit command you typed ("brightness 50", "kill chrome", "timer 5m") beats a
         // learned guess: it goes right under the answer, and only a very strong pick becomes Top Hit
         let is_command = |r: &SearchResult| !r.learnable && r.score >= 0.97 && matches!(r.category, Category::Actions | Category::System);
-        let strong_command = results.iter().any(is_command);
+        let strong_command = commands_first && results.iter().any(is_command);
         let top_hit_bar = if strong_command { 1.25 } else { 0.75 };
         // Top Hit: best learnable non-answer result if it is convincing
         if !q.is_empty() && q.prefix.is_none() {
@@ -226,7 +231,7 @@ impl Engine {
             }
         }
 
-        let order = |r: &SearchResult| if is_command(r) { Category::Answer.order() } else { r.category.order() };
+        let order = |r: &SearchResult| if commands_first && is_command(r) { Category::Answer.order() } else { r.category.order() };
         results.sort_by(|a, b| order(a).cmp(&order(b)).then(b.final_score.total_cmp(&a.final_score)));
 
         // per-section caps (more when a filter/prefix narrows the search)
@@ -236,7 +241,7 @@ impl Engine {
             let cap = if focused {
                 60
             } else {
-                match r.category {
+                crate::switches::with(|s| s.cap(match r.category {
                     Category::TopHit => 1,
                     Category::Answer => 4,
                     Category::Applications => 6,
@@ -250,7 +255,7 @@ impl Engine {
                     Category::System => 8,
                     Category::Ai | Category::Command => 2,
                     _ => 5,
-                }
+                }))
             };
             let c = counts.entry(r.category).or_insert(0);
             *c += 1;

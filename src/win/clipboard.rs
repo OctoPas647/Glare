@@ -38,9 +38,14 @@ pub fn capture(store: &Store) {
     if SELF_WRITE.swap(false, Ordering::AcqRel) {
         return;
     }
+    // Clipboard history switched off: record nothing new (decision 123)
+    let (on, skip_private) = crate::switches::with(|s| (s.source_on("clipboard"), s.skip_private_clips));
+    if !on {
+        return;
+    }
     unsafe {
         let private = [fmt("ExcludeClipboardContentFromMonitorProcessing"), fmt("Clipboard Viewer Ignore")];
-        if private.iter().any(|f| IsClipboardFormatAvailable(*f).is_ok()) {
+        if skip_private && private.iter().any(|f| IsClipboardFormatAvailable(*f).is_ok()) {
             return;
         }
         let can_include = fmt("CanIncludeInClipboardHistory");
@@ -56,7 +61,7 @@ pub fn capture(store: &Store) {
             return;
         }
         let result = (|| {
-            if IsClipboardFormatAvailable(can_include).is_ok() {
+            if skip_private && IsClipboardFormatAvailable(can_include).is_ok() {
                 if let Ok(h) = GetClipboardData(can_include) {
                     let p = GlobalLock(HGLOBAL(h.0)) as *const u32;
                     let v = if p.is_null() { 1 } else { *p };
@@ -229,7 +234,8 @@ pub fn send_keys(keys: &[VIRTUAL_KEY]) {
 }
 
 pub fn prune(store: &Store) {
-    for f in store.prune_clips(30, 1000) {
+    let (days, max) = crate::switches::with(|s| (s.clip_days as i64, s.clip_max as i64));
+    for f in store.prune_clips(days, max) {
         let _ = std::fs::remove_file(f);
     }
 }

@@ -63,6 +63,9 @@ pub struct Config {
 
     /// Your own shortcuts: type the key (optionally + text). {q} = the text.
     pub quick_keys: BTreeMap<String, String>,
+
+    /// Function settings: feature switches, protective switches, Advanced numbers (Version E1)
+    pub switches: crate::switches::Switches,
 }
 
 impl Default for Config {
@@ -108,6 +111,7 @@ impl Default for Config {
             ai_provider: "local".into(),
             openrouter_model: "openrouter/auto".into(),
             quick_keys,
+            switches: crate::switches::Switches::default(),
         }
     }
 }

@@ -9,6 +9,7 @@ pub mod config;
 pub mod looks;
 pub mod prefs;
 pub mod search;
+pub mod switches;
 pub mod symtab;
 
 #[cfg(windows)]

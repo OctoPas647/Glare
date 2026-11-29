@@ -109,6 +109,15 @@ Tiger** (a dropdown from the top-right corner, category names on the left). **Er
 them look and move like that macOS — turn either off to keep Glare's liquid glass or springs. Plus Clear,
 Frosted, AMOLED, Compact and Big.
 
+**Behaviour** switches every search source on or off (apps, Windows settings, files, Everything, recent files,
+each browser, clipboard history, PowerShell, live answers, the Windows controls…), learning, prewarm and the
+Windows-history import, the bar's habits (selection echo, inline answer, Tab completion and its word lists, the
+wrong-layout fix), which PowerShell `command:` uses, what Enter does on clipboard rows and Ctrl+Enter on math,
+and has a Quick Keys editor. **Safety & privacy** switches (double Enter for risky actions, skipping
+password-manager clipboard content, network only when asked) warn you and need a second click to turn off.
+**Stored data** has Forget buttons, and **Advanced** exposes Glare's internal numbers (typing pause, learning
+half-life, results per section, clipboard history size, refresh intervals…).
+
 Everything is also in `%APPDATA%\Glare\settings.json` (tray → Settings file).
 
 ## Actions, clipboard, PowerShell, AI (builds 2–3)

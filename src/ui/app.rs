@@ -202,6 +202,8 @@ struct App {
     light: Option<(f32, f32)>,
     last_mouse: (f32, f32),
     settings: Option<Box<settings_win::SettingsWin>>,
+    /// Quick Keys, shared with the Quick provider (the settings editor changes them live)
+    quick_keys: Arc<parking_lot::RwLock<std::collections::BTreeMap<String, String>>>,
     /// the animations in use: the look's, adjusted to its era (Era motion, decision 109)
     anim: looks::Animations,
     /// List + preview layout: the right-hand pane's content (follows the selection, debounced)
@@ -367,6 +369,8 @@ pub fn run() {
 
     let graphics_note = guard::init();
     let cfg = Config::load();
+    crate::switches::set(cfg.switches.clone());
+    *live::SEARCH_URL.write() = cfg.web_search_url.clone();
     layouts::install_from_system();
     let offset = local_utc_offset();
     let store = Arc::new(Store::open(&config::data_dir().join("glare.db"), offset).unwrap_or_else(|_| Store::in_memory()));
@@ -377,7 +381,8 @@ pub fn run() {
     engine.add(settings::SettingsProvider::new());
     engine.add(files::RecentProvider::new());
     engine.add(files::FilesProvider::new(cfg.excluded_paths.clone(), cfg.max_file_results));
-    engine.add(Arc::new(QuickProvider { quick_keys: cfg.quick_keys.clone(), utc_offset: offset, notes_path: system::notes_path(), store: store.clone() }));
+    let quick_keys = Arc::new(parking_lot::RwLock::new(cfg.quick_keys.clone()));
+    engine.add(Arc::new(QuickProvider { quick_keys: quick_keys.clone(), utc_offset: offset, notes_path: system::notes_path(), store: store.clone() }));
     engine.add(Arc::new(ClipboardProvider { store: store.clone() }));
     engine.add(Arc::new(CommandProvider));
     engine.add(Arc::new(AiRowProvider));
@@ -386,6 +391,7 @@ pub fn run() {
     engine.add(browser.clone());
     add_windows_providers(&mut engine, &apps, &cfg);
     engine.add(Arc::new(crate::prefs::GlareSettingsProvider));
+    engine.add(Arc::new(live::WebSuggestProvider));
     engine.use_threads(qos::search_helpers(), Some(search_thread_init));
     let engine = Arc::new(engine);
     *crate::search::extra::AI_LABEL.write() = ai::provider_label(&cfg);
@@ -440,6 +446,7 @@ pub fn run() {
         last_mouse: (0.0, 0.0),
         settings: None,
         anim: look_anim,
+        quick_keys: quick_keys.clone(),
         pane: None,
         tier: Tier::Full,
         motion,
@@ -531,11 +538,14 @@ pub fn run() {
     let ap = apps.clone();
     apps.refresh_if_stale(Duration::ZERO, move || {
         tools::set_known_exes(ap.apps().iter().filter_map(|a| a.exe.clone()).collect());
-        if st.meta("imported_userassist").is_none() {
+        let (ua, typed) = crate::switches::with(|s| (s.import_userassist, s.import_typed));
+        if ua && st.meta("imported_userassist").is_none() {
             let n = import::import_userassist(&st, &ap.apps());
             st.set_meta("imported_userassist", &n.to_string());
         }
-        import::import_typed_history(&st);
+        if typed {
+            import::import_typed_history(&st);
+        }
         st.maintenance();
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd_val as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
@@ -767,7 +777,7 @@ fn self_test(out: &str) -> i32 {
     engine.add(sp);
     engine.add(files::RecentProvider::new());
     engine.add(files::FilesProvider::new(vec![], 12));
-    engine.add(Arc::new(QuickProvider { quick_keys: Config::default().quick_keys, utc_offset: 7200, notes_path: system::notes_path(), store: store.clone() }));
+    engine.add(Arc::new(QuickProvider { quick_keys: Arc::new(parking_lot::RwLock::new(Config::default().quick_keys)), utc_offset: 7200, notes_path: system::notes_path(), store: store.clone() }));
     engine.add(Arc::new(ClipboardProvider { store: store.clone() }));
     engine.add(Arc::new(CommandProvider));
     engine.add(Arc::new(AiRowProvider));
@@ -1182,7 +1192,8 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                     if engine.has_slow(&q) {
                         // debounce: only hit the index once typing pauses
                         let t = Instant::now();
-                        while t.elapsed() < Duration::from_millis(110) {
+                        let wait = Duration::from_millis(crate::switches::with(|s| s.debounce_ms) as u64);
+                        while t.elapsed() < wait {
                             if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
                                 break;
                             }
@@ -1572,6 +1583,15 @@ impl App {
                 self.settings_render();
             }
             11 => {
+                // E1: function switches apply at once (a source off, echo off, a new Quick Key)
+                self.settings_change(|c| {
+                    c.switches.off_sources.insert("apps".into());
+                    c.switches.echo = false;
+                    c.quick_keys.insert("tt".into(), "https://example.com/?q={q}".into());
+                });
+                self.editor.set("tt hello");
+                self.edited();
+                self.settings_undo(false);
                 let ok = self.preview && self.visible && self.settings.is_some();
                 log(&format!("showtest: settings open, preview {ok}, look width {}", self.look.width));
                 self.close_settings();
@@ -2126,7 +2146,8 @@ impl App {
         }
         let apps = self.apps.clone();
         let hv = self.hwnd.0 as isize;
-        apps.refresh_if_stale(Duration::from_secs(600), move || unsafe {
+        let every = Duration::from_secs(crate::switches::with(|s| s.apps_refresh_min.max(1)) as u64 * 60);
+        apps.refresh_if_stale(every, move || unsafe {
             let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
         });
         if !reopening {
@@ -2339,7 +2360,7 @@ impl App {
         let prev_keys: HashSet<String> = self.results.iter().map(|r| r.key.clone()).collect();
         self.results = r.results;
         self.ghost = r.ghost;
-        self.inline = r.inline;
+        self.inline = if crate::switches::with(|s| s.inline_answer) { r.inline } else { None };
         self.norm = r.norm;
         self.lines = view::lines(&self.results);
 
@@ -2374,7 +2395,7 @@ impl App {
         }
         // likely pick -> warm it up
         if let Some(top) = self.results.first() {
-            if top.final_score >= 0.85 {
+            if top.final_score >= crate::switches::with(|s| s.prewarm_threshold) as f64 {
                 if let Some(p) = &top.prewarm {
                     prewarm::request(p);
                 }
@@ -2460,7 +2481,7 @@ impl App {
     // ---------------- selection echo ----------------
 
     fn update_echo(&mut self) {
-        let e = if self.navigated {
+        let e = if self.navigated && crate::switches::with(|s| s.echo) {
             self.results.get(self.selected).map(|r| view::Echo { typed: self.editor.text(), name: r.title.clone(), kind: view::kind_label(r) })
         } else {
             None
@@ -2977,7 +2998,7 @@ impl App {
             return;
         }
         let Some(r) = self.results.get(self.selected).cloned() else { return };
-        if r.confirm && self.pending_confirm.as_deref() != Some(r.key.as_str()) {
+        if r.confirm && crate::switches::with(|s| s.double_enter) && self.pending_confirm.as_deref() != Some(r.key.as_str()) {
             self.pending_confirm = Some(r.key.clone());
             self.status = format!("Press Enter again to run “{}”", r.title);
             self.retarget(false);
@@ -3082,7 +3103,8 @@ impl App {
                     clipboard::restore(&c);
                     let prev = HWND(self.prev_foreground as _);
                     self.hide();
-                    if !ctrl {
+                    // Enter pastes, Ctrl+Enter only copies — or the other way round (Tools & keys)
+                    if crate::switches::with(|s| s.clip_enter_pastes) != ctrl {
                         clipboard::paste_into(prev);
                     }
                 }
@@ -3094,7 +3116,12 @@ impl App {
                 }
                 self.store.add_history(text.trim(), "glare", None, 1.0);
                 let hv = self.hwnd.0 as isize;
-                if ctrl && (shift || *equation) {
+                // Ctrl+Enter: Windows Calculator, Desmos or copy the expression (Tools & keys);
+                // Ctrl+K's own rows always do what they say
+                let target = if r.key == "calc:menu" { "calculator".to_string() } else { crate::switches::with(|s| s.math_ctrl_enter.clone()) };
+                if ctrl && !shift && !*equation && target == "copy" {
+                    util::set_clipboard_text(input);
+                } else if ctrl && (shift || *equation || target == "desmos") {
                     // Desmos has no "open with this expression" link: copy it, open Desmos
                     util::set_clipboard_text(input);
                     util::shell_open("https://www.desmos.com/calculator", None, None);
@@ -3149,7 +3176,9 @@ impl App {
             _ => {}
         }
         if r.learnable {
-            self.store.record_pick(&r.key, &r.title, r.reveal.as_deref().or(r.prewarm.as_deref()), &self.norm);
+            if crate::switches::with(|s| s.learning) {
+                self.store.record_pick(&r.key, &r.title, r.reveal.as_deref().or(r.prewarm.as_deref()), &self.norm);
+            }
         }
         if text.trim().chars().count() >= 2 && r.category != Category::Answer {
             self.store.add_history(text.trim(), "glare", None, 1.0);
@@ -3677,6 +3706,9 @@ impl App {
                 }
                 3 => {
                     self.cfg = Config::load();
+                    crate::switches::set(self.cfg.switches.clone());
+                    *live::SEARCH_URL.write() = self.cfg.web_search_url.clone();
+                    *self.quick_keys.write() = self.cfg.quick_keys.clone();
                     let l = self.cfg.looks().clone();
                     self.apply_looks(l);
                     self.register_hotkey();
@@ -3707,8 +3739,8 @@ impl App {
                     util::shell_open(&crash::dir().to_string_lossy(), None, None);
                 }
                 4 => {
-                    let n = import::import_userassist(&self.store, &self.apps.apps());
-                    let h = import::import_typed_history(&self.store);
+                    let n = if crate::switches::with(|s| s.import_userassist) { import::import_userassist(&self.store, &self.apps.apps()) } else { 0 };
+                    let h = if crate::switches::with(|s| s.import_typed) { import::import_typed_history(&self.store) } else { 0 };
                     util::message_box(&format!("Imported launch history for {n} apps and {h} new searches."), "Glare");
                 }
                 5 => install::set_autostart(!auto),
@@ -3951,7 +3983,8 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 T_HOTKEY => a.retry_hotkey(),
                 T_SHOWTEST => a.showtest_step(),
                 T_UPDATE => {
-                    let _ = SetTimer(Some(hwnd), T_UPDATE, 24 * 3600 * 1000, None);
+                    let hours = crate::switches::with(|s| s.update_hours.max(1));
+                    let _ = SetTimer(Some(hwnd), T_UPDATE, hours * 3600 * 1000, None);
                     spawn_update_check(hwnd, false);
                 }
                 T_STARTUP => {

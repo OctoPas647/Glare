@@ -37,7 +37,8 @@ impl BrowserProvider {
     }
 
     pub fn refresh_if_stale(self: &Arc<Self>) {
-        if self.loaded.read().map(|t| t.elapsed() < Duration::from_secs(1800)).unwrap_or(false) {
+        let every = Duration::from_secs(crate::switches::with(|s| s.browser_refresh_min.max(1)) as u64 * 60);
+        if self.loaded.read().map(|t| t.elapsed() < every).unwrap_or(false) {
             return;
         }
         if self.loading.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -205,8 +206,9 @@ impl Provider for BrowserProvider {
     }
     fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
         let entries = self.entries.read().clone();
+        let off = crate::switches::with(|s| s.off_browsers.clone());
         let mut hits: Vec<(f64, &Entry)> = Vec::new();
-        for e in entries.iter() {
+        for e in entries.iter().filter(|e| !off.contains(e.browser)) {
             let mut s = if e.title.is_empty() { 0.0 } else { q.score(&e.title) };
             let h = host(&e.url);
             let hs = q.score(h) * 0.95;

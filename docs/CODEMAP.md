@@ -1,7 +1,7 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is on `main` (0.8 =
-Version D2, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.9 =
+Version E1, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -20,7 +20,7 @@ time, each answer becomes a row in CONTEXT.md (or an ADR), and only then is code
 Cargo.toml            one crate "glare" (lib + bin), Rust 2021, windows-rs 0.62
 build.rs              embeds assets/glare.rc (icon + manifest: per-monitor DPI v2, asInvoker) on Windows only
 src/main.rs           calls glare::ui::app::run() (Windows); prints a note elsewhere
-src/lib.rs            modules; search/config/looks/prefs/adapt/catch/symtab are platform-free → `cargo test` runs anywhere
+src/lib.rs            modules; search/config/looks/prefs/switches/adapt/catch/symtab are platform-free → `cargo test` runs anywhere
 src/search/           the search core (pure Rust, unit-tested)
 src/win/              Windows integration: providers, actions, shell, system, network
 src/ui/               the native renderer, window, event loop, animations, crash safety
@@ -28,6 +28,7 @@ src/adapt.rs          graphics levels Full → Snapshot → Lite → Software (A
 src/catch.rs          `guarded(area, f)`: contain a panic in one part (ADR 0006)
 src/config.rs         settings.json model + defaults, profiles, migration of ≤ 0.6 files
 src/looks.rs          one complete look (`Looks`), its `Metrics`, animations math, profiles, rules, presets
+src/switches.rs       function settings (feature + protective switches, Advanced numbers), read anywhere via `switches::with`
 src/prefs.rs          every setting as data (page/section/label/help/get/set), settings search, `settings blur` bar rows
 src/symtab.rs         reads the symbol table appended to Glare.exe (crash reports)
 tools/symtab/         CI tool: glare.pdb → compact symbol table appended to the exe
@@ -344,7 +345,22 @@ Tray → "Settings file" still opens the JSON; "Reload settings" reloads and app
 | `ai_endpoint`, `ai_server_exe`, `ai_model_path`, `ai_idle_minutes`, `ai_tab_completion`, `ai_provider`, `openrouter_model` | local llama.cpp, 10 min, off | `ai.rs` |
 | `quick_keys` | yt, gh, maps, tr | Quick |
 
-Still hard-coded (Version E makes the decisions toggles): bar-only open (33), single column (35),
+**Function settings** (`src/switches.rs`, Version E1): `cfg.switches` is published with
+`switches::set` (start, settings changes, tray reload) and read with `switches::with(|s| …)`:
+`Engine::search/search_fast` skip `off_sources` (by provider name; the secret-key path is exempt),
+`Engine::rank` (learning, commands_first, `cap()` for results per section), `Store::decayed`
+(half-life), `complete` (tab completion, EN/BG words), `Query::parse` (layout fix), `prewarm::request`,
+`clipboard::capture` (source off = no recording; skip_private_clips) and `prune` (days/max),
+`command::shell_exe` (pwsh choice), `BrowserProvider::search` (off_browsers) and its refresh,
+`LiveProvider` (`loose()` when network_when_asked is off) + `WebSuggestProvider` (`websuggest`),
+and in app.rs: record_pick (learning), double Enter, echo, inline answer, prewarm threshold,
+debounce, update interval, app list refresh, clipboard Enter/Ctrl+Enter, math Ctrl+Enter target,
+imports. Quick Keys are an `Arc<RwLock<BTreeMap>>` shared by `QuickProvider` and `App.quick_keys`.
+Settings window kinds for them: `Source`, `Browser`, `Guard` (warn + second click to turn off,
+`SettingsWin.confirm`), `Danger` (Forget buttons → `settings_forget`), `QuickKeys` (edit rows as
+`key = url`, `Focus::QuickKey`).
+
+Still hard-coded (decision 118: not every decision becomes a setting): bar-only open (33), single column (35),
 selection echo (37), inline answer (39), `x` = multiply (40), explicit command beats learning (52),
 debounce 110 ms, prewarm threshold 0.85, clipboard Enter-pastes (23), network rules (24), ghost
 completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
@@ -378,6 +394,7 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 | presets / profile rules | `looks::presets`, `looks::choose` |
 | a layout or an era's look | `view::draw` / `draw_list` / `draw_pane`, `App::glass_consts`, `Looks::motion` |
 | the settings window | `src/ui/settings.rs` (`paint`, `item`, `settings_click`, `settings_key`) |
+| a new on/off for a feature | a field in `switches.rs` + one `stoggle!`/`snum!` item in `prefs.rs` + read it with `switches::with` |
 | corner radius, glass look numbers | `App::glass_consts` (app.rs ~1986), `shaders.hlsl` |
 | where the bar opens / which monitor | `App::show` (app.rs ~1464) |
 | clickable/visible region | `App::update_region` (app.rs ~2115) |
@@ -396,6 +413,10 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ## Change log
 
 - 2026-11-29 — this file created from the code at `b1b8b60`. No code changed.
+- 2026-11-29 — **Version E1 (0.9)**: `src/switches.rs`; switches wired into engine, store, complete,
+  layout fix, prewarm, clipboard, PowerShell, browsers, live answers (+ `WebSuggestProvider`) and app
+  behaviour; Store `forget_learning` / `forget_imported_history`; settings kinds Source, Browser,
+  Guard, Danger, QuickKeys; show test switches a source off, adds a Quick Key and undoes.
 - 2026-11-29 — **Version D2 (0.8)**: `Looks.layout/era/era_glass/era_motion/gap/pane_split`,
   `Looks::motion()`, 5 era presets, `Metrics.layout/era/split`; view: preview pane, Classic column,
   Tiger gloss, `Painter::fill_gradient`; app: `pane` + `T_PANE`, era glass in `glass_consts`,

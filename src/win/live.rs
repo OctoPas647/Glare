@@ -96,7 +96,67 @@ impl Provider for LiveProvider {
     fn accepts(&self, q: &Query) -> bool {
         q.filter == Filter::None && matches!(q.prefix.as_deref(), None | Some("define") | Some("weather")) && q.text.chars().count() >= 3
     }
-    fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+    fn search(&self, q: &Query, c: &AtomicBool) -> Vec<SearchResult> {
+        let out = self.strict(q);
+        if !out.is_empty() || crate::switches::with(|s| s.network_when_asked) {
+            return out;
+        }
+        self.loose(q, c)
+    }
+}
+
+impl LiveProvider {
+    /// "Network only when asked" switched off (decision 122): also answer what isn't a clear
+    /// request — `$100`, a single word (definition), a place name (time + weather). These rows go
+    /// under Web so they never push your apps and files down.
+    fn loose(&self, q: &Query, c: &AtomicBool) -> Vec<SearchResult> {
+        let mut out = Vec::new();
+        if q.prefix.is_some() {
+            return out;
+        }
+        let t = q.text.trim();
+        // "$100", "€50", "£20"
+        let sym = [("$", "usd"), ("€", "eur"), ("£", "gbp"), ("¥", "jpy")];
+        for (p, code) in sym {
+            if let Some(rest) = t.strip_prefix(p) {
+                if let Ok(amount) = rest.trim().replace(',', ".").parse::<f64>() {
+                    let from = code.to_uppercase();
+                    let to = if from == self.currency.to_uppercase() { "USD".to_string() } else { self.currency.to_uppercase() };
+                    if let Some(r) = self.currency(amount, &from, &to) {
+                        out.push(r);
+                    }
+                    return out;
+                }
+            }
+        }
+        let word = t.trim_end_matches('?');
+        if word.contains(' ') || word.chars().count() < 3 || !word.chars().all(|ch| ch.is_alphabetic() || ch == '-') {
+            return out;
+        }
+        let as_web = |mut r: SearchResult, score: f64| {
+            r.category = Category::Web;
+            r.score = score;
+            r
+        };
+        if let Some((name, ..)) = self.geocode(word) {
+            if name.eq_ignore_ascii_case(word) && !c.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(r) = self.time(word) {
+                    out.push(as_web(r, 0.46));
+                }
+                if let Some(r) = self.weather(word) {
+                    out.push(as_web(r, 0.45));
+                }
+            }
+        }
+        if !c.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(r) = self.define(word) {
+                out.push(as_web(r, 0.44));
+            }
+        }
+        out
+    }
+
+    fn strict(&self, q: &Query) -> Vec<SearchResult> {
         let t = q.text.trim();
         let l = t.to_lowercase();
         let mut out = Vec::new();
@@ -149,9 +209,7 @@ impl Provider for LiveProvider {
         }
         out
     }
-}
 
-impl LiveProvider {
     fn currency(&self, amount: f64, from: &str, to: &str) -> Option<SearchResult> {
         let v = self.json(&format!("https://open.er-api.com/v6/latest/{from}"), Duration::from_secs(6 * 3600))?;
         let rate = v["rates"][to].as_f64()?;
@@ -321,5 +379,53 @@ fn sky_glyph(code: i64) -> char {
         71..=77 | 85 | 86 => '\u{E9C8}',
         95.. => '\u{E9C6}',
         _ => '\u{E9C4}',
+    }
+}
+
+// ---------------------------------------------------------------- web search suggestions
+
+/// The web search URL from the settings (`{q}` = the text), for picking the suggestion service.
+pub static SEARCH_URL: parking_lot::RwLock<String> = parking_lot::RwLock::new(String::new());
+
+/// Search suggestions from your web search engine as you type (decision 122). Only when
+/// "Network only when asked" is off — it sees everything you type.
+pub struct WebSuggestProvider;
+
+impl Provider for WebSuggestProvider {
+    fn name(&self) -> &'static str {
+        "websuggest"
+    }
+    fn slow(&self) -> bool {
+        true
+    }
+    fn accepts(&self, q: &Query) -> bool {
+        q.filter == Filter::None && q.prefix.is_none() && q.text.chars().count() >= 2 && crate::switches::with(|s| s.web_suggestions())
+    }
+    fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+        let url = SEARCH_URL.read().to_lowercase();
+        let enc = crate::search::quick::url_encode(&q.text);
+        let api = if url.contains("bing.") {
+            format!("https://api.bing.com/osjson.aspx?query={enc}")
+        } else if url.contains("duckduckgo.") {
+            format!("https://duckduckgo.com/ac/?type=list&q={enc}")
+        } else {
+            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={enc}")
+        };
+        let Some(v) = http::get_json(&api, 2500) else { return Vec::new() };
+        let Some(list) = v.get(1).and_then(|x| x.as_array()) else { return Vec::new() };
+        list.iter()
+            .filter_map(|x| x.as_str())
+            .filter(|s| !s.eq_ignore_ascii_case(q.text.trim()))
+            .take(4)
+            .enumerate()
+            .map(|(i, s)| {
+                SearchResult::new(format!("suggest:{s}"), s, Category::Web)
+                    .sub("Search the web")
+                    .score(0.35 - i as f64 * 0.01)
+                    .icon(Icon::Glyph('\u{E721}'))
+                    .action(Action::WebSearch(s.to_string()))
+                    .not_learnable()
+            })
+            .collect()
     }
 }

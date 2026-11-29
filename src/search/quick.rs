@@ -192,7 +192,8 @@ const FOLDERS: &[(&str, &str, &str)] = &[
 ];
 
 pub struct QuickProvider {
-    pub quick_keys: BTreeMap<String, String>,
+    /// shared with the settings window's Quick Keys editor (changes apply at once)
+    pub quick_keys: std::sync::Arc<parking_lot::RwLock<BTreeMap<String, String>>>,
     pub utc_offset: i64,
     pub notes_path: String,
     pub store: std::sync::Arc<super::store::Store>,
@@ -317,7 +318,8 @@ impl Provider for QuickProvider {
 
         // ---- Quick Keys: "yt cats", "gh" ----
         let (first, rest) = text.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((text, ""));
-        if let Some(t) = self.quick_keys.get(&first.to_lowercase()) {
+        let keys = self.quick_keys.read().clone();
+        if let Some(t) = keys.get(&first.to_lowercase()) {
             let target = if t.contains("{q}") { t.replace("{q}", &url_encode(rest)) } else { t.clone() };
             if !(t.contains("{q}") && rest.is_empty()) {
                 out.push(
@@ -331,7 +333,7 @@ impl Provider for QuickProvider {
             }
         }
         if listing {
-            for (k, v) in &self.quick_keys {
+            for (k, v) in &keys {
                 out.push(
                     SearchResult::new(format!("qk:{k}"), format!("{k} → {v}"), Category::Actions)
                         .sub("Quick Key (edit in settings)")

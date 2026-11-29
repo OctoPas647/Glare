@@ -268,7 +268,7 @@ impl Query {
             }
         }
         let norm = super::matcher::normalize(&text);
-        let alt = super::layout::LayoutMap::get().convert(&norm);
+        let alt = if crate::switches::with(|s| s.layout_fix) { super::layout::LayoutMap::get().convert(&norm) } else { None };
         Query { raw: raw.to_string(), text, norm, prefix, filter, alt }
     }
 

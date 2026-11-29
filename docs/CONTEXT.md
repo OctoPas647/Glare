@@ -105,7 +105,7 @@ Start here for code changes: **`docs/CODEMAP.md`** (what is where and how it wor
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
 
-### Round 3 (asked 2026-11-29) — settings + speed. Version C built (0.6), D1 built (0.7), D2 built (0.8); E still to grill.
+### Round 3 (asked 2026-11-29) — settings + speed. Version C built (0.6), D1 built (0.7), D2 built (0.8), E1 function settings built (0.9); E2 integrations still to grill.
 
 Request, in the owner's words (shortened):
 - **Settings**, in two big groups.
@@ -132,7 +132,7 @@ Answers (grilling, 2026-11-29):
 | 64 | Position default: **monitor under the mouse**, and the bar is **draggable**: snaps to the monitor's centre lines, the spot is remembered **per monitor**; double-click the bar's empty edge resets it. Other choices in Looks: monitor of the active program, one main monitor, fixed (old behaviour) | Q34 |
 | 65 | **Apple-style QoS**: typing/search/UI threads run at high QoS and *prefer* the P-cores (Intel hybrid) or the preferred cores (Ryzen CPPC) while searching; background work (prewarm, browser refresh, imports, index, clipboard prune) runs **EcoQoS** on E-cores. Soft preference (CPU sets), never a hard pin | Q35 |
 | 66 | Integrations (Version E): **game launchers** (Steam, Epic, Xbox, GOG), **dev tools** (VS Code/JetBrains recent projects, GitHub repos, Terminal/SSH hosts), **media & chat** (Spotify, Discord, Telegram), **home setup** (Tailscale devices, Immich, local AI in D:\AI), plus **smart-home systems and self-hosted apps** | Q36 |
-| 67 | Every earlier decision becomes a toggle, **except two locked ones**: secrets typed in the bar never leave the PC (53), Windows-critical processes can't be ended (54) | Q37 |
+| 67 | *(superseded by 118)* Every earlier decision becomes a toggle, **except two locked ones**: secrets typed in the bar never leave the PC (53), Windows-critical processes can't be ended (54) | Q37 |
 | 68 | Holding ↓: **locked + glide** — whenever the List has to scroll, highlight and text move as one piece; the highlight glides on its own only inside the visible rows. Animations tick at the **monitor's refresh rate** instead of the ~64 Hz timer | Q38 |
 | 69 | "Fast switching" = **Enter → app in front** (its window is found while you type; it comes forward before the close animation) **and Alt+Space → bar ready sooner** (capture start moved off the path to the first frame) | Q39 |
 | 70 | Smart home (Version E): **Home Assistant, Xiaomi Mi Home, Google Home** | Q40 |
@@ -209,7 +209,30 @@ Answers (grilling, 2026-11-29):
 | 116 | Era glass: Big Sur / Yosemite = no refraction, rim light ×0.35; Leopard = at least 78 % white tint, rim ×0.15; Tiger = solid (97 %), no blur, no rim. Era motion: Classic turns off pop-in, close, List grow, rows and selection glide; Yosemite → Sequoia = no bounce, no sliding rows, quicker fades |
 | 117 | Preset list: macOS 27, Tahoe 26, Big Sur → Sequoia, Yosemite → Mojave, Classic Leopard → Mavericks, Classic Tiger, Clear, Frosted, AMOLED, Compact, Big. An "Era" choice in Looks lets any look borrow an era's glass/motion |
 
-Version E (toggles + integrations) gets its own grilling round before it is built.
+### Version E1 grilling — function settings (2026-11-29)
+
+| # | Decision | Source |
+|---|----------|--------|
+| 118 | **Supersedes 67**: not every decision becomes a setting ("mainly the look ones", done in D). Function settings = **feature switches**, **protective switches** and **Advanced numbers**. Switching something off only disables it; no alternative behaviours are built (except decision 122) | Q65, Q66 |
+| 119 | Feature switches: **each search source on/off** (apps, Windows settings, files index, Everything, recent files, browser history per browser, clipboard, emoji, Windows controls, …); **learning & prewarm** (learning on/off, prewarm on/off, Windows-history import per source); **bar behaviours** (selection echo, inline math answer, Tab completion + its word lists, wrong-layout fix, explicit commands beat learning); **tools & keys** (`command:` on/off, pwsh vs Windows PowerShell, clipboard Enter pastes vs copies, Ctrl+Enter target for math, a Quick Keys editor) | Q67 |
+| 120 | Protective switches, each turned off only after a **warning + second click** (back on = one click): **double Enter for risky actions**, **skip password-manager clipboard content**, **network only when asked**. Still locked: secrets never leave the PC (53), Windows-critical processes can't be ended (54) | Q68, Q69 |
+| 121 | **Advanced** section with Glare's internal numbers (typing debounce, learning half-life, prewarm threshold, results per section, clipboard history size/age, update check interval, refresh intervals…), each with reset | Q70 |
+| 122 | "Network only when asked" off = Glare may fetch while you type: **definitions of single words** (dictionaryapi.dev), **time & weather for place names** (open-meteo.com), **looser currency** (`$100`, open.er-api.com) and **web search suggestions** (your search engine). The warning names these sites | Q72 |
+| 123 | Switching off something that stores data (learning, clipboard history, browser history, imported Windows history) **keeps** what's stored; each gets its own **Forget** button (with confirm) | Q71 |
+
+### Decided while building Version E1 (by Claude, within the answers above)
+
+| # | Decision |
+|---|----------|
+| 124 | The function settings live on the **Behaviour** page in sections: Bar, Search sources, Browsers, Learning, Tools & keys, Quick Keys, Safety & privacy, Stored data, Advanced (next to the existing Opening apps, Keyboard, Search, Live answers, AI) |
+| 125 | Switches are global (one set, in `switches` of settings.json), not per look profile |
+| 126 | Rows that "network only when asked = off" adds (definitions, place time/weather, suggestions) go under **Web** with low scores, so they never push apps or files down; a place needs an exact match of its name. Web suggestions also have their own source switch |
+| 127 | Turning the Clipboard source off also stops recording new items. With the AI rows off, a typed API key still reaches only its save row (decision 53 stays locked) |
+| 128 | Forget buttons can't be undone (they say so and need a second click); every other change can |
+| 129 | Quick Keys are edited as `key = url` rows; emptying a row deletes it; × deletes too |
+| 130 | Ctrl+K's "Open in Windows Calculator" / "Graph in Desmos" rows always do what they say, whatever Ctrl+Enter is set to |
+
+Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
 reset, accent + glow colour (HSV + swatches), blur, refraction, frost/tint, rim light, corner roundness,
@@ -217,6 +240,9 @@ dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outl
 
 ## Versions after the first three builds
 
+- **Version E1 (0.9)** — function settings: every search source and browser on/off, learning/prewarm/imports,
+  bar behaviours, tools & keys, a Quick Keys editor, protective switches with warn + confirm, Forget buttons and
+  the Advanced numbers.
 - **Version D2 (0.8)** — the older macOS Spotlights as full presets: Tahoe 26, Big Sur → Sequoia and Yosemite → Mojave
   (list + preview pane), Classic Leopard → Mavericks and Classic Tiger (dropdown from the top-right corner), with
   Era glass and Era motion settings.

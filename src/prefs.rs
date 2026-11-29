@@ -70,6 +70,16 @@ pub enum Kind {
     Button(&'static str),
     /// a status line the window fills in (detected tools, version, graphics level)
     Info(&'static str),
+    /// a search source on/off (provider name, `switches::SOURCES`)
+    Source(&'static str),
+    /// a browser's bookmarks/history on/off
+    Browser(&'static str),
+    /// a protective switch: turning it off needs a second click after the warning (decision 120)
+    Guard { get: GetB, set: SetB, warning: &'static str },
+    /// a button that destroys stored data: needs a second click (decision 123)
+    Danger(&'static str),
+    /// the Quick Keys editor
+    QuickKeys,
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +106,18 @@ impl Item {
             Kind::Font => c.looks_mut().font = String::new(),
             Kind::Hotkey(0) => c.hotkey = d.hotkey,
             Kind::Hotkey(_) => c.fallback_hotkey = d.fallback_hotkey,
+            Kind::Guard { get, set, .. } => set(c, get(&d)),
+            Kind::Source(n) => {
+                if d.switches.off_sources.contains(n) {
+                    c.switches.off_sources.insert(n.to_string());
+                } else {
+                    c.switches.off_sources.remove(n);
+                }
+            }
+            Kind::Browser(n) => {
+                c.switches.off_browsers.remove(n);
+            }
+            Kind::QuickKeys => c.quick_keys = d.quick_keys,
             _ => {}
         }
     }
@@ -111,12 +133,16 @@ impl Item {
             Kind::Font => c.looks().font.is_empty(),
             Kind::Hotkey(0) => c.hotkey == d.hotkey,
             Kind::Hotkey(_) => c.fallback_hotkey == d.fallback_hotkey,
+            Kind::Guard { get, .. } => get(c) == get(&d),
+            Kind::Source(n) => c.switches.off_sources.contains(n) == d.switches.off_sources.contains(n),
+            Kind::Browser(n) => !c.switches.off_browsers.contains(n),
+            Kind::QuickKeys => c.quick_keys == d.quick_keys,
             _ => true,
         }
     }
 
     pub fn resettable(&self) -> bool {
-        !matches!(self.kind, Kind::Profiles | Kind::Button(_) | Kind::Info(_))
+        !matches!(self.kind, Kind::Profiles | Kind::Button(_) | Kind::Info(_) | Kind::Danger(_))
     }
 }
 
@@ -178,6 +204,41 @@ macro_rules! anim {
     };
 }
 
+macro_rules! stoggle {
+    ($id:literal, $sec:literal, $label:literal, $help:literal, $kw:literal, $field:ident) => {
+        Item { id: $id, page: Page::Behaviour, section: $sec, label: $label, help: $help, keywords: $kw, kind: Kind::Toggle { get: |c| c.switches.$field, set: |c, v| c.switches.$field = v } }
+    };
+}
+macro_rules! sguard {
+    ($id:literal, $label:literal, $help:literal, $kw:literal, $field:ident, $warn:literal) => {
+        Item {
+            id: $id,
+            page: Page::Behaviour,
+            section: "Safety & privacy",
+            label: $label,
+            help: $help,
+            keywords: $kw,
+            kind: Kind::Guard { get: |c| c.switches.$field, set: |c, v| c.switches.$field = v, warning: $warn },
+        }
+    };
+}
+/// Advanced number stored as u32
+macro_rules! snum {
+    ($id:literal, $label:literal, $help:literal, $kw:literal, $field:ident, $min:expr, $max:expr, $step:expr, $unit:literal) => {
+        Item {
+            id: $id,
+            page: Page::Behaviour,
+            section: "Advanced",
+            label: $label,
+            help: $help,
+            keywords: $kw,
+            kind: Kind::Slider { min: $min, max: $max, step: $step, unit: $unit, get: |c| c.switches.$field as f32, set: |c, v| c.switches.$field = v.round() as u32 },
+        }
+    };
+}
+
+const POWERSHELL: &[(&str, &str)] = &[("auto", "pwsh 7 when installed"), ("pwsh", "pwsh 7"), ("windows", "Windows PowerShell 5")];
+const MATH_CTRL: &[(&str, &str)] = &[("calculator", "Windows Calculator"), ("desmos", "Desmos"), ("copy", "Copy the expression")];
 const LAYOUT: &[(&str, &str)] = &[("list", "One column"), ("pane", "List + preview"), ("classic", "Classic dropdown")];
 const ERA: &[(&str, &str)] = &[("", "None"), ("tahoe", "Tahoe 26"), ("bigsur", "Big Sur → Sequoia"), ("yosemite", "Yosemite → Mojave"), ("leopard", "Leopard → Mavericks"), ("tiger", "Tiger")];
 const DENSITY: &[(&str, &str)] = &[("compact", "Compact"), ("normal", "Normal"), ("roomy", "Roomy"), ("custom", "Custom")];
@@ -399,6 +460,91 @@ fn build() -> Vec<Item> {
             keywords: "ai tab completion",
             kind: Kind::Toggle { get: |c| c.ai_tab_completion, set: |c, v| c.ai_tab_completion = v },
         },
+        // ------------------------------------------------------------ Behaviour: function settings (E1)
+        stoggle!("echo", "Bar", "Selection echo", "Arrowing through the List shows the selected name + its kind in the bar", "echo selection bar", echo),
+        stoggle!("inline_answer", "Bar", "Inline answer", "\"= 4\" right after a math question in the bar", "inline answer math", inline_answer),
+        stoggle!("tab_completion", "Bar", "Tab completion", "Grey completion after the text; Tab takes it", "tab completion ghost autocomplete", tab_completion),
+        stoggle!("words_en", "Bar", "English words", "Tab completes English words", "tab words english", words_en),
+        stoggle!("words_bg", "Bar", "Bulgarian words", "Tab completes Bulgarian words", "tab words bulgarian", words_bg),
+        stoggle!("layout_fix", "Bar", "Wrong keyboard layout fix", "ызщешан still finds Spotify", "layout keyboard bulgarian cyrillic", layout_fix),
+        stoggle!("commands_first", "Bar", "What you typed beats learning", "An explicit command (volume 30, kill chrome) goes right under the answer", "explicit command learning", commands_first),
+        stoggle!("learning", "Learning", "Learn from your picks", "Ranks what you pick for which letters higher (stored data is kept when off)", "learning ranking predict", learning),
+        stoggle!("prewarm", "Learning", "Prewarm likely apps", "Reads likely apps into the file cache so they open faster (standby memory only)", "prewarm preload cache", prewarm),
+        stoggle!("import_userassist", "Learning", "Import Windows launch counts", "How often you opened apps before Glare (UserAssist)", "import userassist history", import_userassist),
+        stoggle!("import_typed", "Learning", "Import Windows typed history", "File Explorer search, Win+R and address bar history", "import history explorer run", import_typed),
+        Item {
+            id: "powershell",
+            page: Page::Behaviour,
+            section: "Tools & keys",
+            label: "PowerShell for command:",
+            help: "Which PowerShell runs `command:`",
+            keywords: "powershell pwsh command terminal",
+            kind: Kind::Choice { options: POWERSHELL, get: |c| c.switches.powershell.clone(), set: |c, v| c.switches.powershell = v.to_string() },
+        },
+        stoggle!("clip_enter_pastes", "Tools & keys", "Enter pastes clipboard rows", "On: Enter pastes into the app you came from, Ctrl+Enter only copies. Off: the other way round", "clipboard paste copy enter", clip_enter_pastes),
+        Item {
+            id: "math_ctrl_enter",
+            page: Page::Behaviour,
+            section: "Tools & keys",
+            label: "Ctrl+Enter on a math answer",
+            help: "Ctrl+Shift+Enter (and equations) still go to Desmos",
+            keywords: "math calculator desmos ctrl enter",
+            kind: Kind::Choice { options: MATH_CTRL, get: |c| c.switches.math_ctrl_enter.clone(), set: |c, v| c.switches.math_ctrl_enter = v.to_string() },
+        },
+        Item { id: "quick_keys", page: Page::Behaviour, section: "Quick Keys", label: "Quick Keys", help: "Type the key (and text) in the bar: `yt cats`. {q} is the text", keywords: "quick keys shortcuts url", kind: Kind::QuickKeys },
+        sguard!(
+            "double_enter",
+            "Double Enter for risky actions",
+            "kill, restart / shut down, risky PowerShell and uninstall need Enter twice",
+            "confirm double enter kill risky",
+            double_enter,
+            "Off: kill, restart, shut down, uninstall and commands like Remove-Item -Recurse run on the first Enter."
+        ),
+        sguard!(
+            "skip_private_clips",
+            "Skip password-manager content",
+            "What password managers mark as private never enters the clipboard history",
+            "password clipboard private",
+            skip_private_clips,
+            "Off: passwords you copy from a password manager are stored in Glare's clipboard history (on this PC)."
+        ),
+        sguard!(
+            "network_when_asked",
+            "Network only when asked",
+            "Nothing you type leaves the PC unless you clearly ask (weather, 100 usd to eur, define …, Search the web)",
+            "network privacy online internet",
+            network_when_asked,
+            "Off: words you type can be sent while you type — to dictionaryapi.dev (definitions), open-meteo.com (time and weather for place names), open.er-api.com (currency) and your search engine (suggestions)."
+        ),
+        Item { id: "forget_learning", page: Page::Behaviour, section: "Stored data", label: "Forget what Glare learned", help: "Your picks, launch counts and times (can't be undone)", keywords: "forget learning reset", kind: Kind::Danger("forget_learning") },
+        Item { id: "forget_clips", page: Page::Behaviour, section: "Stored data", label: "Forget clipboard history", help: "Every stored clipboard item, pinned ones too (can't be undone)", keywords: "forget clipboard clear", kind: Kind::Danger("forget_clips") },
+        Item { id: "forget_imported", page: Page::Behaviour, section: "Stored data", label: "Forget imported Windows history", help: "File Explorer, Win+R and address bar history (can't be undone)", keywords: "forget import history", kind: Kind::Danger("forget_imported") },
+        Item { id: "forget_searches", page: Page::Behaviour, section: "Stored data", label: "Forget all search history", help: "Everything you searched, imported or typed in Glare (can't be undone). Browser history is read from the browsers and isn't stored", keywords: "forget search history clear", kind: Kind::Danger("forget_searches") },
+        snum!("debounce_ms", "Typing pause before slow search", "How long typing must pause before the index, Everything and the network are asked", "debounce delay typing", debounce_ms, 0.0, 500.0, 10.0, "ms"),
+        Item {
+            id: "half_life_days",
+            page: Page::Behaviour,
+            section: "Advanced",
+            label: "Learning half-life",
+            help: "After this many days a pick counts half as much",
+            keywords: "learning half life decay",
+            kind: Kind::Slider { min: 1.0, max: 365.0, step: 1.0, unit: "days", get: |c| c.switches.half_life_days, set: |c, v| c.switches.half_life_days = v },
+        },
+        Item {
+            id: "prewarm_threshold",
+            page: Page::Behaviour,
+            section: "Advanced",
+            label: "Prewarm threshold",
+            help: "How sure Glare must be about the Top Hit before prewarming it (0.85 = as designed)",
+            keywords: "prewarm threshold score",
+            kind: Kind::Slider { min: 0.4, max: 1.6, step: 0.01, unit: "×", get: |c| c.switches.prewarm_threshold, set: |c, v| c.switches.prewarm_threshold = v },
+        },
+        snum!("section_results", "Results per section", "Scales how many rows each section shows (5 = as designed)", "results section count rows", section_results, 1.0, 20.0, 1.0, ""),
+        snum!("clip_days", "Clipboard history keeps", "Unpinned items older than this are dropped", "clipboard days age", clip_days, 1.0, 365.0, 1.0, "days"),
+        snum!("clip_max", "Clipboard history size", "At most this many items", "clipboard size max items", clip_max, 50.0, 10000.0, 50.0, ""),
+        snum!("update_hours", "Update check every", "How often Glare looks for a new version", "update check interval", update_hours, 1.0, 168.0, 1.0, "h"),
+        snum!("browser_refresh_min", "Re-read browsers every", "Bookmarks and history refresh", "browser refresh interval", browser_refresh_min, 5.0, 240.0, 5.0, "min"),
+        snum!("apps_refresh_min", "Re-read the app list every", "Checked when the bar opens", "apps refresh interval", apps_refresh_min, 1.0, 120.0, 1.0, "min"),
         // ------------------------------------------------------------ Integrations
         Item { id: "tools", page: Page::Integrations, section: "Programs Glare works with", label: "Detected", help: "", keywords: "everything wiztree geek quicklook integrations", kind: Kind::Info("tools") },
         Item {
@@ -420,6 +566,30 @@ fn build() -> Vec<Item> {
         Item { id: "open_file", page: Page::About, section: "Files", label: "Open settings.json", help: "Everything here is also in this file", keywords: "settings json file", kind: Kind::Button("open_file") },
         Item { id: "reset_all", page: Page::About, section: "Reset", label: "Reset all settings", help: "Every setting back to default (Ctrl+Z undoes it)", keywords: "reset default", kind: Kind::Button("reset_all") },
     ]);
+    // one switch per search source and per browser (ids are made once and live for the run)
+    let at = v.iter().position(|i| i.id == "learning").unwrap_or(v.len());
+    let mut sources: Vec<Item> = crate::switches::SOURCES
+        .iter()
+        .map(|(name, label, help)| Item {
+            id: Box::leak(format!("src_{name}").into_boxed_str()),
+            page: Page::Behaviour,
+            section: "Search sources",
+            label,
+            help,
+            keywords: "source search provider off",
+            kind: Kind::Source(name),
+        })
+        .collect();
+    sources.extend(crate::switches::BROWSERS.iter().map(|b| Item {
+        id: Box::leak(format!("browser_{}", b.to_lowercase().replace(' ', "_")).into_boxed_str()),
+        page: Page::Behaviour,
+        section: "Browsers",
+        label: b,
+        help: "Its bookmarks and history in the bar",
+        keywords: "browser bookmarks history chrome firefox brave opera vivaldi",
+        kind: Kind::Browser(b),
+    }));
+    v.splice(at..at, sources);
     v
 }
 
@@ -467,6 +637,10 @@ pub fn value_text(i: &Item, c: &Config) -> String {
         Kind::Hotkey(0) => c.hotkey.clone(),
         Kind::Hotkey(_) => c.fallback_hotkey.clone(),
         Kind::Profiles => c.active_profile.clone(),
+        Kind::Guard { get, .. } => if get(c) { "On" } else { "Off" }.into(),
+        Kind::Source(n) => if c.switches.source_on(n) { "On" } else { "Off" }.into(),
+        Kind::Browser(n) => if c.switches.off_browsers.contains(n) { "Off" } else { "On" }.into(),
+        Kind::QuickKeys => format!("{} keys", c.quick_keys.len()),
         _ => String::new(),
     }
 }
@@ -571,6 +745,16 @@ mod tests {
             if let Kind::Slider { min, max, set, .. } = i.kind {
                 set(&mut c, (min + max) / 2.0);
             }
+            if let Kind::Guard { get, set, .. } = i.kind {
+                let v = get(&c);
+                set(&mut c, !v);
+            }
+            if let Kind::Source(n) = i.kind {
+                c.switches.off_sources.insert(n.to_string());
+            }
+            if let Kind::Browser(n) = i.kind {
+                c.switches.off_browsers.insert(n.to_string());
+            }
             if let Kind::Toggle { get, set } = i.kind {
                 let v = get(&c);
                 set(&mut c, !v);
@@ -581,6 +765,7 @@ mod tests {
             assert!(i.is_default(&c), "{} did not reset", i.id);
         }
         assert_eq!(c.looks(), &Looks::default());
+        assert_eq!(c.switches, crate::switches::Switches::default());
     }
 
     #[test]
