@@ -117,7 +117,15 @@ pub struct Live {
     session: GraphicsCaptureSession,
     /// monitor origin in screen coordinates
     pub origin: (i32, i32),
+    /// Windows reports dirty regions (24H2+): frames that don't touch the bar are skipped
+    dirty: bool,
 }
+
+/// Minimum time between captured frames, in 100 ns units (33.3 ms = 30 per second).
+const MIN_UPDATE_100NS: i64 = 333_333;
+
+/// "Anywhere on the monitor" for `Live::latest` (self-test).
+pub const WHOLE: RECT = RECT { left: i32::MIN / 2, top: i32::MIN / 2, right: i32::MAX / 2, bottom: i32::MAX / 2 };
 
 pub const WM_APP_FRAME: u32 = WM_APP + 2;
 
@@ -132,6 +140,11 @@ impl Live {
             let session = pool.CreateCaptureSession(&item)?;
             let _ = session.SetIsCursorCaptureEnabled(false);
             let _ = session.SetIsBorderRequired(false); // Windows 11: no yellow capture border
+            // 0.10: the backdrop is blurred, so 30 updates a second look the same as 144 and cost
+            // a fifth of the work (Windows 11 24H2+; older Windows ignores it)
+            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: MIN_UPDATE_100NS });
+            // report which parts of the screen changed, so changes away from the bar draw nothing
+            let dirty = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly).is_ok();
             let hwnd_val = notify.0 as isize;
             let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let p2 = pending.clone();
@@ -145,26 +158,48 @@ impl Live {
             PENDING.with(|p| *p.borrow_mut() = Some(pending));
             session.StartCapture()?;
             super::guard::live_running(true);
-            Ok(Live { pool, session, origin })
+            Ok(Live { pool, session, origin, dirty })
         }
     }
 
-    /// Newest frame as a D3D texture (drops older ones).
-    pub fn latest(&self) -> Option<ID3D11Texture2D> {
+    /// Newest frame as a D3D texture (drops older ones), or None when no waiting frame changed
+    /// anything inside `behind` (monitor coordinates: the part of the screen under the window).
+    pub fn latest(&self, behind: &RECT) -> Option<ID3D11Texture2D> {
         PENDING.with(|p| {
             if let Some(f) = p.borrow().as_ref() {
                 f.store(false, std::sync::atomic::Ordering::Release);
             }
         });
         let mut last = None;
+        let mut touched = false;
         while let Ok(f) = self.pool.TryGetNextFrame() {
+            touched = touched || !self.dirty || touches(&f, behind);
             last = Some(f);
+        }
+        if !touched {
+            return None; // the change was somewhere else on the monitor
         }
         let frame = last?;
         let surface = frame.Surface().ok()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
         unsafe { access.GetInterface::<ID3D11Texture2D>().ok() }
     }
+}
+
+/// Did this frame change anything inside `r`? Unknown (no list, an error, an empty list) = yes.
+fn touches(f: &Direct3D11CaptureFrame, r: &RECT) -> bool {
+    let Ok(list) = f.DirtyRegions() else { return true };
+    let n = list.Size().unwrap_or(0);
+    if n == 0 {
+        return true;
+    }
+    for i in 0..n {
+        let Ok(d) = list.GetAt(i) else { return true };
+        if d.X < r.right && d.X + d.Width > r.left && d.Y < r.bottom && d.Y + d.Height > r.top {
+            return true;
+        }
+    }
+    false
 }
 
 impl Drop for Live {

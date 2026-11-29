@@ -1,7 +1,7 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is on `main` (0.9 =
-Version E1, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.10 =
+performance fix, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -79,7 +79,7 @@ channels + `PostMessageW(WM_APP_*)`.
 | id | meaning |
 |---|---|
 | `WM_APP_SHOW` | open the bar (hotkey, second instance, Start menu) |
-| `WM_APP_FRAME` (capture.rs) | a new live-capture frame arrived |
+| `WM_APP_FRAME` (capture.rs) | a new live-capture frame arrived: `on_frame` only sets `frame_waiting` + `ensure_ticking`; the next `WM_APP_TICK` applies it (`apply_live_frame`) |
 | `WM_APP_RESULTS` | search worker posted results |
 | `WM_APP_ICON` | icon worker posted pixels |
 | `WM_APP_TRAY`, `WM_APP_RELOAD`, `WM_APP_UPDATE`, `WM_APP_REPORT`, `WM_APP_QUIT` | tray, app list reloaded, update found, crash report ready, quit |
@@ -88,6 +88,7 @@ channels + `PostMessageW(WM_APP_*)`.
 | `T_LIVE` (10 ms, low-priority WM_TIMER) | starts live capture after the first frame, once no input is waiting (`start_live`) |
 | `T_CARET` (530 ms) | caret blink |
 | `T_TRIM` | 1.5 s after hide: drop big thumbnails only |
+| `T_FOCUS` (250 ms) | only while the bar is open *without* keyboard focus (`take_focus` failed): `check_focus` hides it when the foreground window changes, or after 8 s unless the mouse is on it |
 | `T_STARTUP`, `T_REMIND`, `T_AI`, `T_UPDATE`, `T_HOTKEY`, `T_SHOWTEST` | startup work, reminders, AI idle stop, update check, hotkey retry, CI show test |
 
 ---
@@ -114,7 +115,9 @@ channels + `PostMessageW(WM_APP_*)`.
 - `running::refresh()` — background snapshot of open windows for switch-to-app.
 - `open_s` spring 0.94 → 1.0 + fade, applied as a **DirectComposition transform** (`gfx.set_visual`)
   so the pop-in costs no redraw.
-- `SetForegroundWindow` + focus, caret timer, `search()` with the empty text.
+- `take_focus()`: `SetForegroundWindow`; if Windows refuses, one `AttachThreadInput` retry; still unfocused →
+  `unfocused` + `T_FOCUS` (not in `--showtest`). A second Glare.exe calls `AllowSetForegroundWindow(pid)` before
+  posting `WM_APP_SHOW`. Then caret timer, `search()` with the empty text.
 
 ### Hide — `hide()` / `finish_hide()`
 Drops live capture, 140 ms shrink + fade (`tick_anim`), then `SW_HIDE`. No working-set trim.
@@ -197,8 +200,9 @@ staggered birth time (22 ms apart, max 8); keeps selection on the same key if th
   `draw()` → bar (text, caret, ghost, inline answer, selection echo, 4 category chips) + `draw_list`
   (selection highlight, rows, icons, headers) / stream view (PowerShell, AI chat) / Peek card / footer.
   Returns a `HitMap` for mouse hit-testing.
-- **`App::render()`** (~2003): only when something changed; snaps panel height to whole pixels,
-  draws glass, then Direct2D, `Present`, `update_region`. GPU loss → `on_gpu_error` → rebuild / step down.
+- **`App::render()`**: only when something changed; snaps panel height to whole pixels,
+  draws glass, then Direct2D, `present_nowait` (`DXGI_PRESENT_DO_NOT_WAIT`: never blocks the UI thread; a frame the
+  swap chain can't take sets `needs_render` and is drawn on the next tick), `update_region`. Clears `needs_render`. GPU loss → `on_gpu_error` → rebuild / step down.
 
 ### Looks → the bar — `App::apply_looks(Looks)` (Version D)
 Sets `view::set_metrics(look.metrics())` (all sizes), rebuilds `Fonts::new(dw, font)` when sizes or
@@ -241,6 +245,13 @@ Springs created in `run()` (~line 398):
 
 Plus: row birth fade+slide (220 ms, `ease_out`), close 140 ms. Windows "Animation effects" off →
 everything jumps (`self.motion`).
+**What a tick draws** (0.10, decision 132): `start_anim` = `needs_render = true` + `ensure_ticking` (ticks without a
+redraw request). `tick_anim` applies a waiting live frame, steps the springs and calls `render()` only if
+`needs_render`, a row fade changed, or `inner_state()` (panel, selection, scroll, chips, echo, content springs)
+changed — the pop-in/close transform alone never redraws. It stops when nothing moves and nothing is pending.
+**Live frames** (decision 131): `capture::Live` sets `MinUpdateInterval` 33 ms and dirty-region mode `ReportOnly`
+(24H2+, ignored elsewhere); `Live::latest(&behind)` drains all waiting frames and returns None when none of their
+dirty rectangles touches the window's rectangle (monitor coordinates), so changes elsewhere cost nothing.
 **Pacing** (decision 68): `start_anim` sets `ANIM_WANTED`, stores the bar's centre in `VSYNC_AT` and
 unparks `glare-vsync`, which waits on `IDXGIOutput::WaitForVBlank` of the monitor under the bar
 (outputs re-enumerated when `VSYNC_EPOCH` changes on `WM_DISPLAYCHANGE`), never faster than 3.5 ms
@@ -411,6 +422,11 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ---
 
 ## Change log
+
+- 2026-11-29 — **0.10 performance fix**: live frames go through the vblank tick (`on_frame` → `frame_waiting`,
+  `apply_live_frame`), dirty regions + 30 fps cap in `capture.rs` (`Live::latest(&RECT)`, `capture::WHOLE` for the
+  self-test), `Gfx::present_nowait`, `needs_render` / `ensure_ticking` / `inner_state` in the tick, `take_focus` +
+  `T_FOCUS` + `AllowSetForegroundWindow` in the second-instance handoff. Decisions 131–133.
 
 - 2026-11-29 — this file created from the code at `b1b8b60`. No code changed.
 - 2026-11-29 — **Version E1 (0.9)**: `src/switches.rs`; switches wired into engine, store, complete,

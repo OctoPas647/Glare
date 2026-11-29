@@ -232,6 +232,18 @@ Answers (grilling, 2026-11-29):
 | 129 | Quick Keys are edited as `key = url` rows; emptying a row deletes it; × deletes too |
 | 130 | Ctrl+K's "Open in Windows Calculator" / "Graph in Desmos" rows always do what they say, whatever Ctrl+Enter is set to |
 
+### 0.10 performance fix (2026-11-29)
+
+Found on the owner's PC: with the bar open and idle, glare.exe used 10–18 % of the RTX 5080 and the bar
+could stay open unfocused (opened as a second Glare.exe while Task Manager held the foreground) forever.
+The owner asked for "a new version with the fixes".
+
+| # | Decision | Source |
+|---|----------|--------|
+| 131 | **Live glass redraws at most once per refresh, and only when the screen changes behind the bar**: a captured frame is applied on the next vblank tick (not straight away on the UI thread); frames whose dirty regions miss the bar's window are skipped; capture is capped at **30 frames/s** (blurred, so it looks the same) | owner: "make me a new version with the fixes" |
+| 132 | The bar's own Present **never blocks the UI thread**; a frame the swap chain can't take yet is drawn again on the next tick. Ticks redraw only when something inside the glass changed (pop-in/close stay compositor-only) | same |
+| 133 | A bar that opens **without keyboard focus** (Windows refused the switch) closes when the user switches to another window, or after 8 s unless the mouse is on it. A second Glare.exe hands the foreground to the running one (`AllowSetForegroundWindow`) | same |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
@@ -240,6 +252,8 @@ dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outl
 
 ## Versions after the first three builds
 
+- **0.10 — performance fix** — live glass: one redraw per refresh at most, none when the change isn't behind the
+  bar, 30 fps capture cap; non-blocking Present; no redraws for the pop-in; an unfocused bar no longer stays open.
 - **Version E1 (0.9)** — function settings: every search source and browser on/off, learning/prewarm/imports,
   bar behaviours, tools & keys, a Quick Keys editor, protective switches with warn + confirm, Forget buttons and
   the Advanced numbers.

@@ -61,6 +61,9 @@ const T_LIVE: usize = 10;
 /// List + preview layout: update the pane a moment after the selection settles (holding ↓
 /// shouldn't read every file it passes)
 const T_PANE: usize = 11;
+/// the bar opened without keyboard focus (Windows refused the switch): hide it when the user
+/// moves on, instead of leaving it open (and capturing the screen) forever
+const T_FOCUS: usize = 12;
 /// list scroll spring: normal, and while an arrow key is held (decision 68)
 const SCROLL_RESPONSE: f32 = 0.28;
 const SCROLL_RESPONSE_HELD: f32 = 0.07;
@@ -277,6 +280,12 @@ struct App {
     device_losses: u32,
     /// live capture failed to start once in this run: don't retry on every open
     live_failed: bool,
+    /// a live-capture frame arrived; the next vblank tick applies it (at most one per refresh)
+    frame_waiting: bool,
+    /// something changed that the next tick must draw (cleared by every render)
+    needs_render: bool,
+    /// opened without keyboard focus: (foreground window at open, since). Watched by `T_FOCUS`
+    unfocused: Option<(isize, Instant)>,
     balloon: Balloon,
     mouse_in_bar: bool,
     tracking_mouse: bool,
@@ -355,6 +364,13 @@ pub fn run() {
             // the other instance may still be creating its window
             for _ in 0..30 {
                 if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                    // we were just started by the user, so we may hand the foreground to the
+                    // running Glare (otherwise its bar opens behind the active window, unfocused)
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
                     // wParam 1: a --background launch (startup task, Start menu shortcut). The running
                     // one ignores it right after its own start (two startup entries), else shows.
                     let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(background as usize), LPARAM(0));
@@ -506,6 +522,9 @@ pub fn run() {
         started: Instant::now(),
         device_losses: 0,
         live_failed: false,
+        frame_waiting: false,
+        needs_render: false,
+        unfocused: None,
         balloon: Balloon::None,
         mouse_in_bar: false,
         tracking_mouse: false,
@@ -571,6 +590,7 @@ pub fn run() {
         a.show();
     }
     if showtest {
+        SHOWTEST.store(true, Ordering::Relaxed);
         log("showtest: started");
         unsafe {
             SetTimer(Some(hwnd), T_SHOWTEST, 700, None);
@@ -699,7 +719,7 @@ fn self_test(out: &str) -> i32 {
                     let (mut frames, mut drawn) = (0, 0);
                     let mut err = None;
                     while t.elapsed() < Duration::from_secs(3) {
-                        if let Some(tex) = live.latest() {
+                        if let Some(tex) = live.latest(&capture::WHOLE) {
                             frames += 1;
                             g.copy_backdrop_from(&tex, 0, 0);
                             g.blur_backdrop(1.3);
@@ -1229,6 +1249,8 @@ fn search_thread_init() {
 // frame the monitor actually shows — 60, 144 or 240 Hz. Idle, the thread sleeps (parked).
 
 static ANIM_WANTED: AtomicBool = AtomicBool::new(false);
+/// CI's --showtest drives the bar itself: no focus watching (its window may not get the foreground)
+static SHOWTEST: AtomicBool = AtomicBool::new(false);
 static TICK_QUEUED: AtomicBool = AtomicBool::new(false);
 static VSYNC: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 /// bar position in screen pixels (which monitor to wait on), packed x << 32 | y
@@ -2137,8 +2159,7 @@ impl App {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
             } else {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = SetFocus(Some(self.hwnd));
+                self.take_focus();
             }
             KillTimer(Some(self.hwnd), T_TRIM).ok();
             SetTimer(Some(self.hwnd), T_CARET, 530, None);
@@ -2152,6 +2173,58 @@ impl App {
         });
         if !reopening {
             self.search();
+        }
+    }
+
+    /// Bring the bar to the front with the keyboard. Windows may refuse when Glare wasn't started
+    /// by the hotkey (a second Glare.exe, the Start menu while another app holds the foreground):
+    /// then borrow the foreground thread's input once, and if that fails too, watch with
+    /// `T_FOCUS` so an unfocused bar closes as soon as the user moves on.
+    unsafe fn take_focus(&mut self) {
+        let _ = SetForegroundWindow(self.hwnd);
+        let fg = GetForegroundWindow();
+        if fg != self.hwnd && !fg.is_invalid() {
+            let theirs = GetWindowThreadProcessId(fg, None);
+            let ours = GetCurrentThreadId();
+            if theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool() {
+                let _ = BringWindowToTop(self.hwnd);
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = AttachThreadInput(ours, theirs, false);
+            }
+        }
+        let _ = SetFocus(Some(self.hwnd));
+        let fg = GetForegroundWindow();
+        if fg == self.hwnd {
+            self.unfocused = None;
+        } else {
+            if !SHOWTEST.load(Ordering::Relaxed) {
+                self.unfocused = Some((fg.0 as isize, Instant::now()));
+                let _ = SetTimer(Some(self.hwnd), T_FOCUS, 250, None);
+            }
+            log("opened without keyboard focus (Windows kept another window in front)");
+        }
+    }
+
+    /// `T_FOCUS`: the bar is open but another window has the keyboard. Close it when the user
+    /// switches to yet another window, or after 8 s unless the mouse is on it.
+    fn check_focus(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        let done = match self.unfocused {
+            _ if !self.visible || self.closing.is_some() => true,
+            None => true,
+            Some(_) if fg == self.hwnd => true,
+            Some((at_open, since)) => {
+                if fg.0 as isize != at_open || (since.elapsed() > Duration::from_secs(8) && !self.mouse_in_bar) {
+                    self.hide();
+                }
+                false
+            }
+        };
+        if done || !self.visible || self.closing.is_some() {
+            self.unfocused = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_FOCUS);
+            }
         }
     }
 
@@ -2217,7 +2290,15 @@ impl App {
         }
     }
 
+    /// Something changed: draw it on the next vblank tick (and keep ticking while springs move).
     fn start_anim(&mut self) {
+        self.needs_render = true;
+        self.ensure_ticking();
+    }
+
+    /// Make sure vblank ticks are coming, without asking for a redraw by itself (a live frame
+    /// that turns out not to touch the bar draws nothing).
+    fn ensure_ticking(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
             self.last_tick = Instant::now();
@@ -2271,6 +2352,9 @@ impl App {
             moving |= self.open_s.step(dt);
             (ease_out(t), self.open_s.v)
         };
+        // what the glass shows inside (not the compositor transform above): only a change here
+        // needs a redraw (0.10: the pop-in used to redraw everything every frame)
+        let inner_before = self.inner_state();
         // animations that are off jump straight to where they're going (decision 81)
         let an = self.anim.clone();
         let on = |a: &looks::Anim| self.motion && an.runs(a);
@@ -2291,6 +2375,13 @@ impl App {
         }
         if self.closing.is_some() && moving {
             return; // nothing inside changes while closing
+        }
+        // a live-capture frame: copy + blur here, once per refresh, not once per captured frame
+        if self.frame_waiting {
+            self.frame_waiting = false;
+            if self.apply_live_frame() {
+                self.needs_render = true;
+            }
         }
 
         moving |= self.panel.step(dt);
@@ -2319,13 +2410,24 @@ impl App {
             if a < 1.0 {
                 moving = true;
             }
+            if self.row_anim[i] != a {
+                self.needs_render = true;
+            }
             self.row_anim[i] = a;
         }
 
-        self.render();
-        if !moving {
+        if self.needs_render || self.inner_state() != inner_before {
+            self.render();
+        }
+        // a frame that couldn't be presented (busy swap chain) asks for one more tick
+        if !moving && !self.needs_render && !self.frame_waiting {
             self.stop_anim();
         }
+    }
+
+    /// The spring values the drawing depends on (compared before/after a tick).
+    fn inner_state(&self) -> [f32; 7] {
+        [self.panel.v, self.sel_y.v, self.sel_h.v, self.scroll.v, self.chips.v, self.echo_t.v, self.content.v]
     }
 
     // ---------------- search ----------------
@@ -2790,10 +2892,20 @@ impl App {
                 return;
             }
         }
-        if let Err(e) = g.present() {
-            if g.device_lost() || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET {
-                self.on_gpu_error(&format!("present: {e:?}"));
-                return;
+        self.needs_render = false;
+        match g.present_nowait() {
+            Ok(true) => {}
+            // the swap chain was still busy: show this state on the next vblank tick instead of
+            // blocking the UI thread (keys and scrolling would wait behind it)
+            Ok(false) => {
+                self.needs_render = true;
+                self.ensure_ticking();
+            }
+            Err(e) => {
+                if g.device_lost() || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET {
+                    self.on_gpu_error(&format!("present: {e:?}"));
+                    return;
+                }
             }
         }
         self.update_region(panel_h);
@@ -2866,15 +2978,28 @@ impl App {
         }
     }
 
+    /// WM_APP_FRAME: something on the captured monitor changed. Only note it; the next vblank
+    /// tick applies it, so a busy screen (video, Task Manager, a game) costs at most one redraw per
+    /// refresh, and none when the change is not behind the bar.
     fn on_frame(&mut self) {
-        let (Some(live), Some(g)) = (&self.live, &self.gfx) else { return };
-        let _stage = guard::enter(Stage::LiveFrame);
-        if let Some(tex) = live.latest() {
-            let (ox, oy) = live.origin;
-            g.copy_backdrop_from(&tex, (self.win.left - ox).max(0) as u32, (self.win.top - oy).max(0) as u32);
-            g.blur_backdrop(self.blur_spread());
-            self.render();
+        if self.live.is_none() {
+            return;
         }
+        self.frame_waiting = true;
+        self.ensure_ticking();
+    }
+
+    /// Copies + blurs the newest live frame if it changed what's behind the window.
+    /// Returns true when the backdrop changed (the caller redraws).
+    fn apply_live_frame(&mut self) -> bool {
+        let (Some(live), Some(g)) = (&self.live, &self.gfx) else { return false };
+        let _stage = guard::enter(Stage::LiveFrame);
+        let (ox, oy) = live.origin;
+        let behind = RECT { left: self.win.left - ox, top: self.win.top - oy, right: self.win.right - ox, bottom: self.win.bottom - oy };
+        let Some(tex) = live.latest(&behind) else { return false };
+        g.copy_backdrop_from(&tex, behind.left.max(0) as u32, behind.top.max(0) as u32);
+        g.blur_backdrop(self.blur_spread());
+        true
     }
 
     // ---------------- input ----------------
@@ -3970,6 +4095,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let _ = KillTimer(Some(hwnd), T_PANE);
                     a.update_pane();
                 }
+                T_FOCUS => a.check_focus(),
                 T_CARET => {
                     a.caret_on = !a.caret_on;
                     a.render();

@@ -551,6 +551,18 @@ impl Gfx {
         unsafe { self.swap.Present(1, DXGI_PRESENT(0)).ok() }
     }
 
+    /// Like `present`, but never blocks the calling (UI) thread waiting for a free buffer or the
+    /// next vblank. Ok(false) = the queue was full and this frame was not shown: draw it again on
+    /// the next animation tick. (0.10: a blocking Present on the UI thread made typing and held
+    /// arrows queue up behind the glass.)
+    pub fn present_nowait(&self) -> windows::core::Result<bool> {
+        let hr = unsafe { self.swap.Present(1, DXGI_PRESENT_DO_NOT_WAIT) };
+        if hr == DXGI_ERROR_WAS_STILL_DRAWING {
+            return Ok(false);
+        }
+        hr.ok().map(|_| true)
+    }
+
     /// The GPU is gone (driver reset/removed): everything must be recreated.
     pub fn device_lost(&self) -> bool {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
