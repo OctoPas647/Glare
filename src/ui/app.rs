@@ -58,6 +58,9 @@ const T_HOTKEY: usize = 8;
 const T_SHOWTEST: usize = 9;
 /// start live capture once the first frame is on screen and no input is waiting (decision 69)
 const T_LIVE: usize = 10;
+/// List + preview layout: update the pane a moment after the selection settles (holding ↓
+/// shouldn't read every file it passes)
+const T_PANE: usize = 11;
 /// list scroll spring: normal, and while an arrow key is held (decision 68)
 const SCROLL_RESPONSE: f32 = 0.28;
 const SCROLL_RESPONSE_HELD: f32 = 0.07;
@@ -199,6 +202,10 @@ struct App {
     light: Option<(f32, f32)>,
     last_mouse: (f32, f32),
     settings: Option<Box<settings_win::SettingsWin>>,
+    /// the animations in use: the look's, adjusted to its era (Era motion, decision 109)
+    anim: looks::Animations,
+    /// List + preview layout: the right-hand pane's content (follows the selection, debounced)
+    pane: Option<Peek>,
     tier: Tier,
     /// Windows' "Animation effects" is on
     motion: bool,
@@ -407,6 +414,7 @@ pub fn run() {
     let scale = primary_scale();
     let (windows_dark, win_accent) = system_theme();
     let look = cfg.looks().clone();
+    let look_anim = look.motion();
     view::set_metrics(look.metrics());
     let theme = Theme::for_looks(&look, windows_dark, win_accent);
     let (out_tx, out_rx) = unbounded::<command::Out>();
@@ -431,6 +439,8 @@ pub fn run() {
         light: None,
         last_mouse: (0.0, 0.0),
         settings: None,
+        anim: look_anim,
+        pane: None,
         tier: Tier::Full,
         motion,
         editor: Editor::default(),
@@ -1065,6 +1075,7 @@ fn draw_test_frame(g: &Gfx, fonts: &Fonts, results: &[SearchResult], full: bool)
         placeholder: "Search or Ask",
         stream: None,
         peek: None,
+        pane: None,
     };
     unsafe {
         g.d2d.BeginDraw();
@@ -1552,6 +1563,12 @@ impl App {
                 self.settings_undo(false);
                 self.settings_undo(false);
                 self.settings_undo(true);
+                // D2: the Classic dropdown (Tiger gloss, category column) and back to the pane
+                if let Some((_, _, l)) = crate::looks::presets().into_iter().find(|p| p.0 == "Classic Tiger") {
+                    self.settings_change(|c| crate::prefs::apply_preset(c, &l));
+                }
+                self.editor.set("set");
+                self.edited();
                 self.settings_render();
             }
             11 => {
@@ -1695,7 +1712,7 @@ impl App {
 
     /// Is this animation on (Windows' Animation effects, the look's master switch and its own)?
     fn anim_on(&self, a: &looks::Anim) -> bool {
-        self.motion && self.look.anim.runs(a)
+        self.motion && self.anim.runs(a)
     }
 
     /// Everything that follows from the look: sizes, fonts, colours, springs, tier.
@@ -1703,7 +1720,12 @@ impl App {
     fn apply_looks(&mut self, l: Looks) {
         let size_changed = l.metrics() != self.look.metrics() || l.font != self.look.font;
         let tier_changed = l.smoothness != self.look.smoothness;
+        let layout_changed = l.layout != self.look.layout;
         self.look = l;
+        self.anim = self.look.motion();
+        if layout_changed {
+            self.pane = None;
+        }
         view::set_metrics(self.look.metrics());
         self.theme = Theme::for_looks(&self.look, self.windows_dark, self.win_accent);
         if size_changed {
@@ -1715,7 +1737,7 @@ impl App {
             self.icon_pending.clear();
         }
         // springs: design values × the look's speed / bounciness (decision 81)
-        let a = self.look.anim.clone();
+        let a = self.anim.clone();
         let (r, d) = a.spring(&a.pop_in, 0.36, 0.68);
         self.open_s.retune(r, d);
         let (r, d) = a.spring(&a.list_grow, 0.34, 0.86);
@@ -1765,7 +1787,7 @@ impl App {
 
     /// The list scroll spring's response: normal, or while an arrow key is held.
     fn scroll_response(&self, held: bool) -> f32 {
-        let s = self.look.anim.speed.clamp(0.1, 10.0);
+        let s = self.anim.speed.clamp(0.1, 10.0);
         (if held { SCROLL_RESPONSE_HELD } else { SCROLL_RESPONSE }) / s
     }
 
@@ -1787,13 +1809,22 @@ impl App {
         self.regrab_backdrop();
     }
 
+    /// Blur spread for the backdrop pass (Tiger's solid Aqua has none).
+    fn blur_spread(&self) -> f32 {
+        if self.look.glass_era() == "tiger" {
+            0.0
+        } else {
+            self.look.blur / 14.0
+        }
+    }
+
     /// Snapshot what's behind the window again (after a move or resize, without live glass).
     fn regrab_backdrop(&mut self) {
         let RECT { left: x, top: y, right, bottom } = self.win;
         if let Some(g) = &self.gfx {
             if let Some(px) = self.snap.grab(x, y, right - x, bottom - y) {
                 g.upload_backdrop(px, (right - x) as u32, (bottom - y) as u32);
-                g.blur_backdrop(self.look.blur / 14.0);
+                g.blur_backdrop(self.blur_spread());
             }
         }
     }
@@ -1838,7 +1869,7 @@ impl App {
         }
         let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
         if self.look.draggable {
-            if let Some(&(fx, fy)) = self.cfg.positions.get(&self.monitor_name) {
+            if let Some(&(fx, fy)) = self.cfg.positions.get(&self.position_key(&self.monitor_name)) {
                 let cx = work.left as f32 + fx * ww;
                 let cy = work.top as f32 + fy * wh;
                 let x = cx - (m.margin + m.width / 2.0) * s;
@@ -1846,10 +1877,23 @@ impl App {
                 return self.clamp_to(work, x as i32, y as i32);
             }
         }
+        if m.layout == 2 {
+            // Classic: drops from the top-right corner, as from the Mac menu bar's magnifier
+            return (work.right - ((m.margin + m.width + 6.0) * s) as i32, work.top - ((m.margin - 4.0) * s) as i32);
+        }
         let x = work.left + ((work.right - work.left) - w) / 2;
         let y = (work.top + (wh * self.look.top.clamp(0.0, 0.9)) as i32 - (m.margin * s) as i32).max(work.top - (m.margin * s) as i32);
         let _ = h;
         (x, y)
+    }
+
+    /// Dragged spots are kept per monitor, and separately for the Classic (top-right) layout.
+    fn position_key(&self, monitor: &str) -> String {
+        if self.look.layout == "classic" {
+            format!("{monitor}|top-right")
+        } else {
+            monitor.to_string()
+        }
     }
 
     /// Keep the bar itself (not its transparent margin) on the work area.
@@ -1930,7 +1974,8 @@ impl App {
             let name = util::from_wide_buf(&mix.szDevice);
             let fx = (c.x - work.left) as f32 / (work.right - work.left).max(1) as f32;
             let fy = (c.y - work.top) as f32 / (work.bottom - work.top).max(1) as f32;
-            self.cfg.positions.insert(name.clone(), (fx, fy));
+            let key = self.position_key(&name);
+            self.cfg.positions.insert(key, (fx, fy));
             self.cfg.save();
             if name != self.monitor_name {
                 // moved to another monitor: capture that one
@@ -1946,7 +1991,8 @@ impl App {
 
     /// Double-click on an empty edge: forget the dragged spot on this monitor.
     fn reset_position(&mut self) {
-        self.cfg.positions.remove(&self.monitor_name);
+        let key = self.position_key(&self.monitor_name);
+        self.cfg.positions.remove(&key);
         self.cfg.save();
         unsafe {
             let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
@@ -2024,6 +2070,7 @@ impl App {
                 self.inline = None;
                 self.ghost = None;
                 self.peek = None;
+                self.pane = None;
                 self.menu = None;
                 self.status.clear();
                 self.pending_confirm = None;
@@ -2052,7 +2099,7 @@ impl App {
             self.visible = true;
             self.opened_at = Instant::now();
             self.caret_on = true;
-            if self.anim_on(&self.look.anim.pop_in) {
+            if self.anim_on(&self.anim.pop_in) {
                 self.open_s.set(if reopening { self.last_visual.1.max(0.9) } else { 0.94 });
                 self.open_s.to(1.0);
             } else {
@@ -2060,7 +2107,7 @@ impl App {
             }
             let (cx, cy) = self.bar_center_px();
             if let Some(g) = &self.gfx {
-                let o = if self.anim_on(&self.look.anim.pop_in) { 0.0 } else { 1.0 };
+                let o = if self.anim_on(&self.anim.pop_in) { 0.0 } else { 1.0 };
                 g.set_visual(o, self.open_s.v, cx, cy);
                 self.last_visual = (o, self.open_s.v);
             }
@@ -2118,7 +2165,7 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_CARET);
         }
-        if !self.anim_on(&self.look.anim.close) {
+        if !self.anim_on(&self.anim.close) {
             self.finish_hide();
             return;
         }
@@ -2187,7 +2234,7 @@ impl App {
 
         // open / close (compositor transform: no re-render needed for these)
         let (opacity, scale) = if let Some(c) = self.closing {
-            let t = c.elapsed().as_secs_f32() / self.look.anim.duration(&self.look.anim.close, 0.14);
+            let t = c.elapsed().as_secs_f32() / self.anim.duration(&self.anim.close, 0.14);
             if t >= 1.0 {
                 self.finish_hide();
                 return;
@@ -2196,7 +2243,7 @@ impl App {
             let e = ease_out(t);
             (1.0 - e, self.open_s.v * (1.0 - 0.035 * e))
         } else {
-            let t = self.opened_at.elapsed().as_secs_f32() / self.look.anim.duration(&self.look.anim.pop_in, 0.16);
+            let t = self.opened_at.elapsed().as_secs_f32() / self.anim.duration(&self.anim.pop_in, 0.16);
             if t < 1.0 {
                 moving = true;
             }
@@ -2204,7 +2251,7 @@ impl App {
             (ease_out(t), self.open_s.v)
         };
         // animations that are off jump straight to where they're going (decision 81)
-        let an = self.look.anim.clone();
+        let an = self.anim.clone();
         let on = |a: &looks::Anim| self.motion && an.runs(a);
         let all = self.motion && an.on;
         let (pop, grow, sel, btn, txt) = (on(&an.pop_in), on(&an.list_grow), on(&an.selection), on(&an.buttons), on(&an.text_fade));
@@ -2235,8 +2282,8 @@ impl App {
 
         // staggered rows: fade + slide in
         self.row_anim.resize(self.results.len(), 1.0);
-        let rows_on = self.anim_on(&self.look.anim.rows);
-        let row_len = self.look.anim.duration(&self.look.anim.rows, 0.22);
+        let rows_on = self.anim_on(&self.anim.rows);
+        let row_len = self.anim.duration(&self.anim.rows, 0.22);
         for (i, r) in self.results.iter().enumerate() {
             let a = match self.row_born.get(&r.key) {
                 Some(b) if rows_on => {
@@ -2299,7 +2346,7 @@ impl App {
         // new rows appear staggered; rows that were already there stay put
         let now = Instant::now();
         let mut k = 0u64;
-        let stagger = self.look.anim.duration(&self.look.anim.rows, 0.022);
+        let stagger = self.anim.duration(&self.anim.rows, 0.022);
         for r in &self.results {
             if !prev_keys.contains(&r.key) {
                 self.row_born.insert(r.key.clone(), now + Duration::from_secs_f32(k.min(8) as f32 * stagger));
@@ -2352,7 +2399,12 @@ impl App {
     /// Point every spring at where the layout wants it now.
     fn retarget(&mut self, jump: bool) {
         let footer = !self.footer_text().is_empty();
-        let target = if self.stream_visible() || self.peek.is_some() { view::m().list_h } else { view::panel_height_for(&self.lines, &self.results, footer) };
+        let mut target = if self.stream_visible() || self.peek.is_some() { view::m().list_h } else { view::panel_height_for(&self.lines, &self.results, footer) };
+        if view::m().layout == 1 && !self.results.is_empty() {
+            // List + preview: tall enough for the preview whatever the number of rows
+            target = target.max(300f32.min(view::m().list_h));
+            self.schedule_pane();
+        }
         self.panel.to(target);
         // Scroll first: when the List has to move, the highlight is locked to its row and moves
         // with the text as one piece (both are drawn at `y - scroll`). It glides on its own only
@@ -2423,7 +2475,7 @@ impl App {
         self.echo_prev = self.echo.take();
         let had_something = self.echo_prev.is_some() || e.is_some();
         self.echo = e;
-        if had_something && self.anim_on(&self.look.anim.text_fade) {
+        if had_something && self.anim_on(&self.anim.text_fade) {
             self.echo_t.set(0.0);
             self.echo_t.to(1.0);
             self.start_anim();
@@ -2477,6 +2529,49 @@ impl App {
         self.content.set(0.0);
         self.content.to(1.0);
         self.retarget(false);
+        self.render();
+    }
+
+    fn schedule_pane(&mut self) {
+        let key = self.results.get(self.selected).map(|r| r.key.as_str());
+        if self.pane.as_ref().map(|p| Some(p.key.as_str()) == key).unwrap_or(false) {
+            return;
+        }
+        unsafe {
+            SetTimer(Some(self.hwnd), T_PANE, if self.pane.is_none() { 10 } else { 60 }, None);
+        }
+    }
+
+    /// Fill the preview pane for the selected result (decision 105). Thumbnails come from the icon
+    /// worker; at most ~24 big pictures are kept while open, all dropped on close (`trim`).
+    fn update_pane(&mut self) {
+        if view::m().layout != 1 || !self.visible {
+            self.pane = None;
+            return;
+        }
+        let Some(r) = self.results.get(self.selected).cloned() else {
+            self.pane = None;
+            return;
+        };
+        let mut path = match &r.preview {
+            Preview::File { path } | Preview::Folder { path } => Some(path.clone()),
+            Preview::App { exe } => exe.clone(),
+            _ => None,
+        };
+        if let Some(p) = &path {
+            if p.to_lowercase().ends_with(".lnk") {
+                if let Some(t) = actions::resolve_lnk(p) {
+                    path = Some(t);
+                }
+            }
+        }
+        let pk = self.build_peek(&r, path);
+        let keep = pk.image_key.clone();
+        let big = self.icons.keys().filter(|k| k.starts_with("thumb|") || k.starts_with("big|")).count();
+        if big > 24 {
+            self.icons.retain(|k, _| !(k.starts_with("thumb|") || k.starts_with("big|")) || Some(k) == keep.as_ref());
+        }
+        self.pane = Some(pk);
         self.render();
     }
 
@@ -2560,8 +2655,24 @@ impl App {
         let pr = view::panel_rect(panel_h);
         let t = l.frost.clamp(0.0, 1.0);
         let dark = self.theme.dark;
-        let tint_a = if l.pure_black { 0.93 } else if dark { 0.05 + 0.6 * t } else { 0.12 + 0.62 * t };
-        let rim = if dark { 0.55 } else { 0.8 } * (l.rim_light.clamp(0.0, 1.0) / 0.7);
+        // Era glass (decision 109): before Tahoe there was no refraction — Yosemite → Sequoia frosted
+        // vibrancy, Leopard translucent white, Tiger solid Aqua
+        let era = l.glass_era();
+        let old = matches!(era, "bigsur" | "yosemite" | "leopard" | "tiger");
+        let mut tint_a = if l.pure_black { 0.93 } else if dark { 0.05 + 0.6 * t } else { 0.12 + 0.62 * t };
+        match era {
+            "leopard" => tint_a = tint_a.max(0.78),
+            "tiger" => tint_a = 0.97,
+            _ => {}
+        }
+        let rim = if dark { 0.55 } else { 0.8 }
+            * (l.rim_light.clamp(0.0, 1.0) / 0.7)
+            * match era {
+                "bigsur" | "yosemite" => 0.35,
+                "leopard" => 0.15,
+                "tiger" => 0.0,
+                _ => 1.0,
+            };
         // the rim light turns towards the mouse (Looks → Mouse); not on Lite, where every
         // mouse move would cost a full glass pass
         let light = if l.light_follows && self.tier != Tier::Lite { self.light } else { None };
@@ -2570,10 +2681,10 @@ impl App {
             panel: [pr.left * s, pr.top * s, (pr.right - pr.left) * s, if panel_h < 1.0 { 0.0 } else { panel_h * s }],
             radii: [m.bar_radius * s, m.panel_radius * s, (panel_h / 40.0).clamp(0.0, 1.0), 1.0],
             tint: [self.theme.tint[0], self.theme.tint[1], self.theme.tint[2], tint_a],
-            params: [l.refraction * s, 22.0 * s, 0.55 + 0.45 * t, rim],
+            params: [if old { 0.0 } else { l.refraction * s }, 22.0 * s, 0.55 + 0.45 * t, rim],
             params2: [g.width as f32, g.height as f32, if l.show_borders { 1.0 } else { 0.0 }, if dark { 1.0 } else { 0.0 }],
             params3: [if dark { 0.38 } else { 0.18 }, 26.0 * s, 1.25, s],
-            quality: [if self.tier == Tier::Full { 1.0 } else { 0.0 }, light.map(|p| p.0).unwrap_or(0.0), light.map(|p| p.1).unwrap_or(0.0), if light.is_some() { 1.0 } else { 0.0 }],
+            quality: [if self.tier == Tier::Full && !old { 1.0 } else { 0.0 }, light.map(|p| p.0).unwrap_or(0.0), light.map(|p| p.1).unwrap_or(0.0), if light.is_some() { 1.0 } else { 0.0 }],
         }
     }
 
@@ -2600,6 +2711,14 @@ impl App {
         }
 
         let peek = self.peek.as_ref().and_then(|pk| {
+            self.results.iter().find(|r| r.key == pk.key).map(|r| view::PeekInfo {
+                result: r,
+                image: pk.image_key.as_ref().and_then(|k| self.icons.get(k)).and_then(|b| b.as_ref()),
+                meta: &pk.meta,
+                lines: &pk.lines,
+            })
+        });
+        let pane = self.pane.as_ref().and_then(|pk| {
             self.results.iter().find(|r| r.key == pk.key).map(|r| view::PeekInfo {
                 result: r,
                 image: pk.image_key.as_ref().and_then(|k| self.icons.get(k)).and_then(|b| b.as_ref()),
@@ -2639,6 +2758,7 @@ impl App {
                 None
             },
             peek,
+            pane,
         };
         unsafe {
             g.d2d.BeginDraw();
@@ -2731,7 +2851,7 @@ impl App {
         if let Some(tex) = live.latest() {
             let (ox, oy) = live.origin;
             g.copy_backdrop_from(&tex, (self.win.left - ox).max(0) as u32, (self.win.top - oy).max(0) as u32);
-            g.blur_backdrop(self.look.blur / 14.0);
+            g.blur_backdrop(self.blur_spread());
             self.render();
         }
     }
@@ -3813,6 +3933,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 T_LIVE => {
                     let _ = KillTimer(Some(hwnd), T_LIVE);
                     a.start_live();
+                }
+                T_PANE => {
+                    let _ = KillTimer(Some(hwnd), T_PANE);
+                    a.update_pane();
                 }
                 T_CARET => {
                     a.caret_on = !a.caret_on;

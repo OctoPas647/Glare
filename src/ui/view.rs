@@ -265,6 +265,11 @@ pub enum Line {
 
 pub fn lines(results: &[SearchResult]) -> Vec<Line> {
     let mut out = Vec::with_capacity(results.len() + 8);
+    if m().layout == 2 {
+        // Classic: the category names sit in a column on the left, not on lines of their own
+        out.extend((0..results.len()).map(Line::Row));
+        return out;
+    }
     let mut last: Option<Category> = None;
     for (i, r) in results.iter().enumerate() {
         if last != Some(r.category) {
@@ -451,6 +456,19 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// A gradient fill (Tiger's Aqua gloss, colour strips). `vertical`: top → bottom.
+    pub fn fill_gradient(&self, r: D2D_RECT_F, radius: f32, stops: &[(f32, D2D1_COLOR_F)], vertical: bool) {
+        unsafe {
+            let st: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(pos, c)| D2D1_GRADIENT_STOP { position: *pos, color: *c }).collect();
+            let rt: &ID2D1RenderTarget = self.ctx;
+            let Ok(coll) = rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let end = if vertical { windows_numerics::Vector2 { X: r.left, Y: r.bottom } } else { windows_numerics::Vector2 { X: r.right, Y: r.top } };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: windows_numerics::Vector2 { X: r.left, Y: r.top }, endPoint: end };
+            let Ok(b) = rt.CreateLinearGradientBrush(&props, None, &coll) else { return };
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &b);
+        }
+    }
+
     pub fn clip(&self, r: D2D_RECT_F) {
         unsafe { self.ctx.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
     }
@@ -518,6 +536,8 @@ pub struct Frame<'a> {
     pub stream: Option<StreamInfo<'a>>,
     /// big preview card
     pub peek: Option<PeekInfo<'a>>,
+    /// List + preview layout: what the right-hand pane shows (the selected result)
+    pub pane: Option<PeekInfo<'a>>,
 }
 
 pub struct StreamInfo<'a> {
@@ -559,6 +579,19 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
 
     // ---------- bar ----------
     let bar = bar_rect();
+    let mm = m();
+    if mm.era == 5 {
+        // Tiger: glossy blue Aqua band with a white search field in it
+        let r = mm.bar_radius;
+        p.fill_gradient(
+            bar,
+            r,
+            &[(0.0, rgba(0.62, 0.79, 0.97, 1.0)), (0.48, rgba(0.36, 0.60, 0.92, 1.0)), (0.52, rgba(0.20, 0.47, 0.86, 1.0)), (1.0, rgba(0.38, 0.66, 0.96, 1.0))],
+            true,
+        );
+        let ta = text_area();
+        p.fill_round(D2D_RECT_F { left: ta.left - 8.0, top: bar.top + 5.0, right: ta.right, bottom: bar.bottom - 5.0 }, (mm.bar_h - 10.0) / 2.0, rgba(1.0, 1.0, 1.0, 0.97));
+    }
     p.glyph('\u{E721}', &p.fonts.icon, D2D_RECT_F { left: bar.left + 12.0, top: bar.top, right: bar.left + 46.0, bottom: bar.bottom }, th.text2);
 
     let ta = text_area();
@@ -634,6 +667,18 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
         p.clip(D2D_RECT_F { left: panel.left, top: panel.top, right: panel.right, bottom: panel.bottom });
         draw_peek(p, f, pk, panel, ca);
         p.unclip();
+    } else if m().layout == 1 {
+        // List + preview (Yosemite → Sequoia): the List on the left, the selection on the right
+        let split = panel.left + (panel.right - panel.left) * m().split;
+        draw_list(p, f, D2D_RECT_F { right: split, ..panel }, &mut hit);
+        let bottom = if f.status.is_empty() { panel.bottom } else { panel.bottom - m().footer_h };
+        p.fill(D2D_RECT_F { left: split, top: panel.top + 10.0, right: split + 1.0, bottom: bottom - 10.0 }, th.line);
+        if let Some(pk) = &f.pane {
+            let pr = D2D_RECT_F { left: split + 1.0, top: panel.top, right: panel.right, bottom };
+            p.clip(pr);
+            draw_pane(p, f, pk, pr, ca);
+            p.unclip();
+        }
     } else {
         draw_list(p, f, panel, &mut hit);
     }
@@ -724,6 +769,13 @@ fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
     let list = D2D_RECT_F { left: panel.left + 8.0, top: panel.top + 2.0, right: panel.right - 8.0, bottom: bottom - 2.0 };
     p.clip(list);
     let top = list_top() - f.scroll;
+    // Classic: a column of category names on the left; rows start right of it
+    let classic = m().layout == 2;
+    let col = if classic { ((list.right - list.left) * 0.26).clamp(80.0, 130.0) } else { 0.0 };
+    let list = D2D_RECT_F { left: list.left + col, ..list };
+    if classic {
+        p.fill(D2D_RECT_F { left: list.left - 4.0, top: list.top, right: list.left - 3.0, bottom: list.bottom }, th.line);
+    }
 
     // gliding selection highlight
     if !f.results.is_empty() && f.sel_h > 1.0 {
@@ -732,8 +784,21 @@ fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
     }
 
     let mut y = top;
+    let mut last_cat: Option<Category> = None;
     for l in f.lines {
         let h = line_height(l, f.results);
+        if classic {
+            if let Line::Row(i) = l {
+                let c = f.results[*i].category;
+                if last_cat != Some(c) {
+                    last_cat = Some(c);
+                    if y + h >= list.top - 12.0 && y <= list.bottom + 12.0 {
+                        let a = f.row_anim.get(*i).copied().unwrap_or(1.0) * ca;
+                        p.text(c.header(), &p.fonts.sub_right, D2D_RECT_F { left: list.left - col, top: y, right: list.left - 10.0, bottom: y + h }, fade(th.text3, a));
+                    }
+                }
+            }
+        }
         if y + h >= list.top - 12.0 && y <= list.bottom + 12.0 {
             match l {
                 Line::Header(c) => {
@@ -862,6 +927,69 @@ fn draw_peek(p: &Painter, f: &Frame, pk: &PeekInfo, panel: D2D_RECT_F, alpha: f3
         y += 16.0;
     }
     p.text("Shift+Space or Esc closes", &p.fonts.sub, D2D_RECT_F { left: x, top: inner.bottom - 14.0, right: inner.right, bottom: inner.bottom + 4.0 }, fade(th.text3, alpha));
+}
+
+/// The right-hand preview pane (List + preview layout): picture on top, then name, details and
+/// the first lines of a text file / a folder's contents — like Spotlight from Yosemite to Sequoia.
+fn draw_pane(p: &Painter, f: &Frame, pk: &PeekInfo, r: D2D_RECT_F, alpha: f32) {
+    let th = p.theme;
+    let res = pk.result;
+    let inner = D2D_RECT_F { left: r.left + 20.0, top: r.top + 18.0, right: r.right - 18.0, bottom: r.bottom - 12.0 };
+    let w = inner.right - inner.left;
+    if let Preview::Answer { big, small } = &res.preview {
+        p.text(big, &p.fonts.p_title, D2D_RECT_F { left: inner.left, top: inner.top + 20.0, right: inner.right, bottom: inner.top + 60.0 }, fade(th.text, alpha));
+        p.text(small, &p.fonts.p_body, D2D_RECT_F { left: inner.left, top: inner.top + 64.0, right: inner.right, bottom: inner.top + 90.0 }, fade(th.text2, alpha));
+        return;
+    }
+    let side = (w * 0.5).min((inner.bottom - inner.top) * 0.42).max(32.0);
+    let cx = (inner.left + inner.right) / 2.0;
+    let img = D2D_RECT_F { left: cx - side / 2.0, top: inner.top, right: cx + side / 2.0, bottom: inner.top + side };
+    if let Some(b) = pk.image {
+        let size = unsafe { b.GetPixelSize() };
+        let (bw, bh) = (size.width as f32 / p.scale, size.height as f32 / p.scale);
+        let s = (side / bw).min(side / bh).min(1.0);
+        let (iw, ih) = (bw * s, bh * s);
+        p.bitmap(b, D2D_RECT_F { left: cx - iw / 2.0, top: img.top + (side - ih) / 2.0, right: cx + iw / 2.0, bottom: img.top + (side + ih) / 2.0 }, alpha);
+    } else {
+        match &res.icon {
+            Icon::Glyph(g) => p.glyph(*g, &p.fonts.icon_big, img, fade(th.text2, alpha)),
+            _ => draw_icon(p, &res.icon, D2D_RECT_F { left: cx - 32.0, top: img.top + side / 2.0 - 32.0, right: cx + 32.0, bottom: img.top + side / 2.0 + 32.0 }, f.icons, fade(th.text2, alpha), alpha),
+        }
+    }
+    let mut y = img.bottom + 12.0;
+    if let Some(l) = p.layout(&res.title, &p.fonts.p_title, w, 56.0) {
+        unsafe {
+            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        let mut mt = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut mt);
+        }
+        p.draw_layout(&l, inner.left, y, fade(th.text, alpha));
+        y += mt.height.min(56.0) + 4.0;
+    }
+    let meta = if pk.meta.is_empty() { kind_label(res) } else { pk.meta.to_string() };
+    if let Some(l) = p.layout(&meta, &p.fonts.sub, w, 80.0) {
+        unsafe {
+            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        let mut mt = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut mt);
+        }
+        p.draw_layout(&l, inner.left, y, fade(th.text2, alpha));
+        y += mt.height + 12.0;
+    }
+    if !pk.lines.is_empty() {
+        p.fill(D2D_RECT_F { left: inner.left, top: y - 6.0, right: inner.right, bottom: y - 5.0 }, th.line);
+    }
+    for line in pk.lines {
+        if y > inner.bottom - 14.0 {
+            break;
+        }
+        p.text(line, &p.fonts.p_mono, D2D_RECT_F { left: inner.left, top: y, right: inner.right, bottom: y + 16.0 }, fade(th.text2, alpha));
+        y += 16.0;
+    }
 }
 
 fn caret_x(l: &IDWriteTextLayout, pos: u32) -> f32 {

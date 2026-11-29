@@ -182,6 +182,20 @@ pub struct Looks {
     pub snap: bool,
     /// default height on the monitor: share of the work area above the bar
     pub top: f32,
+    // ---- layout & era (Version D2) ----
+    /// "list" (single column) | "pane" (list + preview pane on the right) | "classic" (dropdown
+    /// from the top-right corner, category names in a left column)
+    pub layout: String,
+    /// space between the bar and the List
+    pub gap: f32,
+    /// pane layout: the List's share of the width (the preview takes the rest)
+    pub pane_split: f32,
+    /// which macOS Spotlight this look copies: "" | "tahoe" | "bigsur" | "yosemite" | "leopard" | "tiger"
+    pub era: String,
+    /// that version's frosting / translucency instead of Liquid Glass refraction
+    pub era_glass: bool,
+    /// that version's animations instead of Glare's springs
+    pub era_motion: bool,
 }
 
 impl Default for Looks {
@@ -219,6 +233,12 @@ impl Default for Looks {
             draggable: true,
             snap: true,
             top: 0.20,
+            layout: "list".into(),
+            gap: 8.0,
+            pane_split: 0.42,
+            era: String::new(),
+            era_glass: true,
+            era_motion: true,
         }
     }
 }
@@ -243,6 +263,12 @@ pub struct Metrics {
     pub sel_radius: f32,
     pub bar_text: f32,
     pub list_text: f32,
+    /// 0 list, 1 list + preview pane, 2 classic
+    pub layout: u8,
+    /// 0 none, 1 Tahoe, 2 Big Sur, 3 Yosemite, 4 Leopard, 5 Tiger
+    pub era: u8,
+    /// pane layout: the List's share of the width
+    pub split: f32,
 }
 
 impl Default for Metrics {
@@ -262,22 +288,22 @@ impl Looks {
     }
 
     pub fn metrics(&self) -> Metrics {
-        let bar_h = self.bar_height.clamp(36.0, 96.0);
+        let bar_h = self.bar_height.clamp(24.0, 96.0);
         let list_text = self.list_text.clamp(10.0, 24.0);
         let icon = self.icon_size.clamp(16.0, 64.0).round();
-        let row_h = self.row_h().clamp(28.0, 96.0).max(icon + 8.0).max(list_text * 2.0).round();
+        let row_h = self.row_h().clamp(16.0, 96.0).max(icon + 4.0).max(list_text * 1.5).round();
         let panel_radius = self.panel_radius.clamp(0.0, 48.0);
         Metrics {
             margin: 36.0,
             width: self.width.clamp(360.0, 1600.0).round(),
             bar_h,
-            gap: 8.0,
+            gap: self.gap.clamp(0.0, 40.0),
             list_h: self.list_height.clamp(120.0, 900.0).round(),
             row_h,
             answer_h: row_h + 16.0,
             header_h: (26.0 * list_text / 15.0).round(),
             icon,
-            chip: (bar_h * 0.57).clamp(24.0, 44.0).round(),
+            chip: (bar_h * 0.57).clamp(18.0, 44.0).round(),
             pad: 6.0,
             footer_h: 26.0,
             bar_radius: self.bar_radius.clamp(0.0, bar_h / 2.0),
@@ -285,7 +311,56 @@ impl Looks {
             sel_radius: (panel_radius * 0.42).clamp(2.0, 16.0),
             bar_text: self.bar_text.clamp(12.0, 40.0),
             list_text,
+            layout: match self.layout.as_str() {
+                "pane" => 1,
+                "classic" => 2,
+                _ => 0,
+            },
+            era: match self.era.as_str() {
+                "tahoe" => 1,
+                "bigsur" => 2,
+                "yosemite" => 3,
+                "leopard" => 4,
+                "tiger" => 5,
+                _ => 0,
+            },
+            split: self.pane_split.clamp(0.3, 0.7),
         }
+    }
+
+    /// The era whose glass applies ("" when Era glass is off or the look has no era).
+    pub fn glass_era(&self) -> &str {
+        if self.era_glass {
+            self.era.as_str()
+        } else {
+            ""
+        }
+    }
+
+    /// The animations actually used: the look's, adjusted to its era when Era motion is on
+    /// (decision 109). Classic: the List just drops down, nothing springs. Yosemite → Sequoia:
+    /// quick fades, no bounce, rows don't slide in.
+    pub fn motion(&self) -> Animations {
+        let mut a = self.anim.clone();
+        if !self.era_motion {
+            return a;
+        }
+        match self.era.as_str() {
+            "leopard" | "tiger" => {
+                for x in [&mut a.pop_in, &mut a.close, &mut a.list_grow, &mut a.rows, &mut a.selection] {
+                    x.on = false;
+                }
+                a.bounce = 0.0;
+            }
+            "bigsur" | "yosemite" => {
+                a.bounce = 0.0;
+                a.rows.on = false;
+                a.pop_in.speed *= 1.4;
+                a.close.speed *= 1.3;
+            }
+            _ => {}
+        }
+        a
     }
 
     /// The tier this look asks for: None = Glare measures the PC (auto).
@@ -344,11 +419,117 @@ pub fn choose<'a>(profiles: &'a [Profile], active: &str, rules: &Rules, dark: bo
         .or_else(|| profiles.first())
 }
 
-/// Built-in looks to load into a profile. (Version D2 adds the older macOS Spotlights.)
+/// Built-in looks to load into a profile: Glare's own, the older macOS Spotlights (Version D2,
+/// decisions 104–110) and a few styles. Fonts are the closest ones Windows has (decision 107).
 pub fn presets() -> Vec<(&'static str, &'static str, Looks)> {
     let d = Looks::default();
     vec![
         ("macOS 27", "Glare's own look: today's Spotlight", d.clone()),
+        (
+            "Tahoe 26",
+            "The first Liquid Glass Spotlight: clearer, buttons always shown",
+            Looks { era: "tahoe".into(), buttons: "always".into(), frost: 0.08, blur: 12.0, refraction: 34.0, rim_light: 0.85, bar_height: 60.0, bar_radius: 30.0, ..d.clone() },
+        ),
+        (
+            "Big Sur → Sequoia",
+            "Rounded window, list with a preview on the right",
+            Looks {
+                era: "bigsur".into(),
+                layout: "pane".into(),
+                width: 760.0,
+                bar_height: 52.0,
+                bar_radius: 12.0,
+                panel_radius: 12.0,
+                gap: 2.0,
+                list_height: 420.0,
+                bar_text: 22.0,
+                list_text: 14.0,
+                icon_size: 24.0,
+                density: "custom".into(),
+                row_height: 32.0,
+                frost: 0.45,
+                blur: 30.0,
+                rim_light: 0.6,
+                buttons: "never".into(),
+                ..d.clone()
+            },
+        ),
+        (
+            "Yosemite → Mojave",
+            "Flat frosted vibrancy, list with a preview on the right",
+            Looks {
+                era: "yosemite".into(),
+                layout: "pane".into(),
+                width: 680.0,
+                bar_height: 48.0,
+                bar_radius: 6.0,
+                panel_radius: 6.0,
+                gap: 1.0,
+                list_height: 400.0,
+                bar_text: 21.0,
+                list_text: 13.5,
+                icon_size: 20.0,
+                density: "custom".into(),
+                row_height: 26.0,
+                frost: 0.55,
+                blur: 34.0,
+                rim_light: 0.4,
+                buttons: "never".into(),
+                ..d.clone()
+            },
+        ),
+        (
+            "Classic Leopard → Mavericks",
+            "Drops from the top-right corner, translucent white",
+            Looks {
+                era: "leopard".into(),
+                layout: "classic".into(),
+                width: 470.0,
+                bar_height: 34.0,
+                bar_radius: 5.0,
+                panel_radius: 6.0,
+                gap: 1.0,
+                list_height: 560.0,
+                font: "Lucida Sans Unicode".into(),
+                bar_text: 13.5,
+                list_text: 12.5,
+                icon_size: 16.0,
+                density: "custom".into(),
+                row_height: 20.0,
+                frost: 0.85,
+                blur: 6.0,
+                rim_light: 0.2,
+                appearance: "light".into(),
+                buttons: "never".into(),
+                ..d.clone()
+            },
+        ),
+        (
+            "Classic Tiger",
+            "10.4: glossy blue Aqua, drops from the top-right corner",
+            Looks {
+                era: "tiger".into(),
+                layout: "classic".into(),
+                width: 470.0,
+                bar_height: 34.0,
+                bar_radius: 4.0,
+                panel_radius: 4.0,
+                gap: 0.0,
+                list_height: 560.0,
+                font: "Lucida Sans Unicode".into(),
+                bar_text: 13.5,
+                list_text: 12.5,
+                icon_size: 16.0,
+                density: "custom".into(),
+                row_height: 20.0,
+                frost: 1.0,
+                blur: 0.0,
+                rim_light: 0.0,
+                appearance: "light".into(),
+                buttons: "never".into(),
+                ..d.clone()
+            },
+        ),
         (
             "Clear",
             "Ultra-clear glass with a thin border",
@@ -397,7 +578,7 @@ mod tests {
         assert_eq!(m.width, 360.0);
         assert_eq!(m.bar_h, 96.0);
         assert_eq!(m.bar_radius, 48.0);
-        assert!(m.row_h >= m.icon + 8.0);
+        assert!(m.row_h >= m.icon + 4.0);
     }
 
     #[test]
@@ -407,6 +588,26 @@ mod tests {
         let b = Animations { bounce: 1.0, ..Animations::default() };
         let (_, d) = b.spring(&b.pop_in, 0.36, 0.68);
         assert!(d < 0.68);
+    }
+
+    #[test]
+    fn eras() {
+        let ps = presets();
+        let classic = &ps.iter().find(|p| p.0 == "Classic Tiger").unwrap().2;
+        assert_eq!((classic.metrics().layout, classic.metrics().era), (2, 5));
+        let m = classic.motion();
+        assert!(!m.pop_in.on && !m.selection.on && m.bounce == 0.0);
+        let off = Looks { era_motion: false, ..classic.clone() };
+        assert!(off.motion().pop_in.on);
+        assert_eq!(Looks { era_glass: false, ..classic.clone() }.glass_era(), "");
+        let bs = &ps.iter().find(|p| p.0 == "Big Sur → Sequoia").unwrap().2;
+        assert_eq!(bs.metrics().layout, 1);
+        assert!(bs.motion().pop_in.on && !bs.motion().rows.on);
+        // every preset's sizes are within the clamps
+        for (_, _, l) in &ps {
+            let m = l.metrics();
+            assert!(m.row_h >= m.icon + 4.0 && m.bar_radius <= m.bar_h / 2.0);
+        }
     }
 
     #[test]

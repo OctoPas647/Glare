@@ -100,8 +100,14 @@ refraction, frost, rim light, borders, light/dark, AMOLED black), accent and glo
 (Automatic / Full / Balanced / Lite), animations (global speed + bounciness, each animation on/off with its
 own speed), the mouse (category buttons always / on hover / never, row highlight, hover selects, light follows
 the cursor) and position (which monitor, draggable with snapping, remembered per monitor — double-click an
-empty edge of the bar to reset). Save looks as **profiles**, load **presets** (macOS 27, Clear, Frosted, AMOLED,
-Compact, Big), and let profiles switch by themselves in light/dark mode, on battery or per monitor.
+empty edge of the bar to reset). Save looks as **profiles**, load **presets**, and let profiles switch by themselves in light/dark mode, on
+battery or per monitor.
+
+Presets include the older macOS Spotlights, each with its own layout: **Tahoe 26**, **Big Sur → Sequoia** and
+**Yosemite → Mojave** (a list with a preview pane on the right), **Classic Leopard → Mavericks** and **Classic
+Tiger** (a dropdown from the top-right corner, category names on the left). **Era glass** and **Era motion** make
+them look and move like that macOS — turn either off to keep Glare's liquid glass or springs. Plus Clear,
+Frosted, AMOLED, Compact and Big.
 
 Everything is also in `%APPDATA%\Glare\settings.json` (tray → Settings file).
 

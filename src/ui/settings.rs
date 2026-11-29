@@ -341,10 +341,10 @@ impl App {
         let sys = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
         vec![
             SearchResult::new("preview:calc", "4", Category::Answer).sub("2 × 2").icon(Icon::Glyph('\u{E8EF}')),
-            SearchResult::new("preview:notepad", "Notepad", Category::TopHit).sub("Application").icon(Icon::Shell(format!("{sys}\\System32\\notepad.exe"))),
+            SearchResult::new("preview:notepad", "Notepad", Category::TopHit).sub("Application").icon(Icon::Shell(format!("{sys}\\System32\\notepad.exe"))).preview(Preview::App { exe: Some(format!("{sys}\\System32\\notepad.exe")) }),
             SearchResult::new("preview:explorer", "File Explorer", Category::Applications).sub("Application").icon(Icon::Shell(format!("{sys}\\explorer.exe"))),
             SearchResult::new("preview:display", "Display", Category::Settings).sub("System").icon(Icon::Glyph('\u{E7F4}')),
-            SearchResult::new("preview:folder", "Windows", Category::Folders).sub(sys.clone()).icon(Icon::Shell(sys)),
+            SearchResult::new("preview:folder", "Windows", Category::Folders).sub(sys.clone()).icon(Icon::Shell(sys.clone())).preview(Preview::Folder { path: sys }),
         ]
     }
 

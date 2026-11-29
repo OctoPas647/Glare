@@ -1,7 +1,7 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is on `main` (0.7 =
-Version D1, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.8 =
+Version D2, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -207,6 +207,22 @@ changes (`tier_for`, from the one-time `measure_pc`), and if the bar is visible 
 (`resize_visible`), regrabs the backdrop (`regrab_backdrop`) and redraws. `anim_on(anim)` = Windows
 animations on && the look's master switch && that animation. Tiers: **Full / Balanced / Lite**
 (Balanced = live glass + cheaper blur + 1 tap).
+`self.anim` = `look.motion()`: the look's animations adjusted by **Era motion**; every animation
+check/duration reads `self.anim`, never `look.anim` directly.
+
+### Layouts and eras (Version D2)
+`Metrics.layout` 0 = one column, 1 = List + preview, 2 = Classic; `Metrics.era` 0 none, 1 Tahoe,
+2 Big Sur, 3 Yosemite, 4 Leopard, 5 Tiger; `Metrics.split` = the List's share in layout 1.
+- **List + preview**: `view::draw` splits the panel at `split`, `draw_list` on the left, divider,
+  `draw_pane` on the right from `Frame.pane`. `App.pane` (a `Peek`) is filled by `update_pane`
+  (same `build_peek` as Peek), scheduled by `retarget` → `schedule_pane` → `T_PANE` (60 ms debounce);
+  big pictures are capped at ~24 while open. With results the panel is at least 300 px tall.
+- **Classic**: `view::lines` adds no header lines; `draw_list` draws each category name once in a
+  left column (`sub_right`, right-aligned) and the rows right of it. `bar_position` anchors it to the
+  top-right corner; dragged spots use `position_key` = `<monitor>|top-right`.
+- **Tiger**: `view::draw` paints the glossy Aqua band (`Painter::fill_gradient`) and a white field.
+- **Era glass** (`look.glass_era()`): `glass_consts` drops refraction and the chromatic taps for the
+  pre-Tahoe eras and scales the rim; Leopard/Tiger raise the tint; `blur_spread()` is 0 for Tiger.
 
 ### Animations — `src/ui/anim.rs` + springs in `App`
 `Spring { response, damping }`, sub-stepped at 240 Hz so it's frame-rate independent.
@@ -360,6 +376,7 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 | a new setting | `prefs.rs` (one `Item`), the field in `looks.rs` (look) or `config.rs` (behaviour), use it where it applies |
 | window size, row height, bar height, paddings | `looks::Looks::metrics` (clamps + derived sizes), read via `view::m()` |
 | presets / profile rules | `looks::presets`, `looks::choose` |
+| a layout or an era's look | `view::draw` / `draw_list` / `draw_pane`, `App::glass_consts`, `Looks::motion` |
 | the settings window | `src/ui/settings.rs` (`paint`, `item`, `settings_click`, `settings_key`) |
 | corner radius, glass look numbers | `App::glass_consts` (app.rs ~1986), `shaders.hlsl` |
 | where the bar opens / which monitor | `App::show` (app.rs ~1464) |
@@ -379,6 +396,10 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ## Change log
 
 - 2026-11-29 — this file created from the code at `b1b8b60`. No code changed.
+- 2026-11-29 — **Version D2 (0.8)**: `Looks.layout/era/era_glass/era_motion/gap/pane_split`,
+  `Looks::motion()`, 5 era presets, `Metrics.layout/era/split`; view: preview pane, Classic column,
+  Tiger gloss, `Painter::fill_gradient`; app: `pane` + `T_PANE`, era glass in `glass_consts`,
+  `blur_spread`, Classic top-right anchor + `position_key`; ADR 0004 update.
 - 2026-11-29 — **Version D1 (0.7)**: `looks.rs` + `prefs.rs` (platform-free, tested), Config profiles
   + migration, dynamic metrics in `view.rs`, `apply_looks`, Balanced tier, per-animation springs,
   hover/drag/position options, light-follows-cursor in the shader, the settings window

@@ -105,7 +105,7 @@ Start here for code changes: **`docs/CODEMAP.md`** (what is where and how it wor
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
 
-### Round 3 (asked 2026-11-29) — settings + speed. Version C built (0.6), D1 built (0.7); D2 and E still to build (E still to grill).
+### Round 3 (asked 2026-11-29) — settings + speed. Version C built (0.6), D1 built (0.7), D2 built (0.8); E still to grill.
 
 Request, in the owner's words (shortened):
 - **Settings**, in two big groups.
@@ -185,8 +185,31 @@ Answers (grilling, 2026-11-29):
 | 102 | Settings read only at start (hidden folders, file results count, weather city, currency) say "after Glare restarts" |
 | 103 | Undo keeps the last 200 changes; a slider drag is one undo step; the file is saved 0.4 s after the last change and on close |
 
-Version D (settings window + Looks) and Version E (toggles + integrations) get their own grilling
-round before they are built.
+### Version D2 grilling (2026-11-29)
+
+| # | Decision | Source |
+|---|----------|--------|
+| 104 | **Correction of 79**: Big Sur→Sequoia gets the right-hand **preview pane** too (as the real one had); only Tahoe 26 and 27 use the single-column List | Q56 |
+| 105 | The preview pane works **like macOS**: big icon or image/document thumbnail, name, kind, size, dates, path; text files show their first lines; thumbnails load as you move (bounded cache, freed on close) — an exception to ADR 0004 for those looks only | Q57 |
+| 106 | Classic comes as **two presets**: **Classic Tiger** (10.4, glossy blue Aqua) and **Classic Leopard→Mavericks** (10.5–10.9, translucent white, grey category column); both drop from the screen's top-right corner with category names in a left column | Q58 |
+| 107 | Fonts: the **closest Windows fonts** — Lucida Sans Unicode for Lucida Grande, Arial for Helvetica Neue, Segoe UI Variable for San Francisco; nothing bundled | Q59 |
+| 108 | **Tahoe 26** preset: category buttons always shown, clearer glass with stronger refraction, slightly taller bar | Q60 |
+| 109 | Two new Looks settings, **Era glass** (that macOS version's frosting / translucency instead of Liquid Glass refraction) and **Era motion** (that version's animations instead of Glare's springs); both **on** when an older Mac preset is loaded | Q61, Q63, Q64 |
+| 110 | The selection highlight is **always your accent** (Windows accent unless you pick one), on every look | Q62 |
+
+### Decided while building Version D2 (by Claude, within the answers above)
+
+| # | Decision |
+|---|----------|
+| 111 | Three layouts in Looks → Text & layout: **One column**, **List + preview**, **Classic dropdown**; plus "List width with the preview" (42 % default) and "Space under the bar" (0 joins bar and List into one window) |
+| 112 | The pane follows the selection 60 ms after it settles (holding ↓ doesn't read every file); it keeps at most ~24 big pictures while open, all dropped when Glare closes; with results the List is at least 300 px tall so the preview fits |
+| 113 | Classic opens 6 px from the top-right corner of the work area; its dragged spot is remembered separately (`<monitor>|top-right`), so the centred looks keep theirs |
+| 114 | Classic shows each category's name once, right-aligned in a left column (26 % of the width), rows to its right with 16 px icons |
+| 115 | Tiger's glossy Aqua band and white search field are drawn by Glare (a gradient), no images bundled |
+| 116 | Era glass: Big Sur / Yosemite = no refraction, rim light ×0.35; Leopard = at least 78 % white tint, rim ×0.15; Tiger = solid (97 %), no blur, no rim. Era motion: Classic turns off pop-in, close, List grow, rows and selection glide; Yosemite → Sequoia = no bounce, no sliding rows, quicker fades |
+| 117 | Preset list: macOS 27, Tahoe 26, Big Sur → Sequoia, Yosemite → Mojave, Classic Leopard → Mavericks, Classic Tiger, Clear, Frosted, AMOLED, Compact, Big. An "Era" choice in Looks lets any look borrow an era's glass/motion |
+
+Version E (toggles + integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
 reset, accent + glow colour (HSV + swatches), blur, refraction, frost/tint, rim light, corner roundness,
@@ -194,6 +217,9 @@ dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outl
 
 ## Versions after the first three builds
 
+- **Version D2 (0.8)** — the older macOS Spotlights as full presets: Tahoe 26, Big Sur → Sequoia and Yosemite → Mojave
+  (list + preview pane), Classic Leopard → Mavericks and Classic Tiger (dropdown from the top-right corner), with
+  Era glass and Era motion settings.
 - **Version D1 (0.7)** — native glass settings window (sidebar + search, live changes, undo), the real bar as a
   top-left preview, every Looks setting (size, corners, font/text/icon/row size, glass, colours, smoothness with
   Balanced, per-animation speed, mouse behaviour, position + dragging), look profiles with presets and rules.

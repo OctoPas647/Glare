@@ -178,6 +178,8 @@ macro_rules! anim {
     };
 }
 
+const LAYOUT: &[(&str, &str)] = &[("list", "One column"), ("pane", "List + preview"), ("classic", "Classic dropdown")];
+const ERA: &[(&str, &str)] = &[("", "None"), ("tahoe", "Tahoe 26"), ("bigsur", "Big Sur → Sequoia"), ("yosemite", "Yosemite → Mojave"), ("leopard", "Leopard → Mavericks"), ("tiger", "Tiger")];
 const DENSITY: &[(&str, &str)] = &[("compact", "Compact"), ("normal", "Normal"), ("roomy", "Roomy"), ("custom", "Custom")];
 const APPEARANCE: &[(&str, &str)] = &[("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")];
 const SMOOTHNESS: &[(&str, &str)] = &[("auto", "Automatic"), ("full", "Full"), ("balanced", "Balanced"), ("lite", "Lite")];
@@ -198,8 +200,9 @@ fn build() -> Vec<Item> {
             kind: Kind::Profiles,
         },
         lslider!("width", "Size", "Width", "How wide the bar and the List are", "size wide px", width, 360.0, 1600.0, 4.0, "px"),
-        lslider!("bar_height", "Size", "Bar height", "How tall the bar is", "size tall px", bar_height, 36.0, 96.0, 1.0, "px"),
+        lslider!("bar_height", "Size", "Bar height", "How tall the bar is", "size tall px", bar_height, 24.0, 96.0, 1.0, "px"),
         lslider!("list_height", "Size", "List height", "The tallest the List grows before it scrolls", "size tall max results px", list_height, 120.0, 900.0, 4.0, "px"),
+        lslider!("gap", "Size", "Space under the bar", "Between the bar and the List; 0 joins them into one window", "gap space join", gap, 0.0, 40.0, 1.0, "px"),
         lslider!("bar_radius", "Corners", "Bar corners", "Half the bar's height or more makes it a pill", "round radius corner pill", bar_radius, 0.0, 48.0, 1.0, "px"),
         lslider!("panel_radius", "Corners", "List corners", "Roundness of the List under the bar", "round radius corner", panel_radius, 0.0, 48.0, 1.0, "px"),
         Item { id: "font", page: Page::Looks, section: "Text & layout", label: "Font", help: "Any font installed on this PC", keywords: "font typeface family", kind: Kind::Font },
@@ -207,7 +210,20 @@ fn build() -> Vec<Item> {
         lslider!("list_text", "Text & layout", "List text size", "Result names; the grey text scales with it", "font size text", list_text, 10.0, 24.0, 0.5, "px"),
         lslider!("icon_size", "Text & layout", "Icon size", "Always fetched pixel-exact", "icon size", icon_size, 16.0, 64.0, 1.0, "px"),
         lchoice!("density", "Text & layout", "Row height", "How much room each result gets", "density compact roomy row height", density, DENSITY),
-        lslider!("row_height", "Text & layout", "Custom row height", "Used when Row height is Custom", "row height px", row_height, 28.0, 96.0, 1.0, "px"),
+        lslider!("row_height", "Text & layout", "Custom row height", "Used when Row height is Custom", "row height px", row_height, 16.0, 96.0, 1.0, "px"),
+        lchoice!(
+            "layout",
+            "Text & layout",
+            "Layout",
+            "One column (today's Spotlight), a list with a preview pane on the right (Yosemite → Sequoia), or Classic: drops from the top-right corner with category names on the left",
+            "layout preview pane classic column dropdown",
+            layout,
+            LAYOUT
+        ),
+        lslider!("pane_split", "Text & layout", "List width with the preview", "The List's share of the width in the List + preview layout", "pane split preview width", pane_split, 0.3, 0.7, 0.01, "%"),
+        lchoice!("era", "Era", "macOS version", "Which Spotlight Era glass and Era motion copy (the presets set it)", "era macos version tiger leopard yosemite big sur tahoe", era, ERA),
+        ltoggle!("era_glass", "Era", "Era glass", "That version's frosting or translucency instead of Liquid Glass refraction", "era glass vibrancy aqua refraction", era_glass),
+        ltoggle!("era_motion", "Era", "Era motion", "That version's animations instead of Glare's springs (Classic drops down; Yosemite → Sequoia fades)", "era motion animation", era_motion),
         lslider!("blur", "Glass", "Blur", "How soft what's behind the glass looks", "glass blur frosty", blur, 0.0, 60.0, 1.0, "px"),
         lslider!("refraction", "Glass", "Refraction", "How strongly the edges bend what's behind", "glass bend lens refraction", refraction, 0.0, 60.0, 1.0, "px"),
         lslider!("frost", "Glass", "Frost / tint", "0 = ultra-clear, 100 % = fully tinted (how transparent it is)", "glass transparency transparent frost tint opacity", frost, 0.0, 1.0, 0.01, "%"),
