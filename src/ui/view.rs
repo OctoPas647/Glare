@@ -11,42 +11,52 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 // ---- layout (DIPs) ----
-pub const MARGIN: f32 = 36.0;
-pub const WIDTH: f32 = 720.0;
-pub const BAR_H: f32 = 56.0;
-pub const GAP: f32 = 8.0;
-pub const MAX_PANEL_H: f32 = 436.0;
-pub const ROW_H: f32 = 44.0;
-pub const ANSWER_H: f32 = 60.0;
-pub const HEADER_H: f32 = 26.0;
-pub const ICON: f32 = 32.0;
-pub const CHIP: f32 = 32.0;
-pub const PAD: f32 = 6.0;
-pub const FOOTER_H: f32 = 26.0;
+// Every size comes from the active look (`crate::looks::Metrics`, Version D). The UI thread sets
+// it with `set_metrics` whenever the look changes; defaults are Glare 0.6's sizes.
+pub use crate::looks::Metrics;
+
+thread_local! {
+    static M: std::cell::Cell<Metrics> = std::cell::Cell::new(Metrics::default());
+}
+
+/// The current sizes.
+pub fn m() -> Metrics {
+    M.with(|c| c.get())
+}
+
+pub fn set_metrics(x: Metrics) {
+    M.with(|c| c.set(x));
+}
+
+/// Where the typed text's line starts inside the bar (centred for any bar height / text size).
+pub fn text_top() -> f32 {
+    let m = m();
+    m.margin + ((m.bar_h - m.bar_text * 1.33) / 2.0).max(1.0)
+}
 
 pub fn window_size_dip() -> (f32, f32) {
-    (WIDTH + 2.0 * MARGIN, MARGIN + BAR_H + GAP + MAX_PANEL_H + MARGIN)
+    (m().width + 2.0 * m().margin, m().margin + m().bar_h + m().gap + m().list_h + m().margin)
 }
 
 pub fn bar_rect() -> D2D_RECT_F {
-    D2D_RECT_F { left: MARGIN, top: MARGIN, right: MARGIN + WIDTH, bottom: MARGIN + BAR_H }
+    D2D_RECT_F { left: m().margin, top: m().margin, right: m().margin + m().width, bottom: m().margin + m().bar_h }
 }
 
 pub fn panel_rect(h: f32) -> D2D_RECT_F {
-    let top = MARGIN + BAR_H + GAP;
-    D2D_RECT_F { left: MARGIN, top, right: MARGIN + WIDTH, bottom: top + h }
+    let top = m().margin + m().bar_h + m().gap;
+    D2D_RECT_F { left: m().margin, top, right: m().margin + m().width, bottom: top + h }
 }
 
 /// Where the list content starts (y of content 0).
 pub fn list_top() -> f32 {
-    panel_rect(0.0).top + PAD
+    panel_rect(0.0).top + m().pad
 }
 
 pub fn chip_rect(i: usize) -> D2D_RECT_F {
     let b = bar_rect();
-    let right = b.right - 12.0 - (3 - i) as f32 * (CHIP + 6.0);
-    let top = b.top + (BAR_H - CHIP) / 2.0;
-    D2D_RECT_F { left: right - CHIP, top, right, bottom: top + CHIP }
+    let right = b.right - 12.0 - (3 - i) as f32 * (m().chip + 6.0);
+    let top = b.top + (m().bar_h - m().chip) / 2.0;
+    D2D_RECT_F { left: right - m().chip, top, right, bottom: top + m().chip }
 }
 
 pub fn text_area() -> D2D_RECT_F {
@@ -77,6 +87,26 @@ fn fade(mut c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
 }
 
 impl Theme {
+    /// The theme for a look: its appearance, accent (or Windows' `win_accent`), glow and AMOLED.
+    pub fn for_looks(l: &crate::looks::Looks, windows_dark: bool, win_accent: (f32, f32, f32)) -> Theme {
+        let dark = l.pure_black
+            || match l.appearance.as_str() {
+                "dark" => true,
+                "light" => false,
+                _ => windows_dark,
+            };
+        let accent = l.accent.map(|h| h.rgb()).unwrap_or(win_accent);
+        let mut t = Theme::new(dark, accent);
+        if let Some(g) = l.glow {
+            let (r, gg, b) = g.rgb();
+            t.tint = [r, gg, b];
+        }
+        if l.pure_black {
+            t.tint = [0.0, 0.0, 0.0];
+        }
+        t
+    }
+
     pub fn new(dark: bool, accent: (f32, f32, f32)) -> Theme {
         if dark {
             Theme {
@@ -120,7 +150,37 @@ pub struct Fonts {
     pub chip: IDWriteTextFormat,
 }
 
-fn font_exists(dw: &IDWriteFactory, name: &str) -> bool {
+/// Every font family installed (for the settings window's font picker), sorted.
+pub fn font_families(dw: &IDWriteFactory) -> Vec<String> {
+    let mut v = Vec::new();
+    unsafe {
+        let mut coll = None;
+        if dw.GetSystemFontCollection(&mut coll, false).is_err() {
+            return v;
+        }
+        let Some(coll) = coll else { return v };
+        for i in 0..coll.GetFontFamilyCount() {
+            let Ok(fam) = coll.GetFontFamily(i) else { continue };
+            let Ok(names) = fam.GetFamilyNames() else { continue };
+            let mut idx = 0u32;
+            let mut exists = windows::core::BOOL(0);
+            let _ = names.FindLocaleName(&HSTRING::from("en-us"), &mut idx, &mut exists);
+            if !exists.as_bool() {
+                idx = 0;
+            }
+            let len = names.GetStringLength(idx).unwrap_or(0);
+            let mut buf = vec![0u16; len as usize + 1];
+            if names.GetString(idx, &mut buf).is_ok() {
+                v.push(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+        }
+    }
+    v.sort_by_key(|s| s.to_lowercase());
+    v.dedup();
+    v
+}
+
+pub fn font_exists(dw: &IDWriteFactory, name: &str) -> bool {
     unsafe {
         let mut coll = None;
         if dw.GetSystemFontCollection(&mut coll, false).is_err() {
@@ -133,7 +193,7 @@ fn font_exists(dw: &IDWriteFactory, name: &str) -> bool {
     }
 }
 
-fn fmt(dw: &IDWriteFactory, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT, ellipsis: bool, wrap: bool) -> IDWriteTextFormat {
+pub fn fmt(dw: &IDWriteFactory, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT, ellipsis: bool, wrap: bool) -> IDWriteTextFormat {
     unsafe {
         let f = dw
             .CreateTextFormat(&HSTRING::from(family), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &HSTRING::from("en-us"))
@@ -151,17 +211,24 @@ fn fmt(dw: &IDWriteFactory, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT,
 }
 
 impl Fonts {
-    pub fn new(dw: &IDWriteFactory) -> Fonts {
-        let ui = if font_exists(dw, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
-        let display = if font_exists(dw, "Segoe UI Variable Display") { "Segoe UI Variable Display" } else { "Segoe UI" };
+    /// Text formats for the current sizes (`m()`) and font family (empty = Segoe UI Variable).
+    pub fn new(dw: &IDWriteFactory, family: &str) -> Fonts {
+        Fonts::with_metrics(dw, family, m())
+    }
+
+    pub fn with_metrics(dw: &IDWriteFactory, family: &str, mm: Metrics) -> Fonts {
+        let (bt, lt, k) = (mm.bar_text, mm.list_text, mm.list_text / 15.0);
+        let custom = !family.is_empty() && font_exists(dw, family);
+        let ui = if custom { family } else if font_exists(dw, "Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
+        let display = if custom { family } else if font_exists(dw, "Segoe UI Variable Display") { "Segoe UI Variable Display" } else { "Segoe UI" };
         let mono = if font_exists(dw, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" };
         let icons = if font_exists(dw, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
-        let chip = fmt(dw, icons, 15.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
-        let icon = fmt(dw, icons, 19.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+        let chip = fmt(dw, icons, (mm.chip * 0.47).round(), DWRITE_FONT_WEIGHT_NORMAL, false, false);
+        let icon = fmt(dw, icons, (mm.icon * 0.594).round(), DWRITE_FONT_WEIGHT_NORMAL, false, false);
         let icon_big = fmt(dw, icons, 64.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
-        let sub_right = fmt(dw, ui, 12.5, DWRITE_FONT_WEIGHT_NORMAL, true, false);
-        let title = fmt(dw, ui, 15.0, DWRITE_FONT_WEIGHT_NORMAL, true, false);
-        let answer = fmt(dw, display, 23.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false);
+        let sub_right = fmt(dw, ui, 12.5 * k, DWRITE_FONT_WEIGHT_NORMAL, true, false);
+        let title = fmt(dw, ui, lt, DWRITE_FONT_WEIGHT_NORMAL, true, false);
+        let answer = fmt(dw, display, 23.0 * k, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false);
         unsafe {
             for f in [&chip, &icon, &icon_big] {
                 let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -173,14 +240,14 @@ impl Fonts {
             }
         }
         Fonts {
-            query: fmt(dw, display, 22.0, DWRITE_FONT_WEIGHT_NORMAL, false, false),
+            query: fmt(dw, display, bt, DWRITE_FONT_WEIGHT_NORMAL, false, false),
             title,
             sub_right,
-            sub: fmt(dw, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, true, false),
-            header: fmt(dw, ui, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false),
+            sub: fmt(dw, ui, 12.0 * k, DWRITE_FONT_WEIGHT_NORMAL, true, false),
+            header: fmt(dw, ui, 11.5 * k, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false),
             answer,
-            p_title: fmt(dw, display, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, true),
-            p_body: fmt(dw, ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL, false, true),
+            p_title: fmt(dw, display, 20.0 * k, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, true),
+            p_body: fmt(dw, ui, 13.0 * k, DWRITE_FONT_WEIGHT_NORMAL, false, true),
             p_mono: fmt(dw, mono, 11.5, DWRITE_FONT_WEIGHT_NORMAL, false, false),
             icon,
             icon_big,
@@ -214,9 +281,9 @@ pub fn lines(results: &[SearchResult]) -> Vec<Line> {
 
 pub fn line_height(l: &Line, results: &[SearchResult]) -> f32 {
     match l {
-        Line::Header(_) => HEADER_H,
-        Line::Row(i) if results.get(*i).map(|r| r.category == Category::Answer).unwrap_or(false) => ANSWER_H,
-        Line::Row(_) => ROW_H,
+        Line::Header(_) => m().header_h,
+        Line::Row(i) if results.get(*i).map(|r| r.category == Category::Answer).unwrap_or(false) => m().answer_h,
+        Line::Row(_) => m().row_h,
     }
 }
 
@@ -244,7 +311,7 @@ pub fn panel_height_for(lines: &[Line], results: &[SearchResult], footer: bool) 
     if lines.is_empty() {
         return 0.0;
     }
-    (content_height(lines, results) + 2.0 * PAD + if footer { FOOTER_H } else { 0.0 }).min(MAX_PANEL_H)
+    (content_height(lines, results) + 2.0 * m().pad + if footer { m().footer_h } else { 0.0 }).min(m().list_h)
 }
 
 /// What a result is, for the selection echo: "Application", "Folder", "Settings", ...
@@ -433,6 +500,8 @@ pub struct Frame<'a> {
     pub sel_y: f32,
     pub sel_h: f32,
     pub hover: Option<usize>,
+    /// Looks → Mouse: lighter fill under the mouse
+    pub row_hover: bool,
     pub scroll: f32,
     pub panel_h: f32,
     pub text_scroll: f32,
@@ -497,17 +566,19 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
     // filter token (like macOS' scoped search)
     if let Some((_, g, name)) = CHIPS.iter().find(|c| c.0 == f.filter) {
         let w = p.width_of(name, &p.fonts.sub) + 34.0;
-        let r = D2D_RECT_F { left: x0, top: bar.top + 14.0, right: x0 + w, bottom: bar.bottom - 14.0 };
-        p.fill_round(r, 14.0, th.accent);
+        let th_ = (m().bar_h - 28.0).clamp(20.0, 28.0) / 2.0;
+        let cy = (bar.top + bar.bottom) / 2.0;
+        let r = D2D_RECT_F { left: x0, top: cy - th_, right: x0 + w, bottom: cy + th_ };
+        p.fill_round(r, th_, th.accent);
         p.glyph(*g, &p.fonts.chip, D2D_RECT_F { left: r.left + 4.0, top: r.top, right: r.left + 26.0, bottom: r.bottom }, rgba(1.0, 1.0, 1.0, 0.95));
-        p.text(name, &p.fonts.sub, D2D_RECT_F { left: r.left + 26.0, top: r.top + 6.0, right: r.right, bottom: r.bottom }, rgba(1.0, 1.0, 1.0, 0.95));
+        p.text(name, &p.fonts.sub, D2D_RECT_F { left: r.left + 26.0, top: cy - 8.0, right: r.right, bottom: r.bottom }, rgba(1.0, 1.0, 1.0, 0.95));
         x0 = r.right + 10.0;
     }
 
     let chips_on = f.chips_alpha > 0.01;
-    let text_right = if chips_on { ta.right - f.chips_alpha * (4.0 * (CHIP + 6.0) + 4.0) } else { ta.right };
+    let text_right = if chips_on { ta.right - f.chips_alpha * (4.0 * (m().chip + 6.0) + 4.0) } else { ta.right };
     let text_rect = D2D_RECT_F { left: x0, top: ta.top, right: text_right.max(x0 + 40.0), bottom: ta.bottom };
-    let ty = ta.top + 14.0;
+    let ty = text_top();
     p.clip(text_rect);
     let t = f.echo_t.clamp(0.0, 1.0);
     match (f.echo, f.echo_prev) {
@@ -536,10 +607,10 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
             r.left += dx;
             r.right += dx;
             if f.filter == *flt {
-                p.fill_round(r, CHIP / 2.0, fade(th.accent, f.chips_alpha));
+                p.fill_round(r, m().chip / 2.0, fade(th.accent, f.chips_alpha));
                 p.glyph(*g, &p.fonts.chip, r, rgba(1.0, 1.0, 1.0, 0.95 * f.chips_alpha));
             } else {
-                p.fill_round(r, CHIP / 2.0, fade(th.hover, f.chips_alpha));
+                p.fill_round(r, m().chip / 2.0, fade(th.hover, f.chips_alpha));
                 p.glyph(*g, &p.fonts.chip, r, fade(th.text2, f.chips_alpha));
             }
             if f.chips_alpha > 0.5 {
@@ -555,7 +626,7 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
     let panel = panel_rect(f.panel_h);
     let ca = f.content_alpha;
     if let Some(s) = &f.stream {
-        let pv = D2D_RECT_F { left: panel.left + 22.0, top: panel.top + 16.0, right: panel.right - 22.0, bottom: panel.bottom - if f.status.is_empty() { 14.0 } else { FOOTER_H + 4.0 } };
+        let pv = D2D_RECT_F { left: panel.left + 22.0, top: panel.top + 16.0, right: panel.right - 22.0, bottom: panel.bottom - if f.status.is_empty() { 14.0 } else { m().footer_h + 4.0 } };
         p.clip(D2D_RECT_F { left: panel.left + 4.0, top: panel.top + 6.0, right: panel.right - 4.0, bottom: pv.bottom });
         draw_stream(p, s, pv, ca);
         p.unclip();
@@ -567,8 +638,8 @@ pub fn draw(p: &Painter, f: &Frame) -> HitMap {
         draw_list(p, f, panel, &mut hit);
     }
     if !f.status.is_empty() {
-        p.fill(D2D_RECT_F { left: panel.left + 16.0, top: panel.bottom - FOOTER_H, right: panel.right - 16.0, bottom: panel.bottom - FOOTER_H + 1.0 }, th.line);
-        p.text(f.status, &p.fonts.sub, D2D_RECT_F { left: panel.left + 20.0, top: panel.bottom - FOOTER_H + 6.0, right: panel.right - 20.0, bottom: panel.bottom - 2.0 }, th.text3);
+        p.fill(D2D_RECT_F { left: panel.left + 16.0, top: panel.bottom - m().footer_h, right: panel.right - 16.0, bottom: panel.bottom - m().footer_h + 1.0 }, th.line);
+        p.text(f.status, &p.fonts.sub, D2D_RECT_F { left: panel.left + 20.0, top: panel.bottom - m().footer_h + 6.0, right: panel.right - 20.0, bottom: panel.bottom - 2.0 }, th.text3);
     }
     hit
 }
@@ -583,16 +654,16 @@ fn draw_typed(p: &Painter, f: &Frame, x0: f32, ty: f32, alpha: f32, area: D2D_RE
     if text.is_empty() {
         p.text(f.placeholder, &p.fonts.query, D2D_RECT_F { left: x0, top: ty, right: area.right, bottom: area.bottom }, fade(th.text3, alpha));
         if f.caret_on && alpha > 0.5 {
-            p.fill(D2D_RECT_F { left: p.snap(x0), top: area.top + 16.0, right: p.snap(x0) + 1.6, bottom: area.bottom - 16.0 }, th.accent);
+            p.fill(D2D_RECT_F { left: p.snap(x0), top: ty + m().bar_text * 0.1, right: p.snap(x0) + 1.6, bottom: ty + m().bar_text * 1.2 }, th.accent);
         }
         return;
     }
-    let Some(l) = p.layout(&text, &p.fonts.query, 4000.0, 40.0) else { return };
+    let Some(l) = p.layout(&text, &p.fonts.query, 4000.0, m().bar_text * 2.0) else { return };
     let tx = x0 - f.text_scroll;
     if f.editor.has_selection() {
         let (a, b) = f.editor.selection();
         let (xa, xb) = (caret_x(&l, f.editor.utf16_index(a)), caret_x(&l, f.editor.utf16_index(b)));
-        p.fill_round(D2D_RECT_F { left: tx + xa, top: area.top + 14.0, right: tx + xb, bottom: area.bottom - 14.0 }, 3.0, fade(th.accent, 0.35 * alpha));
+        p.fill_round(D2D_RECT_F { left: tx + xa, top: ty - 1.0, right: tx + xb, bottom: ty + m().bar_text * 1.27 }, 3.0, fade(th.accent, 0.35 * alpha));
     }
     p.draw_layout(&l, tx, ty, fade(th.text, alpha));
     let mut m = DWRITE_TEXT_METRICS::default();
@@ -610,7 +681,7 @@ fn draw_typed(p: &Painter, f: &Frame, x0: f32, ty: f32, alpha: f32, area: D2D_RE
     }
     if f.caret_on && !f.editor.has_selection() && alpha > 0.5 {
         let cx = p.snap(tx + caret_x(&l, f.editor.utf16_index(f.editor.caret)));
-        p.fill(D2D_RECT_F { left: cx, top: area.top + 16.0, right: cx + 1.6, bottom: area.bottom - 16.0 }, th.accent);
+        p.fill(D2D_RECT_F { left: cx, top: ty + self::m().bar_text * 0.1, right: cx + 1.6, bottom: ty + self::m().bar_text * 1.2 }, th.accent);
     }
 }
 
@@ -621,7 +692,8 @@ fn draw_echo(p: &Painter, e: &Echo, x: f32, ty: f32, alpha: f32) {
     }
     let th = p.theme;
     let font = &p.fonts.query;
-    let r = |x: f32| D2D_RECT_F { left: x, top: ty, right: x + 4000.0, bottom: ty + 34.0 };
+    let bt = m().bar_text;
+    let r = |x: f32| D2D_RECT_F { left: x, top: ty, right: x + 4000.0, bottom: ty + bt * 1.6 };
     let typed = e.typed.trim_start();
     let starts = !typed.is_empty() && e.name.to_lowercase().starts_with(&typed.to_lowercase());
     let mut cx = x;
@@ -632,7 +704,7 @@ fn draw_echo(p: &Painter, e: &Echo, x: f32, ty: f32, alpha: f32) {
         cx += p.width_of(&head, font);
         let tw = p.width_of(&tail, font);
         if tw > 0.0 {
-            p.fill_round(D2D_RECT_F { left: cx, top: ty + 1.0, right: cx + tw, bottom: ty + 29.0 }, 3.0, fade(th.accent, 0.30 * alpha));
+            p.fill_round(D2D_RECT_F { left: cx, top: ty + 1.0, right: cx + tw, bottom: ty + bt * 1.3 }, 3.0, fade(th.accent, 0.30 * alpha));
         }
         p.text(&tail, font, r(cx), fade(th.text, alpha));
         cx += tw;
@@ -648,7 +720,7 @@ fn draw_echo(p: &Painter, e: &Echo, x: f32, ty: f32, alpha: f32) {
 fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
     let th = p.theme;
     let ca = f.content_alpha;
-    let bottom = if f.status.is_empty() { panel.bottom } else { panel.bottom - FOOTER_H };
+    let bottom = if f.status.is_empty() { panel.bottom } else { panel.bottom - m().footer_h };
     let list = D2D_RECT_F { left: panel.left + 8.0, top: panel.top + 2.0, right: panel.right - 8.0, bottom: bottom - 2.0 };
     p.clip(list);
     let top = list_top() - f.scroll;
@@ -656,7 +728,7 @@ fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
     // gliding selection highlight
     if !f.results.is_empty() && f.sel_h > 1.0 {
         let r = D2D_RECT_F { left: list.left, top: top + f.sel_y + 1.0, right: list.right, bottom: top + f.sel_y + f.sel_h - 1.0 };
-        p.fill_round(r, 10.0, fade(th.accent, ca));
+        p.fill_round(r, m().sel_radius, fade(th.accent, ca));
     }
 
     let mut y = top;
@@ -673,8 +745,8 @@ fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
                     let dy = (1.0 - f.row_anim.get(*i).copied().unwrap_or(1.0)) * 8.0;
                     let row = D2D_RECT_F { left: list.left, top: y + 1.0 + dy, right: list.right, bottom: y + h - 1.0 + dy };
                     let selected = *i == f.selected;
-                    if !selected && f.hover == Some(*i) {
-                        p.fill_round(row, 10.0, fade(th.hover, a));
+                    if !selected && f.row_hover && f.hover == Some(*i) {
+                        p.fill_round(row, m().sel_radius, fade(th.hover, a));
                     }
                     draw_row(p, f, r, row, selected, a);
                     hit.rows.push((D2D_RECT_F { left: row.left, top: y + 1.0, right: row.right, bottom: y + h - 1.0 }, *i));
@@ -691,8 +763,8 @@ fn draw_row(p: &Painter, f: &Frame, r: &SearchResult, row: D2D_RECT_F, selected:
     let (tc, sc) = if selected { (rgba(1.0, 1.0, 1.0, a), rgba(1.0, 1.0, 1.0, 0.78 * a)) } else { (fade(th.text, a), fade(th.text2, a)) };
     let h = row.bottom - row.top;
     let ix = row.left + 10.0;
-    let iy = row.top + (h - ICON) / 2.0;
-    let ir = D2D_RECT_F { left: p.snap(ix), top: p.snap(iy), right: p.snap(ix) + ICON, bottom: p.snap(iy) + ICON };
+    let iy = row.top + (h - m().icon) / 2.0;
+    let ir = D2D_RECT_F { left: p.snap(ix), top: p.snap(iy), right: p.snap(ix) + m().icon, bottom: p.snap(iy) + m().icon };
     draw_icon(p, &r.icon, ir, f.icons, if selected { rgba(1.0, 1.0, 1.0, 0.95 * a) } else { fade(th.text2, a) }, a);
     let tx = ir.right + 12.0;
     let right = row.right - 14.0;
@@ -804,7 +876,7 @@ fn caret_x(l: &IDWriteTextLayout, pos: u32) -> f32 {
 pub fn caret_x_for(p_dw: &IDWriteFactory, fonts: &Fonts, text: &str, pos: u32) -> f32 {
     let w: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        match p_dw.CreateTextLayout(&w, &fonts.query, 4000.0, 40.0) {
+        match p_dw.CreateTextLayout(&w, &fonts.query, 4000.0, 200.0) {
             Ok(l) => caret_x(&l, pos),
             Err(_) => 0.0,
         }
@@ -815,7 +887,7 @@ pub fn caret_x_for(p_dw: &IDWriteFactory, fonts: &Fonts, text: &str, pos: u32) -
 pub fn hit_text(dw: &IDWriteFactory, fonts: &Fonts, text: &str, x: f32) -> u32 {
     let w: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        let Ok(l) = dw.CreateTextLayout(&w, &fonts.query, 4000.0, 40.0) else { return 0 };
+        let Ok(l) = dw.CreateTextLayout(&w, &fonts.query, 4000.0, 200.0) else { return 0 };
         let mut trailing = windows::core::BOOL(0);
         let mut inside = windows::core::BOOL(0);
         let mut m = DWRITE_HIT_TEST_METRICS::default();

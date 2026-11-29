@@ -47,7 +47,7 @@ cbuffer Glass : register(b1)
     float4 Params;     // refraction px, bezel px, blur mix, highlight strength
     float4 Params2;    // window w, window h, border (0/1), dark theme (0/1)
     float4 Params3;    // shadow alpha, shadow size px, saturation, scale
-    float4 Quality;    // x: 1 = chromatic refraction (3 taps), 0 = one tap (Lite tier)
+    float4 Quality;    // x: 1 = chromatic refraction (3 taps), 0 = one tap; yz: mouse px; w: 1 = light follows the mouse
 };
 
 float sdRoundRect(float2 p, float2 halfSize, float r)
@@ -119,8 +119,15 @@ float4 shape(float2 p, float4 rect, float radius, float opacity)
 
     // light: thin specular rim lit from the top-left, faint counter-light bottom-right
     float rim = pow(saturate(1 + d / (2.2 * scale)), 1.5) * (1 - saturate(-d / (9 * scale)));
-    float key = pow(saturate(dot(n, normalize(float2(-0.45, -1)))), 2.0);
-    float fill = pow(saturate(dot(n, normalize(float2(0.45, 1)))), 3.0) * 0.45;
+    // key light from the top-left, or from the mouse (Quality.yz, when Quality.w = 1)
+    float2 keyDir = normalize(float2(-0.45, -1));
+    if (Quality.w > 0.5)
+    {
+        float2 toMouse = Quality.yz - c;
+        keyDir = normalize(lerp(keyDir, normalize(toMouse + 1e-3), 0.85));
+    }
+    float key = pow(saturate(dot(n, keyDir)), 2.0);
+    float fill = pow(saturate(dot(n, -keyDir)), 3.0) * 0.45;
     col += rim * (key + fill) * Params.w;
     // inner glow along the bezel
     col += pow(t, 4) * 0.06 * Params.w;

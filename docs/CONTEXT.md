@@ -105,7 +105,7 @@ Start here for code changes: **`docs/CODEMAP.md`** (what is where and how it wor
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
 
-### Round 3 (asked 2026-11-29) — settings + speed. Version C built (0.6); D and E still to grill.
+### Round 3 (asked 2026-11-29) — settings + speed. Version C built (0.6), D1 built (0.7); D2 and E still to build (E still to grill).
 
 Request, in the owner's words (shortened):
 - **Settings**, in two big groups.
@@ -149,6 +149,42 @@ Answers (grilling, 2026-11-29):
 | 76 | Animation pacing waits for the vertical blank of the monitor under the bar; capped at ~285 Hz; a 50 ms timer stays as a safety net if the wait ever stalls |
 | 77 | Holding an arrow key: list scroll spring 0.07 s and one row of look-ahead; single presses keep the 0.28 s feel |
 
+### Version D grilling (2026-11-29)
+
+| # | Decision | Source |
+|---|----------|--------|
+| 78 | Settings apply **live** (the bar and the top-left preview change as you drag), each setting has its own reset, plus **Reset all** and **Ctrl+Z undo** | Q42 |
+| 79 | Older Mac looks change the **full layout**: Yosemite→Mojave brings back the right-hand preview pane, Classic drops from the top-right corner with categories on the left; Big Sur→Sequoia, Tahoe 26 and 27 (default) use the single-column List | Q43 |
+| 80 | Sizes are in **scaled px** (DIPs: same physical size at 100 % and 150 %); the real screen pixels are shown next to the value | Q44 |
+| 81 | Animations: a **global speed** and **global bounciness**, plus **on/off + speed per animation** (pop-in, close, List grow, rows sliding in, selection glide, hover buttons fade, bar text cross-fade); Windows' "Animation effects" off still turns all off | Q45 |
+| 82 | Mouse (Looks → hover), each its own toggle: category buttons **Always / On hover / Never**; **row hover highlight**; **hover moves the selection**; **light follows the cursor** (the rim highlight shifts towards the mouse); **grab-hand cursor** on the bar's empty edges | Q46 |
+| 83 | Colours like LToTS: **Accent** = selection highlight + buttons, **Glow** = the glass's tint colour; HSV sliders + swatches. Accent **follows the Windows accent** by default until you pick one | Q47 |
+| 84 | **Named look profiles** next to the presets (macOS 27, Tahoe 26, Big Sur→Sequoia, Yosemite→Mojave, Classic, AMOLED, …). Automatic switching rules: **light/dark**, **on battery**, **per monitor**, and a **manual-only** mode | Q48 |
+| 85 | Settings window: **left sidebar** (Looks, Behaviour, Integrations, About) + a **search box** that finds any setting; typing `settings blur` in the bar jumps straight to it; opens centred-right so the top-left preview is never covered | Q49 |
+| 86 | Automatic profile rules exist but are **off out of the box** (manual until you turn one on) | Q50 |
+| 87 | Hover defaults: **all four on** — row hover highlight, hover moves the selection, light follows the cursor, grab-hand cursor | Q51 |
+| 88 | Smoothness: **Auto / Full / Balanced / Lite**. Balanced = live glass, cheaper blur, one refraction tap; Auto picks between the three | Q52 |
+| 89 | Looks also gets **font**, **text size** (bar and List separately), **icon size** (still fetched pixel-exact) and **row height / density** (Compact / Normal / Roomy or px) | Q53 |
+| 90 | Preview = **the real bar at real size** in the top-left corner with **sample rows** (an app, a file, a math answer, a section header), live glass over what's really behind it; you can type in it to try things | Q54 |
+| 91 | Delivery: **D1** = settings window, preview, every Looks setting, profiles, Balanced, dragging; **D2** = the older Mac looks with their own layouts. Two releases | Q55 |
+
+### Decided while building Version D1 (by Claude, within the answers above)
+
+| # | Decision |
+|---|----------|
+| 92 | The preview shows while the **Looks page or a settings search** is on screen; it hides on Behaviour / Integrations / About |
+| 93 | The preview never runs anything: Enter does nothing there, Esc clears back to the sample rows; it doesn't take the keyboard until you click it |
+| 94 | The settings window's own glass uses the look's tint but never clearer than 55 % frost, so its text stays readable; like the bar it's left out of screen captures |
+| 95 | D1 presets: **macOS 27** (default), **Clear**, **Frosted**, **AMOLED**, **Compact**, **Big** (TV); loading a preset keeps your position settings. D2 adds the older macOS looks |
+| 96 | An old settings.json's look fields (glass_tint, blur, refraction, show_borders, live_backdrop, performance, theme) become the Default profile once |
+| 97 | Automatic smoothness: weak PC (software rendering, ≤ 4 GB, ≤ 2 threads, glass pass > 12 ms) → Lite; glass pass > 6 ms → Balanced; else Full |
+| 98 | Hover moves the selection only on real mouse movement — a resting mouse or a list scrolling under it never changes the selection |
+| 99 | "Light follows the cursor" is skipped on Lite (every mouse move would cost a full glass pass on a weak PC) |
+| 100 | Dragging snaps within 14 px to the monitor's vertical centre line, its horizontal centre and the default height; the spot is stored as a share of the work area (survives resolution changes) and the bar always stays on screen |
+| 101 | The "grab" cursor is Windows' move cursor (Windows has no grab-hand cursor) |
+| 102 | Settings read only at start (hidden folders, file results count, weather city, currency) say "after Glare restarts" |
+| 103 | Undo keeps the last 200 changes; a slider drag is one undo step; the file is saved 0.4 s after the last change and on close |
+
 Version D (settings window + Looks) and Version E (toggles + integrations) get their own grilling
 round before they are built.
 
@@ -158,6 +194,9 @@ dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outl
 
 ## Versions after the first three builds
 
+- **Version D1 (0.7)** — native glass settings window (sidebar + search, live changes, undo), the real bar as a
+  top-left preview, every Looks setting (size, corners, font/text/icon/row size, glass, colours, smoothness with
+  Balanced, per-animation speed, mouse behaviour, position + dragging), look profiles with presets and rules.
 - **Version C (0.6)** — scroll highlight locked to the list while it scrolls + vblank-paced animations,
   Enter switches to an already-open app (Shift+Enter = new), bar ready sooner (live capture deferred),
   Apple-style QoS with the fast search pass spread over the P-cores.

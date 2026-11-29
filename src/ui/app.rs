@@ -10,6 +10,7 @@ use super::guard::{self, Stage};
 use crate::adapt::Level;
 use super::view::{self, Fonts, Frame, HitMap, Line, Painter, Theme};
 use crate::config::{self, Config};
+use crate::looks::{self, Looks};
 use crate::search::complete;
 use crate::search::engine::Engine;
 use crate::search::result::*;
@@ -34,6 +35,9 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[path = "settings.rs"]
+mod settings_win;
 
 const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_RESULTS: u32 = WM_APP + 3;
@@ -138,7 +142,24 @@ struct IconResp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tier {
     Full,
+    /// live glass, cheaper blur, one refraction tap (decision 88)
+    Balanced,
     Lite,
+}
+
+/// What Glare measured about this PC once at start (the tier is picked from it and the look).
+#[derive(Clone, Default)]
+struct PcInfo {
+    bench_ms: f32,
+    software: bool,
+    ram_gb: f32,
+    cores: usize,
+}
+
+/// Dragging the bar by its empty edges (decision 64).
+struct Drag {
+    cursor: POINT,
+    win: RECT,
 }
 
 /// Ctrl+K: the other things you can do with the selected result.
@@ -164,6 +185,20 @@ struct App {
     gfx: Option<Gfx>,
     fonts: Option<Fonts>,
     theme: Theme,
+    /// the look in use for this open (chosen by the profile rules, or the one being edited)
+    look: Looks,
+    windows_dark: bool,
+    win_accent: (f32, f32, f32),
+    pc: PcInfo,
+    /// device name of the monitor the bar is on (\\.\DISPLAY1), for per-monitor profiles/positions
+    monitor_name: String,
+    /// the settings window is open and the bar is its live preview (decision 90)
+    preview: bool,
+    drag: Option<Drag>,
+    /// mouse in window pixels, for "light follows the cursor" (None = not over the window)
+    light: Option<(f32, f32)>,
+    last_mouse: (f32, f32),
+    settings: Option<Box<settings_win::SettingsWin>>,
     tier: Tier,
     /// Windows' "Animation effects" is on
     motion: bool,
@@ -343,6 +378,7 @@ pub fn run() {
     let browser = browser::BrowserProvider::new();
     engine.add(browser.clone());
     add_windows_providers(&mut engine, &apps, &cfg);
+    engine.add(Arc::new(crate::prefs::GlareSettingsProvider));
     engine.use_threads(qos::search_helpers(), Some(search_thread_init));
     let engine = Arc::new(engine);
     *crate::search::extra::AI_LABEL.write() = ai::provider_label(&cfg);
@@ -369,7 +405,10 @@ pub fn run() {
     spawn_icon_worker(icon_req_rx, icon_resp_tx, hwnd);
 
     let scale = primary_scale();
-    let theme = read_theme();
+    let (windows_dark, win_accent) = system_theme();
+    let look = cfg.looks().clone();
+    view::set_metrics(look.metrics());
+    let theme = Theme::for_looks(&look, windows_dark, win_accent);
     let (out_tx, out_rx) = unbounded::<command::Out>();
     clipboard::start_listening(hwnd);
     clipboard::prune(&store);
@@ -382,6 +421,16 @@ pub fn run() {
         gfx: None,
         fonts: None,
         theme,
+        look,
+        windows_dark,
+        win_accent,
+        pc: PcInfo::default(),
+        monitor_name: String::new(),
+        preview: false,
+        drag: None,
+        light: None,
+        last_mouse: (0.0, 0.0),
+        settings: None,
         tier: Tier::Full,
         motion,
         editor: Editor::default(),
@@ -605,7 +654,7 @@ fn self_test(out: &str) -> i32 {
             let ram = total_ram_gb();
             let lite = g.software || ms > 6.0 || ram <= 4.1 || threads <= 2;
             let _ = writeln!(r, "[INFO] tier: {} (glass pass {ms:.2} ms, {}, {ram:.1} GB RAM, {threads} threads)", if lite { "Lite" } else { "Full" }, if g.software { "software" } else { "GPU" });
-            let fonts = Fonts::new(&g.dwrite);
+            let fonts = Fonts::new(&g.dwrite, "");
             let end = draw_test_frame(&g, &fonts, &sample_results(), true);
             check("direct2d frame (list)", end.is_ok(), format!("{end:?}"), &mut r);
             g.set_lite(true);
@@ -1002,8 +1051,9 @@ fn draw_test_frame(g: &Gfx, fonts: &Fonts, results: &[SearchResult], full: bool)
         lines: &lines,
         selected: 1.min(results.len().saturating_sub(1)),
         sel_y: 60.0,
-        sel_h: view::ROW_H,
+        sel_h: view::m().row_h,
         hover: Some(2),
+        row_hover: true,
         scroll: 0.0,
         panel_h: view::panel_height_for(&lines, results, false),
         text_scroll: 0.0,
@@ -1255,14 +1305,22 @@ fn reg_dword(root: windows::Win32::System::Registry::HKEY, path: &str, name: &st
     }
 }
 
-fn read_theme() -> Theme {
+/// Windows' dark mode and accent colour.
+fn system_theme() -> (bool, (f32, f32, f32)) {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
     let light = reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme").unwrap_or(0) == 1;
     // AccentColor is ABGR
     let accent = reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor")
         .map(|c| ((c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0))
         .unwrap_or((0.0, 0.47, 0.84));
-    Theme::new(!light, accent)
+    (!light, accent)
+}
+
+/// Running on battery (for the "on battery" profile rule).
+fn on_battery() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut st = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut st).is_ok() && st.ACLineStatus == 0 }
 }
 
 // ------------------------------------------------------------------ App behaviour
@@ -1465,7 +1523,7 @@ impl App {
                     self.move_sel(1);
                 }
                 self.key_repeat = false;
-                self.scroll.retune(SCROLL_RESPONSE, 1.0);
+                self.scroll.retune(self.scroll_response(false), 1.0);
                 self.render();
             }
             3 => {
@@ -1479,6 +1537,28 @@ impl App {
                 self.edited();
             }
             7 => self.finish_hide(),
+            // Version D: the settings window, its live preview, a change, undo, pages, close
+            8 => self.open_settings(Some("blur")),
+            9 => {
+                if let Some(crate::prefs::Item { kind: crate::prefs::Kind::Slider { set, .. }, .. }) = crate::prefs::item("width") {
+                    let set = *set;
+                    self.settings_change(|c| set(c, 900.0));
+                }
+                self.settings_change(|c| crate::prefs::apply_preset(c, &crate::looks::presets()[3].2));
+                self.editor.set("note");
+                self.edited();
+            }
+            10 => {
+                self.settings_undo(false);
+                self.settings_undo(false);
+                self.settings_undo(true);
+                self.settings_render();
+            }
+            11 => {
+                let ok = self.preview && self.visible && self.settings.is_some();
+                log(&format!("showtest: settings open, preview {ok}, look width {}", self.look.width));
+                self.close_settings();
+            }
             _ => {
                 log(&format!("showtest: ok (graphics {}, tier {:?}, {} results last search)", self.level.label(), self.tier, self.results.len()));
                 unsafe {
@@ -1538,9 +1618,9 @@ impl App {
             match made {
                 Ok(mut g) => {
                     if self.fonts.is_none() {
-                        self.fonts = Some(Fonts::new(&g.dwrite));
+                        self.fonts = Some(Fonts::new(&g.dwrite, &self.look.font));
                     }
-                    g.set_lite(self.tier == Tier::Lite);
+                    g.set_lite(self.tier != Tier::Full);
                     self.icons.clear();
                     self.icon_pending.clear();
                     self.gfx = Some(g);
@@ -1556,51 +1636,331 @@ impl App {
         let (wd, hd) = view::window_size_dip();
         let (w, h) = ((wd * self.scale).round() as u32, (hd * self.scale).round() as u32);
         self.ensure_gfx(w, h);
-        self.tier = self.pick_tier();
+        self.measure_pc();
+        self.tier = self.tier_for(&self.look);
         if let Some(g) = &mut self.gfx {
-            g.set_lite(self.tier == Tier::Lite);
+            g.set_lite(self.tier != Tier::Full);
         }
     }
 
-    fn pick_tier(&self) -> Tier {
-        let mut why = Vec::new();
-        let ram = total_ram_gb();
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let mut ms = 0.0;
+    /// Measure the PC once (ADR 0003): GPU or software, one glass pass, RAM, threads.
+    fn measure_pc(&mut self) {
+        let mut pc = PcInfo { ram_gb: total_ram_gb(), cores: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4), ..Default::default() };
         if let Some(g) = &self.gfx {
-            if g.software {
-                why.push("no GPU (software rendering)".to_string());
-            }
-            ms = g.bench_glass(&self.glass_consts(g, view::MAX_PANEL_H));
-            if ms > 6.0 {
-                why.push(format!("glass pass {ms:.1} ms"));
-            }
+            pc.software = g.software;
+            pc.bench_ms = g.bench_glass(&self.glass_consts(g, view::m().list_h));
         }
-        if ram <= 4.1 {
-            why.push(format!("{ram:.1} GB RAM"));
+        self.pc = pc;
+    }
+
+    /// The tier for a look: its Smoothness setting, or (Automatic) what the PC can do.
+    /// Weak PC → Lite; a glass pass over 6 ms → Balanced; else Full. A graphics level the PC
+    /// proved it needs (after a crash) always wins.
+    fn tier_for(&self, look: &Looks) -> Tier {
+        let pc = &self.pc;
+        let mut why = Vec::new();
+        if pc.software {
+            why.push("no GPU (software rendering)".to_string());
         }
-        if cores <= 2 {
-            why.push(format!("{cores} CPU threads"));
+        if pc.ram_gb <= 4.1 {
+            why.push(format!("{:.1} GB RAM", pc.ram_gb));
+        }
+        if pc.cores <= 2 {
+            why.push(format!("{} CPU threads", pc.cores));
+        }
+        if pc.bench_ms > 12.0 {
+            why.push(format!("glass pass {:.1} ms", pc.bench_ms));
         }
         let safe = self.level.forces_lite();
-        if safe {
-            why.push(format!("safe graphics after a crash: {}", self.level.label()));
-        }
-        let tier = match self.cfg.performance.to_lowercase().as_str() {
-            // a level the PC proved it needs wins over the setting
+        let tier = match look.forced_tier() {
             _ if safe => Tier::Lite,
-            "full" => Tier::Full,
-            "lite" => Tier::Lite,
-            _ if why.is_empty() => Tier::Full,
-            _ => Tier::Lite,
+            Some("full") => Tier::Full,
+            Some("balanced") => Tier::Balanced,
+            Some(_) => Tier::Lite,
+            None if !why.is_empty() => Tier::Lite,
+            None if pc.bench_ms > 6.0 => Tier::Balanced,
+            None => Tier::Full,
         };
-        log(&format!("tier {tier:?} ({}; glass {ms:.2} ms, {ram:.1} GB, {cores} threads, setting \"{}\", graphics level {:?})", if why.is_empty() { "fast PC".into() } else { why.join(", ") }, self.cfg.performance, self.level));
+        log(&format!(
+            "tier {tier:?} ({}; glass {:.2} ms, {:.1} GB, {} threads, smoothness \"{}\", graphics level {:?})",
+            if why.is_empty() { "fast PC".into() } else { why.join(", ") },
+            pc.bench_ms,
+            pc.ram_gb,
+            pc.cores,
+            look.smoothness,
+            self.level
+        ));
         tier
+    }
+
+    /// Is this animation on (Windows' Animation effects, the look's master switch and its own)?
+    fn anim_on(&self, a: &looks::Anim) -> bool {
+        self.motion && self.look.anim.runs(a)
+    }
+
+    /// Everything that follows from the look: sizes, fonts, colours, springs, tier.
+    /// Called on every open (profile rules) and live from the settings window.
+    fn apply_looks(&mut self, l: Looks) {
+        let size_changed = l.metrics() != self.look.metrics() || l.font != self.look.font;
+        let tier_changed = l.smoothness != self.look.smoothness;
+        self.look = l;
+        view::set_metrics(self.look.metrics());
+        self.theme = Theme::for_looks(&self.look, self.windows_dark, self.win_accent);
+        if size_changed {
+            if let Some(g) = &self.gfx {
+                self.fonts = Some(Fonts::new(&g.dwrite, &self.look.font));
+            }
+            self.lines = view::lines(&self.results);
+            self.icons.clear();
+            self.icon_pending.clear();
+        }
+        // springs: design values × the look's speed / bounciness (decision 81)
+        let a = self.look.anim.clone();
+        let (r, d) = a.spring(&a.pop_in, 0.36, 0.68);
+        self.open_s.retune(r, d);
+        let (r, d) = a.spring(&a.list_grow, 0.34, 0.86);
+        self.panel.retune(r, d);
+        let (r, d) = a.spring(&a.selection, 0.22, 0.88);
+        self.sel_y.retune(r, d);
+        let (r, d) = a.spring(&a.selection, 0.22, 0.9);
+        self.sel_h.retune(r, d);
+        let (r, d) = a.spring(&a.buttons, 0.24, 1.0);
+        self.chips.retune(r, d);
+        let (r, d) = a.spring(&a.text_fade, 0.2, 1.0);
+        self.echo_t.retune(r, d);
+        let g = looks::Anim::default();
+        let (r, d) = a.spring(&g, 0.22, 1.0);
+        self.content.retune(r, d);
+        self.scroll.retune(self.scroll_response(false), 1.0);
+        if tier_changed && self.gfx.is_some() {
+            self.tier = self.tier_for(&self.look);
+            let lite = self.tier != Tier::Full;
+            if let Some(g) = &mut self.gfx {
+                g.set_lite(lite);
+            }
+            if self.tier == Tier::Lite {
+                self.live = None;
+            }
+        }
+        if self.look.buttons == "always" {
+            self.chips.set(1.0);
+        } else if self.look.buttons == "never" || !self.mouse_in_bar {
+            self.chips.to(0.0);
+        }
+        if self.visible {
+            if size_changed {
+                self.resize_visible();
+            }
+            if self.look.live_backdrop {
+                self.start_live();
+            } else {
+                self.live = None;
+            }
+            self.region_h = -1;
+            self.retarget(false);
+            self.request_icons();
+            self.render();
+        }
+    }
+
+    /// The list scroll spring's response: normal, or while an arrow key is held.
+    fn scroll_response(&self, held: bool) -> f32 {
+        let s = self.look.anim.speed.clamp(0.1, 10.0);
+        (if held { SCROLL_RESPONSE_HELD } else { SCROLL_RESPONSE }) / s
+    }
+
+    /// The look changed size while open: keep the bar where it is (its top-left in preview,
+    /// its centre otherwise), resize the window and the graphics, grab what's behind again.
+    fn resize_visible(&mut self) {
+        let (wd, hd) = view::window_size_dip();
+        let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
+        let (x, y) = if self.preview {
+            (self.win.left, self.win.top)
+        } else {
+            ((self.win.left + self.win.right) / 2 - w / 2, self.win.top)
+        };
+        self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        }
+        self.ensure_gfx(w as u32, h as u32);
+        self.regrab_backdrop();
+    }
+
+    /// Snapshot what's behind the window again (after a move or resize, without live glass).
+    fn regrab_backdrop(&mut self) {
+        let RECT { left: x, top: y, right, bottom } = self.win;
+        if let Some(g) = &self.gfx {
+            if let Some(px) = self.snap.grab(x, y, right - x, bottom - y) {
+                g.upload_backdrop(px, (right - x) as u32, (bottom - y) as u32);
+                g.blur_backdrop(self.look.blur / 14.0);
+            }
+        }
     }
 
     fn bar_center_px(&self) -> (f32, f32) {
         let b = view::bar_rect();
         (((b.left + b.right) / 2.0) * self.scale, ((b.top + b.bottom) / 2.0) * self.scale)
+    }
+
+    /// Looks → Position → Opens on: under the mouse, the active program's monitor, or the main one.
+    /// The preview always sits on the settings window's monitor.
+    fn pick_monitor(&self) -> HMONITOR {
+        unsafe {
+            if self.preview {
+                if let Some(h) = settings_win::hwnd() {
+                    return MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                }
+            }
+            match self.cfg.looks().monitor.as_str() {
+                "active" => {
+                    let fg = HWND(self.prev_foreground as _);
+                    if !fg.is_invalid() && fg != self.hwnd {
+                        return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                    }
+                }
+                "main" => return MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+                _ => {}
+            }
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        }
+    }
+
+    /// Where the window goes on this work area: the top-left corner for the preview, the spot
+    /// you dragged it to on this monitor, or centred at the look's height (decision 64).
+    fn bar_position(&self, work: &RECT, w: i32, h: i32) -> (i32, i32) {
+        let s = self.scale;
+        let m = view::m();
+        if self.preview {
+            return (work.left + ((16.0 - m.margin) * s) as i32, work.top + ((16.0 - m.margin) * s) as i32);
+        }
+        let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
+        if self.look.draggable {
+            if let Some(&(fx, fy)) = self.cfg.positions.get(&self.monitor_name) {
+                let cx = work.left as f32 + fx * ww;
+                let cy = work.top as f32 + fy * wh;
+                let x = cx - (m.margin + m.width / 2.0) * s;
+                let y = cy - (m.margin + m.bar_h / 2.0) * s;
+                return self.clamp_to(work, x as i32, y as i32);
+            }
+        }
+        let x = work.left + ((work.right - work.left) - w) / 2;
+        let y = (work.top + (wh * self.look.top.clamp(0.0, 0.9)) as i32 - (m.margin * s) as i32).max(work.top - (m.margin * s) as i32);
+        let _ = h;
+        (x, y)
+    }
+
+    /// Keep the bar itself (not its transparent margin) on the work area.
+    fn clamp_to(&self, work: &RECT, x: i32, y: i32) -> (i32, i32) {
+        let s = self.scale;
+        let m = view::m();
+        let (mg, bw, bh) = ((m.margin * s) as i32, (m.width * s) as i32, (m.bar_h * s) as i32);
+        (x.clamp(work.left - mg, (work.right - mg - bw).max(work.left - mg)), y.clamp(work.top - mg, (work.bottom - mg - bh).max(work.top - mg)))
+    }
+
+    /// The bar's empty edges, where it can be dragged (and the grab cursor shows).
+    fn in_drag_zone(&self, x: f32, y: f32) -> bool {
+        if !self.look.draggable || self.preview {
+            return false;
+        }
+        let b = view::bar_rect();
+        let ta = view::text_area();
+        let in_bar = x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+        let on_chip = self.hit.chips.iter().any(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+        in_bar && !on_chip && (x < ta.left || x > ta.right)
+    }
+
+    fn drag_to(&mut self, cursor: POINT) {
+        let Some(d) = &self.drag else { return };
+        let (mut x, mut y) = (d.win.left + cursor.x - d.cursor.x, d.win.top + cursor.y - d.cursor.y);
+        let (w, h) = (d.win.right - d.win.left, d.win.bottom - d.win.top);
+        let s = self.scale;
+        let m = view::m();
+        unsafe {
+            let mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            let work = mi.rcWork;
+            if self.look.snap {
+                // snap the bar's centre to the monitor's centre lines and to the default height
+                let cx = x as f32 + (m.margin + m.width / 2.0) * s;
+                let cy = y as f32 + (m.margin + m.bar_h / 2.0) * s;
+                let wcx = (work.left + work.right) as f32 / 2.0;
+                let wcy = (work.top + work.bottom) as f32 / 2.0;
+                let dflt = work.top as f32 + (work.bottom - work.top) as f32 * self.look.top + (m.bar_h / 2.0) * s;
+                let r = 14.0 * s;
+                if (cx - wcx).abs() < r {
+                    x = (wcx - (m.margin + m.width / 2.0) * s) as i32;
+                }
+                for line in [wcy, dflt] {
+                    if (cy - line).abs() < r {
+                        y = (line - (m.margin + m.bar_h / 2.0) * s) as i32;
+                    }
+                }
+            }
+            (x, y) = self.clamp_to(&work, x, y);
+            self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+        }
+        if self.live.is_none() {
+            self.regrab_backdrop();
+        }
+        self.render();
+    }
+
+    /// Drop: remember the spot for this monitor (as a share of its work area).
+    fn end_drag(&mut self) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let s = self.scale;
+        let m = view::m();
+        unsafe {
+            let c = POINT { x: self.win.left + ((m.margin + m.width / 2.0) * s) as i32, y: self.win.top + ((m.margin + m.bar_h / 2.0) * s) as i32 };
+            let mon = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
+            let mut mix = MONITORINFOEXW::default();
+            mix.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let _ = GetMonitorInfoW(mon, &mut mix as *mut MONITORINFOEXW as *mut MONITORINFO);
+            let work = mix.monitorInfo.rcWork;
+            let name = util::from_wide_buf(&mix.szDevice);
+            let fx = (c.x - work.left) as f32 / (work.right - work.left).max(1) as f32;
+            let fy = (c.y - work.top) as f32 / (work.bottom - work.top).max(1) as f32;
+            self.cfg.positions.insert(name.clone(), (fx, fy));
+            self.cfg.save();
+            if name != self.monitor_name {
+                // moved to another monitor: capture that one
+                self.monitor_name = name;
+                self.mon = mon;
+                self.mon_origin = (mix.monitorInfo.rcMonitor.left, mix.monitorInfo.rcMonitor.top);
+                self.live = None;
+                self.regrab_backdrop();
+                self.start_live();
+            }
+        }
+    }
+
+    /// Double-click on an empty edge: forget the dragged spot on this monitor.
+    fn reset_position(&mut self) {
+        self.cfg.positions.remove(&self.monitor_name);
+        self.cfg.save();
+        unsafe {
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            let (w, h) = (self.win.right - self.win.left, self.win.bottom - self.win.top);
+            let (x, y) = self.bar_position(&mi.rcWork, w, h);
+            self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+        }
+        if self.live.is_none() {
+            self.regrab_backdrop();
+        }
+        self.render();
     }
 
     fn show(&mut self) {
@@ -1616,32 +1976,37 @@ impl App {
                 self.prev_foreground = fg.0 as isize;
             }
             if !reopening {
-                // monitor under the mouse
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let _ = GetMonitorInfoW(mon, &mut mi);
+                let (dark, accent) = system_theme();
+                self.windows_dark = dark;
+                self.win_accent = accent;
+                // which monitor (Looks → Position), then which look (profile rules, decision 84)
+                let mon = self.pick_monitor();
+                let mut mix = MONITORINFOEXW::default();
+                mix.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                let _ = GetMonitorInfoW(mon, &mut mix as *mut MONITORINFOEXW as *mut MONITORINFO);
+                let mi = mix.monitorInfo;
+                self.monitor_name = util::from_wide_buf(&mix.szDevice);
+                let look = if self.preview {
+                    self.cfg.looks().clone()
+                } else {
+                    looks::choose(&self.cfg.profiles, &self.cfg.active_profile, &self.cfg.profile_rules, dark, on_battery(), &self.monitor_name).map(|p| p.looks.clone()).unwrap_or_default()
+                };
+                if look != self.look {
+                    self.apply_looks(look);
+                }
+                self.theme = Theme::for_looks(&self.look, dark, accent);
                 let (mut dx, mut dy) = (96u32, 96u32);
                 let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
                 self.scale = dx as f32 / 96.0;
                 let (wd, hd) = view::window_size_dip();
                 let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
-                let work = mi.rcWork;
-                let x = work.left + ((work.right - work.left) - w) / 2;
-                let y = (work.top + ((work.bottom - work.top) as f32 * 0.20) as i32 - (view::MARGIN * self.scale) as i32).max(work.top);
+                let (x, y) = self.bar_position(&mi.rcWork, w, h);
                 self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
                 self.ensure_gfx(w as u32, h as u32);
 
                 // what's behind us, before we appear (into the reused buffer)
-                if let Some(g) = &self.gfx {
-                    if let Some(px) = self.snap.grab(x, y, w, h) {
-                        g.upload_backdrop(px, w as u32, h as u32);
-                        g.blur_backdrop(self.cfg.blur / 14.0);
-                    }
-                }
-                self.theme = read_theme();
+                self.regrab_backdrop();
                 // opens as the bar alone
                 if !self.editor.is_empty() && !crate::search::extra::is_secret_query(&self.editor.text()) {
                     self.last_query = self.editor.text();
@@ -1670,7 +2035,7 @@ impl App {
                 self.sel_y.set(0.0);
                 self.sel_h.set(0.0);
                 self.scroll.set(0.0);
-                self.chips.set(0.0);
+                self.chips.set(if self.look.buttons == "always" { 1.0 } else { 0.0 });
                 self.echo_t.set(1.0);
                 self.content.set(1.0);
                 self.mouse_in_bar = false;
@@ -1687,7 +2052,7 @@ impl App {
             self.visible = true;
             self.opened_at = Instant::now();
             self.caret_on = true;
-            if self.motion {
+            if self.anim_on(&self.look.anim.pop_in) {
                 self.open_s.set(if reopening { self.last_visual.1.max(0.9) } else { 0.94 });
                 self.open_s.to(1.0);
             } else {
@@ -1695,14 +2060,19 @@ impl App {
             }
             let (cx, cy) = self.bar_center_px();
             if let Some(g) = &self.gfx {
-                let o = if self.motion { 0.0 } else { 1.0 };
+                let o = if self.anim_on(&self.look.anim.pop_in) { 0.0 } else { 1.0 };
                 g.set_visual(o, self.open_s.v, cx, cy);
                 self.last_visual = (o, self.open_s.v);
             }
             self.render();
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.hwnd));
+            if self.preview {
+                // the settings window keeps the keyboard; click the preview to type in it
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(Some(self.hwnd));
+            }
             KillTimer(Some(self.hwnd), T_TRIM).ok();
             SetTimer(Some(self.hwnd), T_CARET, 530, None);
             self.start_anim();
@@ -1722,7 +2092,7 @@ impl App {
         if !self.visible || self.closing.is_some() || self.live.is_some() {
             return;
         }
-        if !(self.cfg.live_backdrop && self.tier == Tier::Full && self.level.allows_live() && !self.live_failed) {
+        if !(self.look.live_backdrop && self.tier != Tier::Lite && self.level.allows_live() && !self.live_failed) {
             return;
         }
         if let Some(g) = &self.gfx {
@@ -1740,14 +2110,15 @@ impl App {
 
     /// Starts the close animation (a quick shrink + fade); the window hides when it ends.
     fn hide(&mut self) {
-        if !self.visible || self.closing.is_some() {
+        // the settings window's preview stays until the settings close
+        if !self.visible || self.closing.is_some() || self.preview {
             return;
         }
         self.live = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_CARET);
         }
-        if !self.motion {
+        if !self.anim_on(&self.look.anim.close) {
             self.finish_hide();
             return;
         }
@@ -1816,7 +2187,7 @@ impl App {
 
         // open / close (compositor transform: no re-render needed for these)
         let (opacity, scale) = if let Some(c) = self.closing {
-            let t = c.elapsed().as_secs_f32() / 0.14;
+            let t = c.elapsed().as_secs_f32() / self.look.anim.duration(&self.look.anim.close, 0.14);
             if t >= 1.0 {
                 self.finish_hide();
                 return;
@@ -1825,19 +2196,24 @@ impl App {
             let e = ease_out(t);
             (1.0 - e, self.open_s.v * (1.0 - 0.035 * e))
         } else {
-            let t = self.opened_at.elapsed().as_secs_f32() / 0.16;
+            let t = self.opened_at.elapsed().as_secs_f32() / self.look.anim.duration(&self.look.anim.pop_in, 0.16);
             if t < 1.0 {
                 moving = true;
             }
             moving |= self.open_s.step(dt);
             (ease_out(t), self.open_s.v)
         };
-        if !self.motion {
-            for s in [&mut self.open_s, &mut self.panel, &mut self.sel_y, &mut self.sel_h, &mut self.scroll, &mut self.chips, &mut self.echo_t, &mut self.content] {
+        // animations that are off jump straight to where they're going (decision 81)
+        let an = self.look.anim.clone();
+        let on = |a: &looks::Anim| self.motion && an.runs(a);
+        let all = self.motion && an.on;
+        let (pop, grow, sel, btn, txt) = (on(&an.pop_in), on(&an.list_grow), on(&an.selection), on(&an.buttons), on(&an.text_fade));
+        for (s, run) in [(&mut self.open_s, pop), (&mut self.panel, grow), (&mut self.sel_y, sel), (&mut self.sel_h, sel), (&mut self.scroll, all), (&mut self.chips, btn), (&mut self.echo_t, txt), (&mut self.content, all)] {
+            if !run {
                 s.set(s.target);
             }
         }
-        let (o, sc) = if self.motion { (opacity, scale) } else { (1.0, 1.0) };
+        let (o, sc) = if pop || self.closing.is_some() { (opacity, scale) } else { (1.0, 1.0) };
         if (o, sc) != self.last_visual {
             let (cx, cy) = self.bar_center_px();
             if let Some(g) = &self.gfx {
@@ -1859,13 +2235,15 @@ impl App {
 
         // staggered rows: fade + slide in
         self.row_anim.resize(self.results.len(), 1.0);
+        let rows_on = self.anim_on(&self.look.anim.rows);
+        let row_len = self.look.anim.duration(&self.look.anim.rows, 0.22);
         for (i, r) in self.results.iter().enumerate() {
             let a = match self.row_born.get(&r.key) {
-                Some(b) if self.motion => {
+                Some(b) if rows_on => {
                     if now < *b {
                         0.0
                     } else {
-                        ease_out((now - *b).as_secs_f32() / 0.22)
+                        ease_out((now - *b).as_secs_f32() / row_len)
                     }
                 }
                 _ => 1.0,
@@ -1898,9 +2276,12 @@ impl App {
                 latest = Some(r);
             }
         }
-        let Some(r) = latest else { return };
+        let Some(mut r) = latest else { return };
         if self.closing.is_some() {
             return;
+        }
+        if self.preview && self.editor.is_empty() && self.filter == Filter::None {
+            r.results = App::preview_samples();
         }
         if let Some(m) = &mut self.menu {
             m.saved = r.results; // keep the menu on screen; Esc goes back to fresh results
@@ -1918,9 +2299,10 @@ impl App {
         // new rows appear staggered; rows that were already there stay put
         let now = Instant::now();
         let mut k = 0u64;
+        let stagger = self.look.anim.duration(&self.look.anim.rows, 0.022);
         for r in &self.results {
             if !prev_keys.contains(&r.key) {
-                self.row_born.insert(r.key.clone(), now + Duration::from_millis(k.min(8) * 22));
+                self.row_born.insert(r.key.clone(), now + Duration::from_secs_f32(k.min(8) as f32 * stagger));
                 k += 1;
             }
         }
@@ -1970,7 +2352,7 @@ impl App {
     /// Point every spring at where the layout wants it now.
     fn retarget(&mut self, jump: bool) {
         let footer = !self.footer_text().is_empty();
-        let target = if self.stream_visible() || self.peek.is_some() { view::MAX_PANEL_H } else { view::panel_height_for(&self.lines, &self.results, footer) };
+        let target = if self.stream_visible() || self.peek.is_some() { view::m().list_h } else { view::panel_height_for(&self.lines, &self.results, footer) };
         self.panel.to(target);
         // Scroll first: when the List has to move, the highlight is locked to its row and moves
         // with the text as one piece (both are drawn at `y - scroll`). It glides on its own only
@@ -1992,7 +2374,7 @@ impl App {
     }
 
     fn request_icons(&mut self) {
-        let size = (view::ICON * self.scale).round() as i32;
+        let size = (view::m().icon * self.scale).round() as i32;
         for r in &self.results {
             if let Some(k) = view::icon_key(&r.icon) {
                 if !self.icons.contains_key(&k) && self.icon_pending.insert(k.clone()) {
@@ -2041,7 +2423,7 @@ impl App {
         self.echo_prev = self.echo.take();
         let had_something = self.echo_prev.is_some() || e.is_some();
         self.echo = e;
-        if had_something && self.motion {
+        if had_something && self.anim_on(&self.look.anim.text_fade) {
             self.echo_t.set(0.0);
             self.echo_t.to(1.0);
             self.start_anim();
@@ -2172,18 +2554,26 @@ impl App {
 
     fn glass_consts(&self, g: &Gfx, panel_h: f32) -> GlassConsts {
         let s = self.scale;
+        let m = view::m();
+        let l = &self.look;
         let bar = view::bar_rect();
         let pr = view::panel_rect(panel_h);
-        let tint_amt = self.cfg.glass_tint.clamp(0.0, 1.0);
+        let t = l.frost.clamp(0.0, 1.0);
+        let dark = self.theme.dark;
+        let tint_a = if l.pure_black { 0.93 } else if dark { 0.05 + 0.6 * t } else { 0.12 + 0.62 * t };
+        let rim = if dark { 0.55 } else { 0.8 } * (l.rim_light.clamp(0.0, 1.0) / 0.7);
+        // the rim light turns towards the mouse (Looks → Mouse); not on Lite, where every
+        // mouse move would cost a full glass pass
+        let light = if l.light_follows && self.tier != Tier::Lite { self.light } else { None };
         GlassConsts {
             bar: [bar.left * s, bar.top * s, (bar.right - bar.left) * s, (bar.bottom - bar.top) * s],
             panel: [pr.left * s, pr.top * s, (pr.right - pr.left) * s, if panel_h < 1.0 { 0.0 } else { panel_h * s }],
-            radii: [view::BAR_H / 2.0 * s, 24.0 * s, (panel_h / 40.0).clamp(0.0, 1.0), 1.0],
-            tint: [self.theme.tint[0], self.theme.tint[1], self.theme.tint[2], if self.theme.dark { 0.05 + 0.6 * tint_amt } else { 0.12 + 0.62 * tint_amt }],
-            params: [self.cfg.refraction * s, 22.0 * s, 0.55 + 0.45 * tint_amt, if self.theme.dark { 0.55 } else { 0.8 }],
-            params2: [g.width as f32, g.height as f32, if self.cfg.show_borders { 1.0 } else { 0.0 }, if self.theme.dark { 1.0 } else { 0.0 }],
-            params3: [if self.theme.dark { 0.38 } else { 0.18 }, 26.0 * s, 1.25, s],
-            quality: [if self.tier == Tier::Full { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            radii: [m.bar_radius * s, m.panel_radius * s, (panel_h / 40.0).clamp(0.0, 1.0), 1.0],
+            tint: [self.theme.tint[0], self.theme.tint[1], self.theme.tint[2], tint_a],
+            params: [l.refraction * s, 22.0 * s, 0.55 + 0.45 * t, rim],
+            params2: [g.width as f32, g.height as f32, if l.show_borders { 1.0 } else { 0.0 }, if dark { 1.0 } else { 0.0 }],
+            params3: [if dark { 0.38 } else { 0.18 }, 26.0 * s, 1.25, s],
+            quality: [if self.tier == Tier::Full { 1.0 } else { 0.0 }, light.map(|p| p.0).unwrap_or(0.0), light.map(|p| p.1).unwrap_or(0.0), if light.is_some() { 1.0 } else { 0.0 }],
         }
     }
 
@@ -2193,9 +2583,9 @@ impl App {
         }
         let Some(g) = &self.gfx else { return };
         let Some(fonts) = &self.fonts else { return };
-        let _stage = guard::enter(if self.tier == Tier::Full { Stage::DrawFull } else { Stage::DrawLite });
+        let _stage = guard::enter(if self.tier != Tier::Lite { Stage::DrawFull } else { Stage::DrawLite });
         // panel height snapped to whole pixels: the glass cache hits more often
-        let panel_h = ((self.panel.v.max(0.0) * self.scale).round() / self.scale).min(view::MAX_PANEL_H + 4.0);
+        let panel_h = ((self.panel.v.max(0.0) * self.scale).round() / self.scale).min(view::m().list_h + 4.0);
         let k = self.glass_consts(g, panel_h);
         g.draw_glass(&k);
 
@@ -2233,6 +2623,7 @@ impl App {
             sel_y: self.sel_y.v,
             sel_h: self.sel_h.v,
             hover: self.hover,
+            row_hover: self.look.row_hover,
             scroll: self.scroll.v,
             panel_h,
             text_scroll: self.text_scroll,
@@ -2314,8 +2705,8 @@ impl App {
                 ((b.top - pad) * s) as i32,
                 ((b.right + pad) * s) as i32,
                 ((b.bottom + pad) * s) as i32,
-                ((view::BAR_H + pad) * s) as i32,
-                ((view::BAR_H + pad) * s) as i32,
+                ((2.0 * view::m().bar_radius + pad) * s) as i32,
+                ((2.0 * view::m().bar_radius + pad) * s) as i32,
             );
             if h > 4 {
                 let p = view::panel_rect(panel_h);
@@ -2324,8 +2715,8 @@ impl App {
                     ((p.top - pad / 2.0) * s) as i32,
                     ((p.right + pad) * s) as i32,
                     ((p.bottom + pad + 8.0) * s) as i32,
-                    (60.0 * s) as i32,
-                    (60.0 * s) as i32,
+                    ((2.0 * view::m().panel_radius + 12.0) * s) as i32,
+                    ((2.0 * view::m().panel_radius + 12.0) * s) as i32,
                 );
                 CombineRgn(Some(rgn), Some(rgn), Some(r2), RGN_OR);
                 let _ = DeleteObject(r2.into());
@@ -2340,7 +2731,7 @@ impl App {
         if let Some(tex) = live.latest() {
             let (ox, oy) = live.origin;
             g.copy_backdrop_from(&tex, (self.win.left - ox).max(0) as u32, (self.win.top - oy).max(0) as u32);
-            g.blur_backdrop(self.cfg.blur / 14.0);
+            g.blur_backdrop(self.look.blur / 14.0);
             self.render();
         }
     }
@@ -2370,7 +2761,7 @@ impl App {
         self.selected = (self.selected as i32 + delta).clamp(0, n - 1) as usize;
         self.navigated = true;
         // held key: the list keeps up with the selection (and scrolls a row ahead, below)
-        self.scroll.retune(if self.key_repeat { SCROLL_RESPONSE_HELD } else { SCROLL_RESPONSE }, 1.0);
+        self.scroll.retune(self.scroll_response(self.key_repeat), 1.0);
         self.update_echo();
         self.retarget(false);
         if self.peek.is_some() {
@@ -2427,8 +2818,8 @@ impl App {
     }
 
     fn view_height(&self) -> f32 {
-        let footer = if self.footer_text().is_empty() { 0.0 } else { view::FOOTER_H };
-        (self.panel.target - 2.0 * view::PAD - footer).max(view::ROW_H)
+        let footer = if self.footer_text().is_empty() { 0.0 } else { view::m().footer_h };
+        (self.panel.target - 2.0 * view::m().pad - footer).max(view::m().row_h)
     }
 
     fn ensure_visible(&mut self) {
@@ -2437,11 +2828,11 @@ impl App {
             let view_h = self.view_height();
             // while a key is held, keep one row of room past the selection so the scroll spring's
             // small lag never hides the highlighted row
-            let ahead = if self.key_repeat && view_h >= 3.0 * view::ROW_H { view::ROW_H } else { 0.0 };
+            let ahead = if self.key_repeat && view_h >= 3.0 * view::m().row_h { view::m().row_h } else { 0.0 };
             let mut target = self.scroll.target;
             // include the section header above the first row of a section
             let header_above = self.selected > 0 && self.lines.iter().position(|l| matches!(l, Line::Row(i) if *i == self.selected)).map(|p| p > 0 && matches!(self.lines[p - 1], Line::Header(_))).unwrap_or(false);
-            let top = if self.selected == 0 { 0.0 } else if header_above { y - view::HEADER_H } else { y };
+            let top = if self.selected == 0 { 0.0 } else if header_above { y - view::m().header_h } else { y };
             if top - ahead < target {
                 target = (top - ahead).max(0.0);
             } else if y + h + ahead > target + view_h {
@@ -2454,6 +2845,9 @@ impl App {
     }
 
     fn execute(&mut self, ctrl: bool, shift: bool) {
+        if self.preview {
+            return; // the settings preview only shows things
+        }
         // in an AI chat, Enter sends a follow-up
         if self.stream.as_ref().map(|s| s.chat && !s.running).unwrap_or(false) && !ctrl {
             let t = self.editor.text();
@@ -2489,6 +2883,12 @@ impl App {
                             self.selected = i;
                         }
                         self.toggle_peek();
+                        return;
+                    }
+                    "glare_settings" => {
+                        // `settings blur` in the bar: open the settings window at that setting
+                        self.hide();
+                        self.open_settings(if arg.is_empty() { None } else { Some(&arg) });
                         return;
                     }
                     "ai_provider" | "ai_model" => {
@@ -2939,9 +3339,9 @@ impl App {
                 self.edited();
             }
             k if ctrl && k.0 == 0xBC => {
-                // Ctrl+, : settings
+                // Ctrl+, : the settings window
                 self.hide();
-                util::shell_open(&Config::path().to_string_lossy(), None, None);
+                self.open_settings(None);
             }
             _ => return false,
         }
@@ -2974,6 +3374,19 @@ impl App {
 
     fn mouse_down(&mut self, x: f32, y: f32, double: bool) {
         let pt = |r: &D2D_RECT_F| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        if self.in_drag_zone(x, y) {
+            if double {
+                self.reset_position();
+            } else {
+                let mut c = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut c);
+                    SetCapture(self.hwnd);
+                }
+                self.drag = Some(Drag { cursor: c, win: self.win });
+            }
+            return;
+        }
         if let Some((_, f)) = self.hit.chips.iter().find(|(r, _)| pt(r)).cloned() {
             self.filter = if self.filter == f { Filter::None } else { f };
             self.edited();
@@ -3032,33 +3445,70 @@ impl App {
             }
             self.tracking_mouse = true;
         }
+        if self.drag.is_some() {
+            let mut c = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut c);
+            }
+            self.drag_to(c);
+            return;
+        }
+        let moved = (x - self.last_mouse.0).abs() + (y - self.last_mouse.1).abs() > 0.5;
+        self.last_mouse = (x, y);
         let b = view::bar_rect();
         let in_bar = x >= b.left - 4.0 && x <= b.right + 4.0 && y >= b.top - 4.0 && y <= b.bottom + 4.0;
         if in_bar != self.mouse_in_bar {
             self.mouse_in_bar = in_bar;
-            self.chips.to(if in_bar { 1.0 } else { 0.0 });
-            self.start_anim();
+            if self.look.buttons == "hover" {
+                self.chips.to(if in_bar { 1.0 } else { 0.0 });
+                self.start_anim();
+            }
+        }
+        let mut redraw = false;
+        if self.look.light_follows && self.tier != Tier::Lite {
+            self.light = Some((x * self.scale, y * self.scale));
+            redraw = true;
         }
         let h = self.hit.rows.iter().find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(|(_, i)| *i);
         if h != self.hover {
             self.hover = h;
+            redraw = true;
+        }
+        // Looks → Mouse → Hover moves the selection: only real mouse movement, so a resting
+        // mouse never fights the arrow keys
+        if self.look.hover_selects && moved && self.menu.is_none() {
+            if let Some(i) = h.filter(|i| *i != self.selected) {
+                self.selected = i;
+                self.navigated = true;
+                self.update_echo();
+                self.retarget(false);
+                redraw = true;
+            }
+        }
+        if redraw {
             self.render();
         }
     }
 
     fn mouse_leave(&mut self) {
         self.tracking_mouse = false;
+        if self.light.take().is_some() {
+            self.render();
+        }
         if self.mouse_in_bar || self.hover.is_some() {
             self.mouse_in_bar = false;
             self.hover = None;
-            self.chips.to(0.0);
+            if self.look.buttons == "hover" {
+                self.chips.to(0.0);
+            }
             self.start_anim();
         }
     }
 
     fn wheel(&mut self, delta: i16) {
         let max = (view::content_height(&self.lines, &self.results) - self.view_height()).max(0.0);
-        let t = (self.scroll.target - delta as f32 / 120.0 * view::ROW_H * 1.5).clamp(0.0, max);
+        let t = (self.scroll.target - delta as f32 / 120.0 * view::m().row_h * 1.5).clamp(0.0, max);
+        self.last_mouse = (f32::NAN, f32::NAN); // the List moved under the mouse: no hover-select until it moves
         self.scroll.to(t);
         self.start_anim();
     }
@@ -3068,7 +3518,8 @@ impl App {
             let m = CreatePopupMenu().unwrap();
             let auto = install::autostart_enabled();
             let _ = AppendMenuW(m, MF_STRING, 1, w!("Open Glare\tAlt+Space"));
-            let _ = AppendMenuW(m, MF_STRING, 2, w!("Settings file"));
+            let _ = AppendMenuW(m, MF_STRING, 2, w!("Settings…\tCtrl+,"));
+            let _ = AppendMenuW(m, MF_STRING, 16, w!("Settings file"));
             let _ = AppendMenuW(m, MF_STRING, 3, w!("Reload settings"));
             let _ = AppendMenuW(m, MF_STRING, 4, w!("Re-import Windows history"));
             let _ = AppendMenuW(m, MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, 5, w!("Start with Windows"));
@@ -3100,11 +3551,14 @@ impl App {
             let _ = DestroyMenu(m);
             match cmd.0 {
                 1 => self.show(),
-                2 => {
+                2 => self.open_settings(None),
+                16 => {
                     util::shell_open(&Config::path().to_string_lossy(), None, None);
                 }
                 3 => {
                     self.cfg = Config::load();
+                    let l = self.cfg.looks().clone();
+                    self.apply_looks(l);
                     self.register_hotkey();
                     if !self.hotkey_ok {
                         system::notify(self.hwnd, "Glare", &self.hotkey_message());
@@ -3407,7 +3861,8 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         WM_KEYUP => {
             if a.key_repeat {
                 a.key_repeat = false;
-                a.scroll.retune(SCROLL_RESPONSE, 1.0);
+                let r = a.scroll_response(false);
+                a.scroll.retune(r, 1.0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -3438,6 +3893,16 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             a.mouse_move(x, y);
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            a.end_drag();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if a.drag.is_some() {
+                a.end_drag();
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONDOWN if a.closing.is_none() => {
             let (x, y) = xy(lp);
             a.right_click(x, y);
@@ -3457,7 +3922,13 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             let (x, y) = ((pt.x - a.win.left) as f32 / scale, (pt.y - a.win.top) as f32 / scale);
             let ta = view::text_area();
             let over_chip = a.hit.chips.iter().any(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
-            let cur = if !over_chip && x >= ta.left && x <= ta.right && y >= ta.top && y <= ta.bottom { IDC_IBEAM } else { IDC_ARROW };
+            let cur = if a.drag.is_some() || (a.look.grab_cursor && a.in_drag_zone(x, y)) {
+                IDC_SIZEALL
+            } else if !over_chip && x >= ta.left && x <= ta.right && y >= ta.top && y <= ta.bottom {
+                IDC_IBEAM
+            } else {
+                IDC_ARROW
+            };
             SetCursor(LoadCursorW(None, cur).ok());
             LRESULT(1)
         }

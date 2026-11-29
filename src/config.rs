@@ -1,5 +1,6 @@
 //! Settings in %APPDATA%\Glare\settings.json (created with defaults, extended on update).
 
+use crate::looks::{Looks, Profile, Rules};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,20 +11,31 @@ pub struct Config {
     pub hotkey: String,
     /// Used only while another app (Flow Launcher, PowerToys Run…) holds `hotkey`
     pub fallback_hotkey: String,
-    /// System | Light | Dark
-    pub theme: String,
-    /// Liquid Glass slider: 0 = ultra-clear, 1 = fully tinted (like macOS 27's Appearance slider)
-    pub glass_tint: f32,
-    /// How strongly the edges bend what's behind (pixels at 100% scale)
-    pub refraction: f32,
-    /// Background blur radius (pixels)
-    pub blur: f32,
-    /// Draw a thin border so the glass edge is always visible (macOS 27 "Show Borders")
-    pub show_borders: bool,
-    /// Keep refracting a live capture while open (false = snapshot on open). Full tier only.
-    pub live_backdrop: bool,
-    /// "auto" (Glare measures the PC once), "full" (live glass) or "lite" (frozen glass, cheaper blur)
-    pub performance: String,
+    /// Looks (Version D): named profiles, each one complete look (`crate::looks`). Edited in the
+    /// settings window; the active one is used unless a rule picks another.
+    pub profiles: Vec<Profile>,
+    pub active_profile: String,
+    /// automatic profile switching (all off = manual)
+    pub profile_rules: Rules,
+    /// where you dragged the bar, per monitor (device name → centre of the bar as a share of the
+    /// monitor's work area)
+    pub positions: BTreeMap<String, (f32, f32)>,
+
+    // ≤ 0.6 look settings: read once into the Default profile, never written again
+    #[serde(skip_serializing)]
+    pub theme: Option<String>,
+    #[serde(skip_serializing)]
+    pub glass_tint: Option<f32>,
+    #[serde(skip_serializing)]
+    pub refraction: Option<f32>,
+    #[serde(skip_serializing)]
+    pub blur: Option<f32>,
+    #[serde(skip_serializing)]
+    pub show_borders: Option<bool>,
+    #[serde(skip_serializing)]
+    pub live_backdrop: Option<bool>,
+    #[serde(skip_serializing)]
+    pub performance: Option<String>,
 
     pub web_search_url: String,
     pub default_city: String,
@@ -63,13 +75,17 @@ impl Default for Config {
         Config {
             hotkey: "Alt+Space".into(),
             fallback_hotkey: "Ctrl+Alt+Space".into(),
-            theme: "System".into(),
-            glass_tint: 0.25,
-            refraction: 26.0,
-            blur: 18.0,
-            show_borders: false,
-            live_backdrop: true,
-            performance: "auto".into(),
+            profiles: vec![Profile::default()],
+            active_profile: "Default".into(),
+            profile_rules: Rules::default(),
+            positions: BTreeMap::new(),
+            theme: None,
+            glass_tint: None,
+            refraction: None,
+            blur: None,
+            show_borders: None,
+            live_backdrop: None,
+            performance: None,
             web_search_url: "https://www.google.com/search?q={q}".into(),
             default_city: "Sofia".into(),
             default_currency: "EUR".into(),
@@ -115,7 +131,8 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str::<Config>(&s).ok());
         match cfg {
-            Some(c) => {
+            Some(mut c) => {
+                c.migrate();
                 c.save(); // writes any options added by updates
                 c
             }
@@ -129,10 +146,80 @@ impl Config {
         }
     }
 
+    /// Older settings files: their look settings become the Default profile; a missing or
+    /// renamed active profile falls back to the first one.
+    pub fn migrate(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile::default());
+        }
+        // a file from 0.6 or older: no profiles of its own (serde filled in the default one)
+        let legacy = self.glass_tint.is_some() || self.refraction.is_some() || self.blur.is_some() || self.show_borders.is_some() || self.live_backdrop.is_some() || self.performance.is_some() || self.theme.is_some();
+        if legacy && self.profiles.len() == 1 && self.profiles[0].looks == Looks::default() {
+            let l = &mut self.profiles[0].looks;
+            if let Some(v) = self.glass_tint {
+                l.frost = v;
+            }
+            if let Some(v) = self.refraction {
+                l.refraction = v;
+            }
+            if let Some(v) = self.blur {
+                l.blur = v;
+            }
+            if let Some(v) = self.show_borders {
+                l.show_borders = v;
+            }
+            if let Some(v) = self.live_backdrop {
+                l.live_backdrop = v;
+            }
+            if let Some(v) = &self.performance {
+                l.smoothness = v.to_lowercase();
+            }
+            if let Some(v) = &self.theme {
+                l.appearance = v.to_lowercase();
+            }
+        }
+        if !self.profiles.iter().any(|p| p.name == self.active_profile) {
+            self.active_profile = self.profiles[0].name.clone();
+        }
+        (self.theme, self.glass_tint, self.refraction, self.blur, self.show_borders, self.live_backdrop, self.performance) = (None, None, None, None, None, None, None);
+    }
+
+    /// The profile being used (and edited).
+    pub fn looks(&self) -> &Looks {
+        let i = self.profiles.iter().position(|p| p.name == self.active_profile).unwrap_or(0);
+        &self.profiles[i].looks
+    }
+
+    pub fn looks_mut(&mut self) -> &mut Looks {
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile::default());
+        }
+        let i = self.profiles.iter().position(|p| p.name == self.active_profile).unwrap_or(0);
+        &mut self.profiles[i].looks
+    }
+
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(config_dir());
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(Self::path(), s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_become_the_default_profile() {
+        let old = r#"{"hotkey":"Alt+Space","glass_tint":0.6,"blur":30.0,"performance":"lite","theme":"Dark","show_borders":true}"#;
+        let mut c: Config = serde_json::from_str(old).unwrap();
+        c.migrate();
+        let l = c.looks();
+        assert_eq!((l.frost, l.blur, l.smoothness.as_str(), l.appearance.as_str(), l.show_borders), (0.6, 30.0, "lite", "dark", true));
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("glass_tint") && json.contains("\"profiles\""));
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.looks(), c.looks());
     }
 }

@@ -1,7 +1,7 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is on `main` (0.6 =
-Version C, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.7 =
+Version D1, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -20,13 +20,15 @@ time, each answer becomes a row in CONTEXT.md (or an ADR), and only then is code
 Cargo.toml            one crate "glare" (lib + bin), Rust 2021, windows-rs 0.62
 build.rs              embeds assets/glare.rc (icon + manifest: per-monitor DPI v2, asInvoker) on Windows only
 src/main.rs           calls glare::ui::app::run() (Windows); prints a note elsewhere
-src/lib.rs            modules; search/config/adapt/catch/symtab are platform-free → `cargo test` runs anywhere
+src/lib.rs            modules; search/config/looks/prefs/adapt/catch/symtab are platform-free → `cargo test` runs anywhere
 src/search/           the search core (pure Rust, unit-tested)
 src/win/              Windows integration: providers, actions, shell, system, network
 src/ui/               the native renderer, window, event loop, animations, crash safety
 src/adapt.rs          graphics levels Full → Snapshot → Lite → Software (ADR 0005)
 src/catch.rs          `guarded(area, f)`: contain a panic in one part (ADR 0006)
-src/config.rs         settings.json model + defaults
+src/config.rs         settings.json model + defaults, profiles, migration of ≤ 0.6 files
+src/looks.rs          one complete look (`Looks`), its `Metrics`, animations math, profiles, rules, presets
+src/prefs.rs          every setting as data (page/section/label/help/get/set), settings search, `settings blur` bar rows
 src/symtab.rs         reads the symbol table appended to Glare.exe (crash reports)
 tools/symtab/         CI tool: glare.pdb → compact symbol table appended to the exe
 resources/            words_en.txt / words_bg.txt (Tab completion, include_str!'d into the exe)
@@ -91,7 +93,12 @@ channels + `PostMessageW(WM_APP_*)`.
 
 ## 3. Open → type → results → Enter (the hot path)
 
-### Open — `App::show()` (~line 1464)
+### Open — `App::show()`
+- **Look first** (Version D): `pick_monitor()` (Looks → Position → Opens on: mouse / active
+  program / main; the settings window's monitor in preview), then `looks::choose(profiles, active,
+  rules, dark, on_battery(), monitor name)` → `apply_looks` if it differs. In preview the edited
+  profile is used. `bar_position()` = top-left corner (preview), the dragged spot for this monitor
+  (`cfg.positions`), or centred at `look.top`.
 - Remembers the foreground window (`prev_foreground`, for clipboard paste-back).
 - **Position**: monitor under the mouse (`MonitorFromPoint(GetCursorPos)`), DPI of that monitor,
   horizontally centred in its work area, top at **20 % of the work-area height** minus `MARGIN`.
@@ -174,21 +181,32 @@ staggered birth time (22 ms apart, max 8); keeps selection on the same key if th
   SDF for bar and panel: refraction at the edges, chromatic fringe (Full only), tint, specular rim,
   soft shadow, optional border).
 - **`App::glass_consts()`** (~1986) is *where every glass parameter is decided*:
-  - bar radius = `BAR_H / 2` (fully pill-shaped), panel radius = **24 DIP** (hard-coded),
-  - tint alpha from `cfg.glass_tint` (dark: 0.05 + 0.6·t, light: 0.12 + 0.62·t),
-  - refraction = `cfg.refraction`, bezel = 22 DIP, rim/highlight 0.55 (dark) / 0.8 (light),
+  - bar / panel radius from the look's metrics,
+  - tint alpha from `look.frost` (dark: 0.05 + 0.6·t, light: 0.12 + 0.62·t, AMOLED 0.93),
+  - refraction = `look.refraction`, bezel = 22 DIP, rim 0.55 (dark) / 0.8 (light) × `rim_light / 0.7`,
+  - `quality.yzw` = mouse position + on, for "light follows the cursor" (shader turns the key light towards it),
   - blur mix 0.55 + 0.45·t, shadow 0.38/0.18 alpha, 26 DIP, saturation 1.25,
   - `show_borders`, dark flag, quality (Full = 3 taps).
-  Blur radius comes from `cfg.blur / 14.0` in `show()` and `on_frame()`.
-- **view.rs**: all layout constants (DIP) at the top —
-  `MARGIN 36, WIDTH 720, BAR_H 56, GAP 8, MAX_PANEL_H 436, ROW_H 44, ANSWER_H 60, HEADER_H 26,
-  ICON 32, CHIP 32, PAD 6, FOOTER_H 26`. They are `const`, so size/shape is not configurable yet.
-  `Theme::new(dark, accent)` (colours from Windows accent + light/dark), `Fonts` (Segoe UI Variable),
+  Blur radius comes from `look.blur / 14.0` (`regrab_backdrop`, `on_frame`).
+- **view.rs**: sizes come from `view::m()` (a thread-local `looks::Metrics`, set by
+  `set_metrics`): margin, width, bar_h, gap, list_h, row_h, answer_h, header_h, icon, chip, pad,
+  footer_h, bar/panel/selection radius, bar/list text size (defaults = 0.6's constants). The bar's
+  text line is centred with `text_top()`. `Theme::for_looks(look, windows_dark, win_accent)`,
+  `Fonts::new(dw, family)` / `with_metrics`, `font_families(dw)` (font picker),
   `draw()` → bar (text, caret, ghost, inline answer, selection echo, 4 category chips) + `draw_list`
   (selection highlight, rows, icons, headers) / stream view (PowerShell, AI chat) / Peek card / footer.
   Returns a `HitMap` for mouse hit-testing.
 - **`App::render()`** (~2003): only when something changed; snaps panel height to whole pixels,
   draws glass, then Direct2D, `Present`, `update_region`. GPU loss → `on_gpu_error` → rebuild / step down.
+
+### Looks → the bar — `App::apply_looks(Looks)` (Version D)
+Sets `view::set_metrics(look.metrics())` (all sizes), rebuilds `Fonts::new(dw, font)` when sizes or
+font change, `Theme::for_looks` (appearance, accent/glow, AMOLED), retunes every spring from
+`look.anim.spring(anim, design response, design damping)`, recomputes the tier when Smoothness
+changes (`tier_for`, from the one-time `measure_pc`), and if the bar is visible resizes it
+(`resize_visible`), regrabs the backdrop (`regrab_backdrop`) and redraws. `anim_on(anim)` = Windows
+animations on && the look's master switch && that animation. Tiers: **Full / Balanced / Lite**
+(Balanced = live glass + cheaper blur + 1 tap).
 
 ### Animations — `src/ui/anim.rs` + springs in `App`
 `Spring { response, damping }`, sub-stepped at 240 Hz so it's frame-rate independent.
@@ -224,9 +242,15 @@ only when nothing scrolls does `sel_y` glide (`to`). While a key is held (`key_r
 out of view. (Before: two springs, 0.22 s vs 0.28 s, drifted apart and never caught up at ~30
 repeats/s.) Mouse wheel: `wheel()`.
 
-### Hover
-`mouse_move` / `mouse_leave` (~2824/2846) with `TrackMouseEvent`; `mouse_in_bar` drives the `chips`
-spring (buttons only while hovering the bar). Row hover = `hover` index → lighter fill.
+### Hover, dragging (Looks → Mouse / Position)
+`mouse_move` / `mouse_leave` with `TrackMouseEvent`. `look.buttons` = hover / always / never drives
+the `chips` spring. `row_hover` → `Frame.row_hover`. `hover_selects` moves the selection only when
+the mouse really moved (`last_mouse`; the wheel resets it). `light_follows` stores `light` (px) and
+redraws. Dragging: `in_drag_zone` = the bar's empty edges (left of / right of `text_area`, not a
+chip); `mouse_down` → `Drag` + `SetCapture`, `drag_to` (snap to centre lines / default height,
+`clamp_to` keeps the bar on screen, regrabs the snapshot without live glass), `WM_LBUTTONUP` →
+`end_drag` saves `cfg.positions[monitor]` (share of the work area) and restarts live capture on a new
+monitor; double-click on an edge → `reset_position`. `WM_SETCURSOR` shows `IDC_SIZEALL` there.
 
 ---
 
@@ -270,23 +294,33 @@ switch-to-app).
 
 ---
 
-## 7. Settings today — `src/config.rs`
+## 7. Settings — `src/config.rs`, `src/looks.rs`, `src/prefs.rs`, `src/ui/settings.rs`
 
 `%APPDATA%\Glare\settings.json`, `#[serde(default)]` so new fields appear on the next load
-(`load()` re-saves). **There is no settings window**: tray → "Settings file" / Ctrl+, opens the JSON,
-tray → "Reload settings" calls `Config::load()` again (line ~2904). Some values (glass) apply on the
-next render; others (providers, quick keys, hotkey) are read only at start.
+(`load()` → `migrate()` → re-save). Looks live in `profiles: Vec<Profile { name, looks }>`,
+`active_profile`, `profile_rules` (light/dark/battery/monitors, all empty = manual) and
+`positions` (dragged spots). `cfg.looks()` / `looks_mut()` = the active profile's look.
+
+**The settings window** (`src/ui/settings.rs`, a child module `settings_win` of `ui::app`, so it
+works on `App` directly): opened by Ctrl+, in the bar, tray → Settings…, `settings` / `settings blur`
+in the bar (`prefs::GlareSettingsProvider` → `Action::Do{op:"glare_settings"}`). Own HWND
+(`GlareSettings`, taskbar button, excluded from capture), own `Gfx` (glass over a snapshot,
+regrabbed after a move), own text formats — all dropped on close. Immediate-mode drawing: `paint` →
+sidebar (search, pages, undo/redo) + header + the page's `prefs::items()` (or `prefs::search`) →
+`item()` per kind (slider, toggle, pills, text, hotkey, colour HSV strips + swatches, font list,
+profiles/presets/rules, buttons, info). Hits are rebuilt every frame (`hits`, `hit_at`). Changes:
+`settings_change(f)` (undo point + apply) / `settings_live(f)` (slider drags) → `settings_applied`
+(hotkey re-register, AI label, `apply_looks` when the look changed, save timer). Undo/redo stacks of
+whole `Config`s. **Preview** (`sync_preview`): `App.preview = true` + `show()` = the real bar at the
+top-left of the settings window's monitor with `preview_samples()` rows; `hide()` and `execute()` are
+no-ops while previewing; `end_preview` on other pages / close.
+Tray → "Settings file" still opens the JSON; "Reload settings" reloads and applies the look.
 
 | field | default | used in |
 |---|---|---|
 | `hotkey` / `fallback_hotkey` | Alt+Space / Ctrl+Alt+Space | `register_hotkey` |
-| `theme` | System | `read_theme` |
-| `glass_tint` | 0.25 | `glass_consts` |
-| `refraction` | 26.0 | `glass_consts` |
-| `blur` | 18.0 | `show`, `on_frame` |
-| `show_borders` | false | `glass_consts` |
-| `live_backdrop` | true | `show` |
-| `performance` | auto | `pick_tier` |
+| `profiles`, `active_profile`, `profile_rules`, `positions` | one "Default" profile, manual | `show`, settings window |
+| ~~`theme`, `glass_tint`, `refraction`, `blur`, `show_borders`, `live_backdrop`, `performance`~~ | — | read once into the Default profile (`migrate`), never written |
 | `web_search_url`, `default_city`, `default_currency` | Google / Sofia / EUR | Web, Live |
 | `excluded_paths`, `max_file_results` | AppData, node_modules, .git, … / 12 | Files |
 | `prewarm_top_apps` | 8 | prewarm at start |
@@ -294,12 +328,10 @@ next render; others (providers, quick keys, hotkey) are read only at start.
 | `ai_endpoint`, `ai_server_exe`, `ai_model_path`, `ai_idle_minutes`, `ai_tab_completion`, `ai_provider`, `openrouter_model` | local llama.cpp, 10 min, off | `ai.rs` |
 | `quick_keys` | yt, gh, maps, tr | Quick |
 
-Hard-coded behaviour that is **not** a setting yet (candidates for "make my decisions toggleable"):
-bar-only open (33), chips only on hover (34), single column (35), selection echo (37), inline answer
-(39), `x` = multiply (40), explicit command beats learning (52), all animations (42), position 20 %
-down on the mouse's monitor (32), window/row/corner sizes (view.rs consts, panel radius 24),
-debounce 110 ms, prewarm threshold 0.85, clipboard Enter-pastes (23), network rules (24),
-ghost completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
+Still hard-coded (Version E makes the decisions toggles): bar-only open (33), single column (35),
+selection echo (37), inline answer (39), `x` = multiply (40), explicit command beats learning (52),
+debounce 110 ms, prewarm threshold 0.85, clipboard Enter-pastes (23), network rules (24), ghost
+completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 
 ---
 
@@ -325,7 +357,10 @@ ghost completion sources (21), `kill` double-Enter (55), update check daily (26)
 
 | want to change | go to |
 |---|---|
-| window size, row height, bar height, paddings | `src/ui/view.rs` consts (top) |
+| a new setting | `prefs.rs` (one `Item`), the field in `looks.rs` (look) or `config.rs` (behaviour), use it where it applies |
+| window size, row height, bar height, paddings | `looks::Looks::metrics` (clamps + derived sizes), read via `view::m()` |
+| presets / profile rules | `looks::presets`, `looks::choose` |
+| the settings window | `src/ui/settings.rs` (`paint`, `item`, `settings_click`, `settings_key`) |
 | corner radius, glass look numbers | `App::glass_consts` (app.rs ~1986), `shaders.hlsl` |
 | where the bar opens / which monitor | `App::show` (app.rs ~1464) |
 | clickable/visible region | `App::update_region` (app.rs ~2115) |
@@ -344,6 +379,11 @@ ghost completion sources (21), `kill` double-Enter (55), update check daily (26)
 ## Change log
 
 - 2026-11-29 — this file created from the code at `b1b8b60`. No code changed.
+- 2026-11-29 — **Version D1 (0.7)**: `looks.rs` + `prefs.rs` (platform-free, tested), Config profiles
+  + migration, dynamic metrics in `view.rs`, `apply_looks`, Balanced tier, per-animation springs,
+  hover/drag/position options, light-follows-cursor in the shader, the settings window
+  (`src/ui/settings.rs`) with live preview, `settings blur` bar rows; show test opens the settings,
+  changes width + a preset, undoes/redoes and closes.
 - 2026-11-29 — **Version C (0.6)**: locked + glide selection and held-key scrolling (`retarget`,
   `ensure_visible`, `Spring::retune`); vblank-paced animation (`spawn_vsync`, `WM_APP_TICK`);
   switch to an open app on Enter, Shift+Enter / Ctrl+K "Open a new window" for a new one

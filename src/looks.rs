@@ -1,0 +1,428 @@
+//! Looks: everything about how Glare looks and feels (Version D, decisions 78–91), kept free of
+//! Windows so it can be unit-tested anywhere. A `Looks` is one complete look; named **profiles**
+//! hold one each, **presets** are built-in looks you can load into a profile, and **rules** can
+//! switch profiles by themselves (light/dark, on battery, per monitor — all off by default).
+//!
+//! Sizes are scaled px (DIPs, decision 80). Defaults reproduce Glare 0.6 exactly.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A colour as hue (0–360), saturation and brightness (0–1), like LToTS' sliders.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Hsv {
+    pub h: f32,
+    pub s: f32,
+    pub v: f32,
+}
+
+impl Hsv {
+    pub fn rgb(self) -> (f32, f32, f32) {
+        let h = self.h.rem_euclid(360.0) / 60.0;
+        let (s, v) = (self.s.clamp(0.0, 1.0), self.v.clamp(0.0, 1.0));
+        let c = v * s;
+        let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+        let (r, g, b) = match h as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let m = v - c;
+        (r + m, g + m, b + m)
+    }
+
+    pub fn from_rgb(r: f32, g: f32, b: f32) -> Hsv {
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let h = if d <= 1e-6 {
+            0.0
+        } else if max == r {
+            60.0 * (((g - b) / d).rem_euclid(6.0))
+        } else if max == g {
+            60.0 * ((b - r) / d + 2.0)
+        } else {
+            60.0 * ((r - g) / d + 4.0)
+        };
+        Hsv { h, s: if max <= 1e-6 { 0.0 } else { d / max }, v: max }
+    }
+}
+
+/// Swatches shown under the colour sliders (LToTS-style).
+pub const SWATCHES: [(f32, f32, f32); 10] = [
+    (0.00, 0.47, 0.84),
+    (0.55, 0.42, 1.00),
+    (0.92, 0.26, 0.45),
+    (1.00, 0.55, 0.20),
+    (0.98, 0.78, 0.18),
+    (0.25, 0.80, 0.45),
+    (0.15, 0.78, 0.82),
+    (0.55, 0.55, 0.60),
+    (0.10, 0.10, 0.12),
+    (0.96, 0.96, 0.97),
+];
+
+/// One animation: on/off and its own speed (× the global speed).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Anim {
+    pub on: bool,
+    pub speed: f32,
+}
+
+impl Default for Anim {
+    fn default() -> Self {
+        Anim { on: true, speed: 1.0 }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Animations {
+    /// all animations (Windows' "Animation effects" off still turns them off too)
+    pub on: bool,
+    /// global speed: 2 = twice as fast
+    pub speed: f32,
+    /// 0 = no overshoot, 0.5 = Glare's springs as designed, 1 = playful
+    pub bounce: f32,
+    pub pop_in: Anim,
+    pub close: Anim,
+    pub list_grow: Anim,
+    pub rows: Anim,
+    pub selection: Anim,
+    pub buttons: Anim,
+    pub text_fade: Anim,
+}
+
+impl Default for Animations {
+    fn default() -> Self {
+        let a = Anim::default();
+        Animations { on: true, speed: 1.0, bounce: 0.5, pop_in: a, close: a, list_grow: a, rows: a, selection: a, buttons: a, text_fade: a }
+    }
+}
+
+impl Animations {
+    /// A spring's (response seconds, damping) for this animation, from its design values.
+    pub fn spring(&self, a: &Anim, base_response: f32, base_damping: f32) -> (f32, f32) {
+        let speed = (self.speed * a.speed).clamp(0.1, 10.0);
+        let b = self.bounce.clamp(0.0, 1.0);
+        let damping = if b <= 0.5 { 1.0 + (base_damping - 1.0) * (b / 0.5) } else { base_damping + (base_damping * 0.6 - base_damping) * ((b - 0.5) / 0.5) };
+        (base_response / speed, damping.clamp(0.3, 1.0))
+    }
+
+    /// A timed animation's length (seconds) from its design length.
+    pub fn duration(&self, a: &Anim, base: f32) -> f32 {
+        base / (self.speed * a.speed).clamp(0.1, 10.0)
+    }
+
+    /// Is this animation running at all (master switch + its own)?
+    pub fn runs(&self, a: &Anim) -> bool {
+        self.on && a.on
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Looks {
+    // ---- size (scaled px) ----
+    pub width: f32,
+    pub bar_height: f32,
+    /// tallest the List can grow
+    pub list_height: f32,
+    // ---- corners ----
+    /// bar corner radius; half the bar height or more = pill
+    pub bar_radius: f32,
+    pub panel_radius: f32,
+    // ---- text & layout ----
+    /// font family; empty = Segoe UI Variable
+    pub font: String,
+    pub bar_text: f32,
+    pub list_text: f32,
+    pub icon_size: f32,
+    /// "compact" | "normal" | "roomy" | "custom" (then `row_height`)
+    pub density: String,
+    pub row_height: f32,
+    // ---- glass ----
+    pub blur: f32,
+    pub refraction: f32,
+    /// Liquid Glass slider: 0 = ultra-clear, 1 = fully tinted ("frost")
+    pub frost: f32,
+    /// specular rim light, 0..1 (0.7 = as designed)
+    pub rim_light: f32,
+    pub show_borders: bool,
+    /// "system" | "light" | "dark"
+    pub appearance: String,
+    /// AMOLED: pure black glass, always dark
+    pub pure_black: bool,
+    // ---- colours (None = follow Windows / the theme) ----
+    pub accent: Option<Hsv>,
+    pub glow: Option<Hsv>,
+    // ---- smoothness ----
+    /// "auto" | "full" | "balanced" | "lite"
+    pub smoothness: String,
+    /// refract a live capture while open (Full and Balanced)
+    pub live_backdrop: bool,
+    // ---- motion ----
+    pub anim: Animations,
+    // ---- mouse ----
+    /// category buttons: "hover" | "always" | "never"
+    pub buttons: String,
+    pub row_hover: bool,
+    pub hover_selects: bool,
+    pub light_follows: bool,
+    pub grab_cursor: bool,
+    // ---- position ----
+    /// which monitor the bar opens on: "mouse" | "active" | "main"
+    pub monitor: String,
+    pub draggable: bool,
+    /// snap to the monitor's centre lines while dragging
+    pub snap: bool,
+    /// default height on the monitor: share of the work area above the bar
+    pub top: f32,
+}
+
+impl Default for Looks {
+    fn default() -> Self {
+        Looks {
+            width: 720.0,
+            bar_height: 56.0,
+            list_height: 436.0,
+            bar_radius: 28.0,
+            panel_radius: 24.0,
+            font: String::new(),
+            bar_text: 22.0,
+            list_text: 15.0,
+            icon_size: 32.0,
+            density: "normal".into(),
+            row_height: 44.0,
+            blur: 18.0,
+            refraction: 26.0,
+            frost: 0.25,
+            rim_light: 0.7,
+            show_borders: false,
+            appearance: "system".into(),
+            pure_black: false,
+            accent: None,
+            glow: None,
+            smoothness: "auto".into(),
+            live_backdrop: true,
+            anim: Animations::default(),
+            buttons: "hover".into(),
+            row_hover: true,
+            hover_selects: true,
+            light_follows: true,
+            grab_cursor: true,
+            monitor: "mouse".into(),
+            draggable: true,
+            snap: true,
+            top: 0.20,
+        }
+    }
+}
+
+/// Sizes the renderer uses, derived from a `Looks` and clamped to sane ranges (DIPs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub margin: f32,
+    pub width: f32,
+    pub bar_h: f32,
+    pub gap: f32,
+    pub list_h: f32,
+    pub row_h: f32,
+    pub answer_h: f32,
+    pub header_h: f32,
+    pub icon: f32,
+    pub chip: f32,
+    pub pad: f32,
+    pub footer_h: f32,
+    pub bar_radius: f32,
+    pub panel_radius: f32,
+    pub sel_radius: f32,
+    pub bar_text: f32,
+    pub list_text: f32,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Looks::default().metrics()
+    }
+}
+
+impl Looks {
+    pub fn row_h(&self) -> f32 {
+        match self.density.as_str() {
+            "compact" => 36.0,
+            "roomy" => 52.0,
+            "custom" => self.row_height,
+            _ => 44.0,
+        }
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        let bar_h = self.bar_height.clamp(36.0, 96.0);
+        let list_text = self.list_text.clamp(10.0, 24.0);
+        let icon = self.icon_size.clamp(16.0, 64.0).round();
+        let row_h = self.row_h().clamp(28.0, 96.0).max(icon + 8.0).max(list_text * 2.0).round();
+        let panel_radius = self.panel_radius.clamp(0.0, 48.0);
+        Metrics {
+            margin: 36.0,
+            width: self.width.clamp(360.0, 1600.0).round(),
+            bar_h,
+            gap: 8.0,
+            list_h: self.list_height.clamp(120.0, 900.0).round(),
+            row_h,
+            answer_h: row_h + 16.0,
+            header_h: (26.0 * list_text / 15.0).round(),
+            icon,
+            chip: (bar_h * 0.57).clamp(24.0, 44.0).round(),
+            pad: 6.0,
+            footer_h: 26.0,
+            bar_radius: self.bar_radius.clamp(0.0, bar_h / 2.0),
+            panel_radius,
+            sel_radius: (panel_radius * 0.42).clamp(2.0, 16.0),
+            bar_text: self.bar_text.clamp(12.0, 40.0),
+            list_text,
+        }
+    }
+
+    /// The tier this look asks for: None = Glare measures the PC (auto).
+    pub fn forced_tier(&self) -> Option<&'static str> {
+        match self.smoothness.to_lowercase().as_str() {
+            "full" => Some("full"),
+            "balanced" => Some("balanced"),
+            "lite" => Some("lite"),
+            _ => None,
+        }
+    }
+}
+
+/// A named look you keep (like LToTS' look profiles).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub looks: Looks,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Profile { name: "Default".into(), looks: Looks::default() }
+    }
+}
+
+/// Switch profiles by themselves (decision 84). All empty = manual (decision 86).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Rules {
+    pub light: Option<String>,
+    pub dark: Option<String>,
+    pub battery: Option<String>,
+    /// monitor device name (\\.\DISPLAY2) → profile
+    pub monitors: BTreeMap<String, String>,
+}
+
+impl Rules {
+    pub fn manual(&self) -> bool {
+        self.light.is_none() && self.dark.is_none() && self.battery.is_none() && self.monitors.is_empty()
+    }
+}
+
+/// Which profile applies now: a monitor rule beats battery, battery beats light/dark, and
+/// without a matching rule the active profile is used. Unknown names fall through.
+pub fn choose<'a>(profiles: &'a [Profile], active: &str, rules: &Rules, dark: bool, on_battery: bool, monitor: &str) -> Option<&'a Profile> {
+    let find = |n: &str| profiles.iter().find(|p| p.name == n);
+    rules
+        .monitors
+        .get(monitor)
+        .and_then(|n| find(n))
+        .or_else(|| if on_battery { rules.battery.as_deref().and_then(find) } else { None })
+        .or_else(|| if dark { rules.dark.as_deref() } else { rules.light.as_deref() }.and_then(find))
+        .or_else(|| find(active))
+        .or_else(|| profiles.first())
+}
+
+/// Built-in looks to load into a profile. (Version D2 adds the older macOS Spotlights.)
+pub fn presets() -> Vec<(&'static str, &'static str, Looks)> {
+    let d = Looks::default();
+    vec![
+        ("macOS 27", "Glare's own look: today's Spotlight", d.clone()),
+        (
+            "Clear",
+            "Ultra-clear glass with a thin border",
+            Looks { frost: 0.0, blur: 10.0, refraction: 32.0, show_borders: true, rim_light: 0.9, ..d.clone() },
+        ),
+        ("Frosted", "Heavily frosted, calm glass", Looks { frost: 0.75, blur: 32.0, refraction: 18.0, rim_light: 0.5, ..d.clone() }),
+        ("AMOLED", "Pure black glass, always dark", Looks { pure_black: true, appearance: "dark".into(), frost: 1.0, rim_light: 0.55, ..d.clone() }),
+        (
+            "Compact",
+            "Smaller bar, tighter List",
+            Looks { width: 600.0, bar_height: 46.0, bar_radius: 23.0, list_height: 380.0, bar_text: 18.0, list_text: 13.5, icon_size: 24.0, density: "compact".into(), panel_radius: 18.0, ..d.clone() },
+        ),
+        (
+            "Big",
+            "For a TV or a big monitor across the room",
+            Looks { width: 960.0, bar_height: 72.0, bar_radius: 36.0, list_height: 560.0, bar_text: 28.0, list_text: 19.0, icon_size: 40.0, density: "roomy".into(), panel_radius: 30.0, ..d },
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_glare_0_6() {
+        let m = Looks::default().metrics();
+        assert_eq!((m.width, m.bar_h, m.list_h, m.row_h, m.answer_h, m.header_h, m.icon, m.chip), (720.0, 56.0, 436.0, 44.0, 60.0, 26.0, 32.0, 32.0));
+        assert_eq!((m.bar_radius, m.panel_radius), (28.0, 24.0));
+        let a = Animations::default();
+        assert_eq!(a.spring(&a.selection, 0.22, 0.88), (0.22, 0.88));
+    }
+
+    #[test]
+    fn hsv_roundtrip() {
+        for (r, g, b) in SWATCHES {
+            let (r2, g2, b2) = Hsv::from_rgb(r, g, b).rgb();
+            assert!((r - r2).abs() < 1e-3 && (g - g2).abs() < 1e-3 && (b - b2).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn clamps_and_density() {
+        let l = Looks { width: 50.0, bar_height: 200.0, icon_size: 60.0, density: "compact".into(), bar_radius: 999.0, ..Looks::default() };
+        let m = l.metrics();
+        assert_eq!(m.width, 360.0);
+        assert_eq!(m.bar_h, 96.0);
+        assert_eq!(m.bar_radius, 48.0);
+        assert!(m.row_h >= m.icon + 8.0);
+    }
+
+    #[test]
+    fn bounce_and_speed() {
+        let a = Animations { speed: 2.0, bounce: 0.0, ..Animations::default() };
+        assert_eq!(a.spring(&a.pop_in, 0.36, 0.68), (0.18, 1.0));
+        let b = Animations { bounce: 1.0, ..Animations::default() };
+        let (_, d) = b.spring(&b.pop_in, 0.36, 0.68);
+        assert!(d < 0.68);
+    }
+
+    #[test]
+    fn rules_pick_profiles() {
+        let ps = vec![Profile::default(), Profile { name: "Night".into(), ..Profile::default() }, Profile { name: "Battery".into(), ..Profile::default() }, Profile { name: "TV".into(), ..Profile::default() }];
+        let mut r = Rules::default();
+        assert!(r.manual());
+        assert_eq!(choose(&ps, "Default", &r, true, true, "\\\\.\\DISPLAY2").unwrap().name, "Default");
+        r.dark = Some("Night".into());
+        r.battery = Some("Battery".into());
+        r.monitors.insert("\\\\.\\DISPLAY2".into(), "TV".into());
+        assert_eq!(choose(&ps, "Default", &r, true, false, "x").unwrap().name, "Night");
+        assert_eq!(choose(&ps, "Default", &r, false, false, "x").unwrap().name, "Default");
+        assert_eq!(choose(&ps, "Default", &r, true, true, "x").unwrap().name, "Battery");
+        assert_eq!(choose(&ps, "Default", &r, true, true, "\\\\.\\DISPLAY2").unwrap().name, "TV");
+        r.dark = Some("Gone".into());
+        assert_eq!(choose(&ps, "Default", &r, true, false, "x").unwrap().name, "Default");
+    }
+}

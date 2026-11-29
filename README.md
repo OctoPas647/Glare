@@ -45,7 +45,7 @@ Typed in the wrong keyboard layout? `ызщешан` still finds Spotify.
 | Shift+Delete | forget a history entry |
 | Ctrl+K / right-click | everything else you can do with the result: show in Explorer, run as admin, copy path, analyze with WizTree, uninstall, Geek Uninstaller, calculator, Peek |
 | Esc | clear, then close |
-| Ctrl+, | settings file |
+| Ctrl+, | settings window |
 
 ## It learns
 
@@ -89,8 +89,21 @@ on **Ctrl+Alt+Space** meanwhile (`fallback_hotkey`), and takes Alt+Space by itse
 
 ## Settings
 
-`%APPDATA%\Glare\settings.json` (tray → Settings file, or Ctrl+,): hotkey, `fallback_hotkey`, `glass_tint` (0 = ultra-clear,
-1 = fully tinted), `refraction`, `blur`, `show_borders`, `live_backdrop`, `performance`, excluded paths, and more.
+**Ctrl+,** in the bar, tray → **Settings…**, or type `settings` — and `settings blur`, `settings width`, … jumps
+straight to one. A glass window with **Looks**, **Behaviour**, **Integrations** and **About** and a search box.
+Everything changes live: while you're on Looks, the real bar sits in the top-left corner with a few sample
+results so you see each change (click it to type). Every setting has its own reset; **Ctrl+Z / Ctrl+Y** undo
+and redo.
+
+Looks has size (width, bar height, List height), corners, font and text/icon/row sizes, glass (blur,
+refraction, frost, rim light, borders, light/dark, AMOLED black), accent and glow colours, smoothness
+(Automatic / Full / Balanced / Lite), animations (global speed + bounciness, each animation on/off with its
+own speed), the mouse (category buttons always / on hover / never, row highlight, hover selects, light follows
+the cursor) and position (which monitor, draggable with snapping, remembered per monitor — double-click an
+empty edge of the bar to reset). Save looks as **profiles**, load **presets** (macOS 27, Clear, Frosted, AMOLED,
+Compact, Big), and let profiles switch by themselves in light/dark mode, on battery or per monitor.
+
+Everything is also in `%APPDATA%\Glare\settings.json` (tray → Settings file).
 
 ## Actions, clipboard, PowerShell, AI (builds 2–3)
 
