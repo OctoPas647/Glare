@@ -6,6 +6,7 @@ pub mod engine;
 pub mod extra;
 pub mod layout;
 pub mod matcher;
+pub mod pool;
 pub mod math;
 pub mod quick;
 pub mod result;

@@ -31,7 +31,8 @@ Typed in the wrong keyboard layout? `ызщешан` still finds Spotify.
 
 | Key | Does |
 |-----|------|
-| Enter | open / run (on an answer: copy it) |
+| Enter | open / run (on an answer: copy it). An app that's already open is **switched to** — its last used window comes to the front, like Alt+Tab |
+| Shift+Enter | open a new window of the app, even if it's already open (`"switch_to_open": false` makes this the default) |
 | Ctrl+Enter | show in Explorer (on an answer: open it in Windows Calculator) |
 | Ctrl+Shift+Enter on an answer | graph it in Desmos (copied, paste with Ctrl+V) |
 | Shift+Space / Ctrl+Y | Peek: big preview of the selection (QuickLook if you have it) |
@@ -55,6 +56,13 @@ standby memory only. Everything stays in `%LOCALAPPDATA%\Glare\glare.db`; nothin
 unless you pick "Search the web".
 
 ## Fast on any PC
+
+Glare searches on the CPU's fast cores, like macOS does: on Intel P/E-core CPUs the typing and
+search threads prefer the P-cores and the providers of each keystroke run side by side on them,
+while background work (prewarm, browser refresh, the app list) runs as EcoQoS on the E-cores. On CPUs
+with one core type (e.g. Ryzen) Windows puts the search on the CPU's preferred cores. Animations run
+at your monitor's refresh rate, and holding ↓ moves the highlight together with the list.
+
 
 Glare measures the PC once at start. On a strong PC the glass refracts a live view of what's behind it;
 on a weak one (no GPU, ≤ 4 GB RAM, dual-core — think 3rd-gen i3 with 2 GB) the backdrop is frozen when

@@ -48,6 +48,7 @@ impl AppsProvider {
             .name("glare-apps".into())
             .spawn(move || {
                 com_init_sta();
+                super::qos::background();
                 if let Some(list) = enumerate() {
                     *me.apps.write() = Arc::new(list);
                     *me.loaded.write() = Some(Instant::now());

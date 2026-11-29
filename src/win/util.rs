@@ -186,11 +186,13 @@ pub fn com_init_sta() {
     }
 }
 
+/// Background thread: low disk + CPU priority and EcoQoS (decision 65).
 pub fn lower_thread_io_priority() {
     use windows::Win32::System::Threading::*;
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
     }
+    super::qos::background();
 }
 
 pub fn message_box(text: &str, caption: &str) {

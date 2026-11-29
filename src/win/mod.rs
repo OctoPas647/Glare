@@ -18,6 +18,8 @@ pub mod live;
 pub mod ops;
 pub mod prewarm;
 pub mod programs;
+pub mod qos;
+pub mod running;
 pub mod services;
 pub mod settings;
 pub mod sysinfo;

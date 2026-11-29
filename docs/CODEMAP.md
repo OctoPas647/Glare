@@ -1,7 +1,7 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is at commit `b1b8b60`
-(0.5.x, 2026-11-28, "Fix the crash on every first open"). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.6 =
+Version C, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -45,7 +45,7 @@ No UI framework, no async runtime, no HTTP crate (WinHTTP is used).
 
 ## 2. Process lifecycle — `src/ui/app.rs::run()` (line ~255)
 
-1. Per-monitor DPI v2, COM STA, parse args (`--selftest=`, `--showtest`, `--crashtest`,
+1. Per-monitor DPI v2, COM STA, `qos::ui()` on the UI thread, parse args (`--selftest=`, `--showtest`, `--crashtest`,
    `--background`, `--recovered=<pid>`).
 2. `guard::install` — panic hook + unhandled-exception filter + graphics breadcrumbs.
 3. Install/handoff (`win::install`): a new Glare.exe asks the running one to quit
@@ -54,12 +54,15 @@ No UI framework, no async runtime, no HTTP crate (WinHTTP is used).
 4. `Config::load()` (§7), `Store::open(%LOCALAPPDATA%\Glare\glare.db)`.
 5. Build the `Engine` and add providers (order matters only for ties):
    Apps, Settings, Recent, Files, Quick, Clipboard, Command, AiRow, Live, Browser, then
-   `add_windows_providers` (Everything, programs/uninstall, services, devices, sysinfo, terminal, tools).
+   `add_windows_providers` (Everything, programs/uninstall, services, devices, sysinfo, terminal, tools),
+   then `engine.use_threads(qos::search_helpers(), search_thread_init)` (helper pool, §3).
 6. `prewarm::start()` (one low-I/O-priority thread).
 7. `create_window()` — `WS_POPUP`, `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
    (no taskbar button, drawn only through DirectComposition).
-8. Workers: `spawn_search_worker` (thread `glare-search`), `spawn_icon_worker` (`glare-icons`),
-   clipboard listener, PowerShell runner (`command::Runner`).
+8. Workers: `running::start` (`glare-windows`, open-window snapshots), `spawn_vsync`
+   (`glare-vsync`, animation pacing), `spawn_search_worker` (thread `glare-search`, + helpers
+   `glare-search-1..3`), `spawn_icon_worker` (`glare-icons`), clipboard listener, PowerShell runner.
+   `log(qos::describe())` writes the CPU layout to glare.log.
 9. `init_graphics()` → `Gfx::new` once at start (flat memory, ADR 0003) → `pick_tier()`.
 10. Tray icon, hotkey (`register_hotkey`, fallback `Ctrl+Alt+Space` + retry timer `T_HOTKEY`),
     imports on a thread (UserAssist, typed history), reminder/update timers.
@@ -77,7 +80,9 @@ channels + `PostMessageW(WM_APP_*)`.
 | `WM_APP_RESULTS` | search worker posted results |
 | `WM_APP_ICON` | icon worker posted pixels |
 | `WM_APP_TRAY`, `WM_APP_RELOAD`, `WM_APP_UPDATE`, `WM_APP_REPORT`, `WM_APP_QUIT` | tray, app list reloaded, update found, crash report ready, quit |
-| `T_ANIM` (8 ms) | animation tick while anything moves (`start_anim`/`tick_anim`) |
+| `WM_APP_TICK` (WM_APP+10) | one animation frame, posted by `glare-vsync` once per monitor refresh (coalesced by `TICK_QUEUED`) |
+| `T_ANIM` | 8 ms animation tick only when the vsync thread couldn't start; otherwise a 50 ms safety net that ticks only if no frame came for 40 ms |
+| `T_LIVE` (10 ms, low-priority WM_TIMER) | starts live capture after the first frame, once no input is waiting (`start_live`) |
 | `T_CARET` (530 ms) | caret blink |
 | `T_TRIM` | 1.5 s after hide: drop big thumbnails only |
 | `T_STARTUP`, `T_REMIND`, `T_AI`, `T_UPDATE`, `T_HOTKEY`, `T_SHOWTEST` | startup work, reminders, AI idle stop, update check, hotkey retry, CI show test |
@@ -95,8 +100,10 @@ channels + `PostMessageW(WM_APP_*)`.
 - GDI snapshot of what's behind (`capture::Snap::grab`) → `upload_backdrop` → `blur_backdrop`,
   before the window is visible.
 - Resets the editor/results/springs (opens as the bar alone, decision 33).
-- Full tier + `live_backdrop` + level allows → `capture::Live::start` (Windows.Graphics.Capture of
-  that monitor, Glare excluded from capture).
+- Stores `mon`/`mon_origin` and sets `T_LIVE`; **live capture no longer starts inside `show()`**.
+  `start_live()` runs from that low-priority timer (Full tier + `live_backdrop` + level allows →
+  `capture::Live::start`), so the first frame (on the snapshot, same look) and typing never wait for it.
+- `running::refresh()` — background snapshot of open windows for switch-to-app.
 - `open_s` spring 0.94 → 1.0 + fade, applied as a **DirectComposition transform** (`gfx.set_visual`)
   so the pop-in costs no redraw.
 - `SetForegroundWindow` + focus, caret timer, `search()` with the empty text.
@@ -104,20 +111,29 @@ channels + `PostMessageW(WM_APP_*)`.
 ### Hide — `hide()` / `finish_hide()`
 Drops live capture, 140 ms shrink + fade (`tick_anim`), then `SW_HIDE`. No working-set trim.
 
-### Typing — `key_down` (~2567), `char_input` (~2748), `edited()` (~2163)
+### Typing — `key_down`, `char_input`, `edited()`
+`WM_KEYDOWN` sets `key_repeat` from lParam bit 30 (held key); `WM_KEYUP` clears it and resets the
+scroll spring.
 `ui/editor.rs` is the text model (chars, caret, selection, word jumps). Every edit calls `search()`.
 
 ### Search — `App::search()` + `spawn_search_worker()` (~1020)
 - UI thread: cancels the previous request (`AtomicBool`), bumps `gen`, sends `SearchReq`.
 - Worker: drains to the newest request, `Query::parse` (prefixes like `docs:`, `command:`, `ai:`,
   filter Ctrl+1–4).
-  1. **fast pass**: `engine.search(q, slow=false)` — all non-slow providers, **sequentially**, on
-     this one thread → `engine.rank` → post.
+  1. **fast pass**: `engine.search_fast(q)` — the accepting non-slow providers are dealt
+     round-robin over the worker + its helper pool (`search/pool.rs`, persistent threads, 0–3 of
+     them by `qos::search_helpers()`), results put back in provider order (identical ranking to one
+     thread; unit test `parallel_fast_pass_matches_one_thread`) → `engine.rank` → post.
   2. **slow pass** (index, Everything, network): waits 110 ms of no typing (debounce), then
      `engine.search(q, slow=true)` — slow providers **in parallel with `std::thread::scope`** when the
      PC has ≥ 4 threads — merged with fast results, ranked, posted again.
 - Ghost completion (`search/complete.rs`) and inline math answer are computed here.
-- Threads have **no priority / CPU-set / QoS settings** today (relevant to the "use P-cores" request).
+- **QoS** (`win/qos.rs`, decision 65): worker, helpers and slow-pass threads call
+  `search_thread_init` = COM MTA + `qos::interactive()` (power throttling off = high QoS, selected
+  CPU sets = the highest `EfficiencyClass` cores on hybrid CPUs, priority above normal). UI and vsync
+  threads: `qos::ui()` (same, normal priority). Background threads (`util::lower_thread_io_priority`
+  callers: prewarm, browsers, settings index; plus the app-list/import thread and the update
+  check): `qos::background()` = EcoQoS. One core type (Ryzen): no CPU sets, QoS only.
 
 ### Ranking — `search/engine.rs::rank`
 De-dup by key → learning boost (`Store::boost`, per-prefix picks with 30-day half-life) → Top Hit →
@@ -132,10 +148,17 @@ staggered birth time (22 ms apart, max 8); keeps selection on the same key if th
 ### Enter — `execute()` → `execute_result()` (~2264 / 2289) → `win/actions.rs::execute`
 - Confirm rows (`r.confirm`) need a second Enter.
 - `record_pick` (learning), add to history, `hide()`, then run the `Action`.
-- **Apps**: `Action::LaunchApp { parsing, exe }` → `shell_open("shell:AppsFolder\\<parsing>")`
-  (admin: `runas` on the exe). **There is no "switch to the already-open window" logic today** —
-  it always asks the shell to launch (single-instance apps then activate themselves; others open a
-  second window).
+- **Apps** (decision 62): if `cfg.switch_to_open` and no Ctrl/Shift and the row isn't Ctrl+K's
+  `menu:new`: `running::find(parsing, exe)` → `running::activate(hwnd)` right after `hide()` starts
+  the close animation. Otherwise `Action::LaunchApp` → `shell_open("shell:AppsFolder\\<parsing>")`
+  (admin: `runas` on the exe). Shift+Enter = always new.
+- `win/running.rs`: snapshot of Alt+Tab-eligible windows (visible, not cloaked, not tool/owned,
+  titled; Glare, desktop and taskbar excluded) in Z-order with exe + AUMIDs (window property,
+  packaged process, Store-app CoreWindow child). `prefetch` resolves the exe behind AUMID-only Start
+  entries (`System.Link.TargetParsingPath`) while you type (`on_results`, top 4 rows). `pick` =
+  first non-minimised match (most recently used), else a minimised one; snapshot older than 2 s is
+  retaken. `activate` = `ShowWindowAsync(SW_RESTORE)` if minimised + `SetForegroundWindow`
+  (fallback `SwitchToThisWindow`).
 - Ctrl+Enter: reveal in Explorer; Ctrl+Shift+Enter: run as admin; `Action::Do` → `win/ops.rs` on a
   background thread.
 
@@ -182,18 +205,24 @@ Springs created in `run()` (~line 398):
 | `content` | 0.22 | 1.0 | list ↔ output/peek fade |
 
 Plus: row birth fade+slide (220 ms, `ease_out`), close 140 ms. Windows "Animation effects" off →
-everything jumps (`self.motion`). `tick_anim` runs on `T_ANIM` = `SetTimer(8 ms)`, but Windows timers
-have ~15.6 ms resolution, so animation actually ticks at ≈ 64 Hz and is not synced to the monitor's
-refresh.
+everything jumps (`self.motion`).
+**Pacing** (decision 68): `start_anim` sets `ANIM_WANTED`, stores the bar's centre in `VSYNC_AT` and
+unparks `glare-vsync`, which waits on `IDXGIOutput::WaitForVBlank` of the monitor under the bar
+(outputs re-enumerated when `VSYNC_EPOCH` changes on `WM_DISPLAYCHANGE`), never faster than 3.5 ms
+(8 ms without an output), and posts `WM_APP_TICK`. `stop_anim` clears the flag (thread parks).
+`Spring::retune(response, damping)` changes a spring's speed without a jump.
 
 ### Selection & scrolling — `move_sel()` (~2178), `retarget()` (~1790), `ensure_visible()` (~2245)
-Arrow key → `selected ± 1` → `retarget`: `sel_y.to(row y)` and `ensure_visible` → `scroll.to(...)`.
-Drawing (`view::draw_list`): text at `list_top − scroll.v + y`, highlight at
-`list_top − scroll.v + sel_y.v`.
-**Known cause of the "highlight falls behind" bug**: the highlight and the text are driven by two
-different springs (0.22 s vs 0.28 s, different damping). When the list scrolls, the text follows
-`scroll` while the highlight follows `sel_y`, so they drift apart; holding ↓ (key repeat ≈ 30/s)
-retargets both every ~33 ms and the highlight never catches up. Mouse wheel: `wheel()` (~2856).
+Arrow key → `selected ± 1` → `retarget`. Drawing (`view::draw_list`): text at
+`list_top − scroll.v + y`, highlight at `list_top − scroll.v + sel_y.v`.
+**Locked + glide** (decision 68, fixes "highlight falls behind"): `retarget` runs `ensure_visible`
+*first*; if the scroll target moved or the scroll spring is still moving, `sel_y`/`sel_h` are
+**set** to the row (highlight and text then share one spring, `scroll`, and move as one piece);
+only when nothing scrolls does `sel_y` glide (`to`). While a key is held (`key_repeat`),
+`move_sel` retunes `scroll` to 0.07 s (`SCROLL_RESPONSE_HELD`, normal `SCROLL_RESPONSE` 0.28 s) and
+`ensure_visible` keeps one `ROW_H` of room past the selection, so the selected row never slides
+out of view. (Before: two springs, 0.22 s vs 0.28 s, drifted apart and never caught up at ~30
+repeats/s.) Mouse wheel: `wheel()`.
 
 ### Hover
 `mouse_move` / `mouse_leave` (~2824/2846) with `TrackMouseEvent`; `mouse_in_bar` drives the `chips`
@@ -215,6 +244,7 @@ spring (buttons only while hovering the bar). Row hover = `hover` index → ligh
 | `quick.rs` | timers, reminders, system actions, quick create, Quick Keys |
 | `extra.rs` | clipboard rows, `command:` row + risky-command list, "Look with LLM" row, secret detection |
 | `complete.rs` | Tab ghost completion (top result → history → EN/BG word lists) |
+| `pool.rs` | persistent helper threads for the fast pass; `map` keeps job order, survives a panic |
 | `layout.rs` | wrong-keyboard-layout fixer |
 | `emoji.rs` | emoji search |
 
@@ -234,7 +264,9 @@ Executors/helpers: `actions.rs` (runs an `Action`), `ops.rs` (`Action::Do` off-t
 paste-back via `SetForegroundWindow(prev)`), `command.rs` (fresh PowerShell per command, streamed),
 `ai.rs` (llama.cpp on demand / OpenRouter), `creds.rs` (Credential Manager), `http.rs` (WinHTTP),
 `icons.rs` (exact-pixel shell icons/thumbnails), `prewarm.rs`, `import.rs` (UserAssist, typed history),
-`layouts.rs`, `install.rs`, `update.rs` (GitHub Releases), `util.rs` (wide strings, shell_open, …).
+`layouts.rs`, `install.rs`, `update.rs` (GitHub Releases), `util.rs` (wide strings, shell_open, …),
+`qos.rs` (CPU topology from `GetSystemCpuSetInformation`, thread QoS), `running.rs` (open windows,
+switch-to-app).
 
 ---
 
@@ -258,6 +290,7 @@ next render; others (providers, quick keys, hotkey) are read only at start.
 | `web_search_url`, `default_city`, `default_currency` | Google / Sofia / EUR | Web, Live |
 | `excluded_paths`, `max_file_results` | AppData, node_modules, .git, … / 12 | Files |
 | `prewarm_top_apps` | 8 | prewarm at start |
+| `switch_to_open` | true | `execute_result` (Enter switches to an open app) |
 | `ai_endpoint`, `ai_server_exe`, `ai_model_path`, `ai_idle_minutes`, `ai_tab_completion`, `ai_provider`, `openrouter_model` | local llama.cpp, 10 min, off | `ai.rs` |
 | `quick_keys` | yt, gh, maps, tr | Quick |
 
@@ -299,8 +332,10 @@ ghost completion sources (21), `kill` double-Enter (55), update check daily (26)
 | animation feel | spring constants in `run()` (~398), `tick_anim` |
 | selection/scroll behaviour | `move_sel`, `retarget`, `ensure_visible`, `view::draw_list` |
 | hover behaviour | `mouse_move`, `mouse_leave`, `chips` spring, `view::draw` chips |
-| what Enter does for an app | `win/actions.rs::execute` (`Action::LaunchApp`) |
-| search threading | `spawn_search_worker`, `Engine::search` |
+| what Enter does for an app | `execute_result` (switch, `win/running.rs`), `win/actions.rs::execute` (launch) |
+| search threading | `spawn_search_worker`, `Engine::search_fast` / `search`, `search/pool.rs` |
+| thread QoS / P-cores | `win/qos.rs` (`ui`, `interactive`, `background`, `search_helpers`) |
+| animation frame pacing | `spawn_vsync`, `start_anim` / `stop_anim`, `WM_APP_TICK` |
 | a new setting | `config.rs` (field + default), then read it where it's used |
 | a new provider | implement `Provider` in `search/` (pure) or `win/` (Windows), `engine.add` in `run()` |
 
@@ -309,3 +344,9 @@ ghost completion sources (21), `kill` double-Enter (55), update check daily (26)
 ## Change log
 
 - 2026-11-29 — this file created from the code at `b1b8b60`. No code changed.
+- 2026-11-29 — **Version C (0.6)**: locked + glide selection and held-key scrolling (`retarget`,
+  `ensure_visible`, `Spring::retune`); vblank-paced animation (`spawn_vsync`, `WM_APP_TICK`);
+  switch to an open app on Enter, Shift+Enter / Ctrl+K "Open a new window" for a new one
+  (`win/running.rs`, `switch_to_open`); live capture deferred to `T_LIVE`; Apple-style QoS
+  (`win/qos.rs`) and the parallel fast pass (`search/pool.rs`, `Engine::search_fast`); self-test
+  reports CPU layout, parallel vs one-thread timing and the open-window scan; show test holds ↓.

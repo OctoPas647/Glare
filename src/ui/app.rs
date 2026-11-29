@@ -16,7 +16,7 @@ use crate::search::result::*;
 use crate::search::store::Store;
 use crate::search::extra::{AiRowProvider, ClipboardProvider, CommandProvider};
 use crate::search::quick::QuickProvider;
-use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, install, layouts, live, ops, prewarm, programs, services, settings, sysinfo, system, terminal, tools, update, util};
+use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +52,13 @@ const T_UPDATE: usize = 7;
 const T_HOTKEY: usize = 8;
 /// `--showtest`: drives the real app through open → search → close → reopen (CI)
 const T_SHOWTEST: usize = 9;
+/// start live capture once the first frame is on screen and no input is waiting (decision 69)
+const T_LIVE: usize = 10;
+/// list scroll spring: normal, and while an arrow key is held (decision 68)
+const SCROLL_RESPONSE: f32 = 0.28;
+const SCROLL_RESPONSE_HELD: f32 = 0.07;
+/// an animation frame, paced by the monitor's vertical blank (decision 68)
+const WM_APP_TICK: u32 = WM_APP + 10;
 static SHOWTEST_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WM_APP_UPDATE: u32 = WM_APP + 8;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
@@ -230,6 +237,11 @@ struct App {
     mouse_in_bar: bool,
     tracking_mouse: bool,
     swallow_space: bool,
+    /// the last WM_KEYDOWN was an auto-repeat (a held key)
+    key_repeat: bool,
+    /// the monitor the bar is open on (live capture starts on it right after the first frame)
+    mon: HMONITOR,
+    mon_origin: (i32, i32),
 
     runner: Arc<command::Runner>,
     out_tx: Sender<command::Out>,
@@ -257,6 +269,7 @@ pub fn run() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     util::com_init_sta();
+    qos::ui();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let selftest = args.iter().find(|a| a.starts_with("--selftest")).cloned();
     let crashtest = args.iter().any(|a| a == "--crashtest");
@@ -330,6 +343,7 @@ pub fn run() {
     let browser = browser::BrowserProvider::new();
     engine.add(browser.clone());
     add_windows_providers(&mut engine, &apps, &cfg);
+    engine.use_threads(qos::search_helpers(), Some(search_thread_init));
     let engine = Arc::new(engine);
     *crate::search::extra::AI_LABEL.write() = ai::provider_label(&cfg);
 
@@ -342,6 +356,9 @@ pub fn run() {
     }
     guard::set_window(hwnd);
     crash::collect_system_info_later();
+    running::start(hwnd);
+    spawn_vsync(hwnd);
+    log(&qos::describe());
 
     // workers
     let (req_tx, req_rx) = unbounded::<SearchReq>();
@@ -399,7 +416,7 @@ pub fn run() {
         panel: Spring::new(0.0, 0.34, 0.86),
         sel_y: Spring::new(0.0, 0.22, 0.88),
         sel_h: Spring::new(0.0, 0.22, 0.9),
-        scroll: Spring::new(0.0, 0.28, 1.0),
+        scroll: Spring::new(0.0, SCROLL_RESPONSE, 1.0),
         chips: Spring::new(0.0, 0.24, 1.0),
         echo_t: Spring::new(1.0, 0.2, 1.0),
         content: Spring::new(1.0, 0.22, 1.0),
@@ -427,6 +444,9 @@ pub fn run() {
         mouse_in_bar: false,
         tracking_mouse: false,
         swallow_space: false,
+        key_repeat: false,
+        mon: HMONITOR::default(),
+        mon_origin: (0, 0),
         runner: command::Runner::new(),
         out_tx,
         out_rx,
@@ -709,6 +729,38 @@ fn self_test(out: &str) -> i32 {
         let pass = !res.is_empty() && (expect.is_empty() || top.starts_with(expect));
         check(&format!("search '{q}'"), pass, format!("{} results in {:?}, top = {top}", res.len(), t.elapsed()), &mut r);
     }
+    // Version C: QoS + parallel fast pass on the fast cores, open-window scan (decisions 62, 65)
+    let _ = writeln!(r, "[INFO] {}", qos::describe());
+    {
+        let queries = ["notepad", "s", "set", "control", "2+2*3"];
+        let time_fast = |e: &Engine, c: &Arc<AtomicBool>| {
+            let t = Instant::now();
+            let mut keys = Vec::new();
+            for _ in 0..10 {
+                for q in queries {
+                    let qq = Query::parse(q, Filter::None);
+                    // the top rows (the tail can differ by a recent file between runs)
+                    keys.push(e.rank(&qq, e.search_fast(&qq, c)).into_iter().take(3).map(|x| x.key).collect::<Vec<_>>());
+                }
+            }
+            (t.elapsed() / (10 * queries.len() as u32), keys)
+        };
+        let c = Arc::new(AtomicBool::new(false));
+        let (one_t, one_k) = time_fast(&engine, &c);
+        engine.use_threads(qos::search_helpers(), Some(search_thread_init));
+        let (many_t, many_k) = time_fast(&engine, &c);
+        check(
+            "parallel fast pass = one-thread results",
+            one_k == many_k,
+            format!("{} helpers: {many_t:?} per search vs {one_t:?} on one thread", engine.helper_threads()),
+            &mut r,
+        );
+    }
+    let t = Instant::now();
+    let wins = running::scan_now();
+    let sw = running::find("Microsoft.Windows.Explorer", None);
+    check("open-window scan", true, format!("{} switchable windows in {:?}, Explorer window: {}", wins.len(), t.elapsed(), sw.is_some()), &mut r);
+
     let qq = Query::parse("spo", Filter::None);
     let g = complete::complete(&qq.text, Some("Spotify"), &store);
     check("tab completion", g.as_deref() == Some("tify"), format!("{g:?}"), &mut r);
@@ -1022,7 +1074,7 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
     std::thread::Builder::new()
         .name("glare-search".into())
         .spawn(move || {
-            util::com_init_mta();
+            search_thread_init();
             while let Ok(mut req) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
                     req = newer;
@@ -1038,7 +1090,7 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                         }
                         return;
                     }
-                    let fast = engine.search(&q, false, &req.cancel);
+                    let fast = engine.search_fast(&q, &req.cancel);
                     if req.cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -1090,6 +1142,86 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
             }
         })
         .ok();
+}
+
+/// Every thread that searches: COM (MTA) + high QoS on the fast cores (decision 65).
+fn search_thread_init() {
+    util::com_init_mta();
+    qos::interactive();
+}
+
+// ---------------- animation pacing (decision 68) ----------------
+// Windows timers tick every ~15.6 ms at best (≈ 64 Hz) and drift against the screen. While
+// something moves, a small thread waits for the monitor's vertical blank and posts one
+// WM_APP_TICK per refresh (coalesced: never more than one waiting), so springs advance once per
+// frame the monitor actually shows — 60, 144 or 240 Hz. Idle, the thread sleeps (parked).
+
+static ANIM_WANTED: AtomicBool = AtomicBool::new(false);
+static TICK_QUEUED: AtomicBool = AtomicBool::new(false);
+static VSYNC: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+/// bar position in screen pixels (which monitor to wait on), packed x << 32 | y
+static VSYNC_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// bumped on WM_DISPLAYCHANGE: find the outputs again
+static VSYNC_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn spawn_vsync(hwnd: HWND) {
+    let hv = hwnd.0 as isize;
+    let t = std::thread::Builder::new().name("glare-vsync".into()).stack_size(128 * 1024).spawn(move || {
+        qos::ui();
+        let mut outputs: Vec<(RECT, windows::Win32::Graphics::Dxgi::IDXGIOutput)> = Vec::new();
+        let mut epoch = u32::MAX;
+        let mut last = Instant::now();
+        loop {
+            if !ANIM_WANTED.load(Ordering::Acquire) {
+                std::thread::park();
+                continue;
+            }
+            let e = VSYNC_EPOCH.load(Ordering::Relaxed);
+            if e != epoch {
+                epoch = e;
+                outputs = crate::catch::guarded("vsync", dxgi_outputs).unwrap_or_default();
+            }
+            let at = VSYNC_AT.load(Ordering::Relaxed);
+            let (x, y) = ((at >> 32) as i32, at as i32);
+            let out = outputs.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).or(outputs.first());
+            let waited = out.map(|(_, o)| unsafe { o.WaitForVBlank().is_ok() }).unwrap_or(false);
+            // no output (remote desktop) or a vblank that didn't wait: never spin faster than 240 Hz
+            let min = Duration::from_micros(if waited { 3_500 } else { 8_000 });
+            let el = last.elapsed();
+            if el < min {
+                std::thread::sleep(min - el);
+            }
+            last = Instant::now();
+            if ANIM_WANTED.load(Ordering::Acquire) && !TICK_QUEUED.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_TICK, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+    if let Ok(h) = t {
+        let _ = VSYNC.set(h.thread().clone());
+    }
+}
+
+fn dxgi_outputs() -> Vec<(RECT, windows::Win32::Graphics::Dxgi::IDXGIOutput)> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let mut v = Vec::new();
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return v };
+        let mut ai = 0;
+        while let Ok(ad) = f.EnumAdapters1(ai) {
+            let mut oi = 0;
+            while let Ok(o) = ad.EnumOutputs(oi) {
+                if let Ok(d) = o.GetDesc() {
+                    v.push((d.DesktopCoordinates, o));
+                }
+                oi += 1;
+            }
+            ai += 1;
+        }
+    }
+    v
 }
 
 fn spawn_icon_worker(rx: Receiver<IconReq>, tx: Sender<IconResp>, hwnd: HWND) {
@@ -1167,6 +1299,9 @@ fn build_menu(r: &SearchResult, quicklook: bool) -> Vec<SearchResult> {
         }
     }
     if is_app {
+        if let Action::LaunchApp { .. } = &r.action {
+            add("new", "Open a new window (Shift+Enter)".into(), '\u{E8A7}', r.action.clone(), false);
+        }
         add("uninstall", format!("Uninstall {}…", r.title), '\u{E74D}', Action::SetQuery(format!("uninstall {}", r.title)), false);
         add("geek", "Clean up with Geek Uninstaller".into(), '\u{E74D}', Action::Do { op: "geek".into(), arg: if path.is_none() { "store".into() } else { String::new() } }, false);
     }
@@ -1324,6 +1459,13 @@ impl App {
             }
             2 => {
                 self.move_sel(1);
+                // a held ↓ (auto-repeat): the fast scroll path and the locked highlight
+                self.key_repeat = true;
+                for _ in 0..6 {
+                    self.move_sel(1);
+                }
+                self.key_repeat = false;
+                self.scroll.retune(SCROLL_RESPONSE, 1.0);
                 self.render();
             }
             3 => {
@@ -1533,19 +1675,14 @@ impl App {
                 self.content.set(1.0);
                 self.mouse_in_bar = false;
                 self.region_h = -1;
-                if self.cfg.live_backdrop && self.tier == Tier::Full && self.level.allows_live() && !self.live_failed {
-                    if let Some(g) = &self.gfx {
-                        let _live = guard::enter(Stage::LiveStart);
-                        match Live::start(&g.dxgi_device, mon, (mi.rcMonitor.left, mi.rcMonitor.top), self.hwnd) {
-                            Ok(l) => self.live = Some(l),
-                            Err(e) => {
-                                // frozen glass for the rest of this run instead of retrying every open
-                                self.live_failed = true;
-                                log(&format!("live capture unavailable, using a snapshot: {e:?}"));
-                            }
-                        }
-                    }
-                }
+                // Live capture takes a moment to start, so it no longer sits between Alt+Space and
+                // the first frame: the bar appears on the snapshot (which looks the same), and
+                // capture starts from a low-priority timer once no input is waiting (decision 69).
+                self.mon = mon;
+                self.mon_origin = (mi.rcMonitor.left, mi.rcMonitor.top);
+                SetTimer(Some(self.hwnd), T_LIVE, USER_TIMER_MINIMUM, None);
+                // which windows are open, for Enter → switch to the app (decision 62)
+                running::refresh();
             }
             self.visible = true;
             self.opened_at = Instant::now();
@@ -1580,6 +1717,27 @@ impl App {
         }
     }
 
+    /// Live glass (Full tier): start capturing the monitor behind the bar.
+    fn start_live(&mut self) {
+        if !self.visible || self.closing.is_some() || self.live.is_some() {
+            return;
+        }
+        if !(self.cfg.live_backdrop && self.tier == Tier::Full && self.level.allows_live() && !self.live_failed) {
+            return;
+        }
+        if let Some(g) = &self.gfx {
+            let _live = guard::enter(Stage::LiveStart);
+            match Live::start(&g.dxgi_device, self.mon, self.mon_origin, self.hwnd) {
+                Ok(l) => self.live = Some(l),
+                Err(e) => {
+                    // frozen glass for the rest of this run instead of retrying every open
+                    self.live_failed = true;
+                    log(&format!("live capture unavailable, using a snapshot: {e:?}"));
+                }
+            }
+        }
+    }
+
     /// Starts the close animation (a quick shrink + fade); the window hides when it ends.
     fn hide(&mut self) {
         if !self.visible || self.closing.is_some() {
@@ -1602,10 +1760,10 @@ impl App {
         self.visible = false;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            let _ = KillTimer(Some(self.hwnd), T_LIVE);
             SetTimer(Some(self.hwnd), T_TRIM, 1500, None);
         }
-        self.anim_running = false;
+        self.stop_anim();
         self.peek = None;
         self.mouse_in_bar = false;
         self.tracking_mouse = false;
@@ -1624,9 +1782,29 @@ impl App {
         if !self.anim_running {
             self.anim_running = true;
             self.last_tick = Instant::now();
-            unsafe {
-                SetTimer(Some(self.hwnd), T_ANIM, 8, None);
+            match VSYNC.get() {
+                Some(t) => {
+                    let (x, y) = ((self.win.left + self.win.right) / 2, (self.win.top + self.win.bottom) / 2);
+                    VSYNC_AT.store(((x as i64) << 32) | (y as u32 as i64), Ordering::Relaxed);
+                    ANIM_WANTED.store(true, Ordering::Release);
+                    t.unpark();
+                    // safety net only: ticks if the vblank wait ever stalls (monitor asleep)
+                    unsafe {
+                        SetTimer(Some(self.hwnd), T_ANIM, 50, None);
+                    }
+                }
+                None => unsafe {
+                    SetTimer(Some(self.hwnd), T_ANIM, 8, None);
+                },
             }
+        }
+    }
+
+    fn stop_anim(&mut self) {
+        self.anim_running = false;
+        ANIM_WANTED.store(false, Ordering::Release);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_ANIM);
         }
     }
 
@@ -1700,10 +1878,7 @@ impl App {
 
         self.render();
         if !moving {
-            self.anim_running = false;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_ANIM);
-            }
+            self.stop_anim();
         }
     }
 
@@ -1762,6 +1937,12 @@ impl App {
         }
         self.retarget(was_empty);
         self.request_icons();
+        // apps known only by an AUMID: find their exe now, so Enter can switch at once
+        for r in self.results.iter().take(4) {
+            if let Action::LaunchApp { parsing, exe: None } = &r.action {
+                running::prefetch(parsing);
+            }
+        }
         // likely pick -> warm it up
         if let Some(top) = self.results.first() {
             if top.final_score >= 0.85 {
@@ -1791,8 +1972,15 @@ impl App {
         let footer = !self.footer_text().is_empty();
         let target = if self.stream_visible() || self.peek.is_some() { view::MAX_PANEL_H } else { view::panel_height_for(&self.lines, &self.results, footer) };
         self.panel.to(target);
+        // Scroll first: when the List has to move, the highlight is locked to its row and moves
+        // with the text as one piece (both are drawn at `y - scroll`). It glides on its own only
+        // between rows that are already visible. Two separate springs here made it fall behind
+        // while ↓ was held (decision 68).
+        let before = self.scroll.target;
+        self.ensure_visible();
+        let scrolling = (self.scroll.target - before).abs() > 0.5 || !self.scroll.settled();
         if let Some((y, h)) = view::row_y(&self.lines, &self.results, self.selected) {
-            if jump || self.sel_h.v < 1.0 {
+            if jump || self.sel_h.v < 1.0 || scrolling {
                 self.sel_y.set(y);
                 self.sel_h.set(h);
             } else {
@@ -1800,7 +1988,6 @@ impl App {
                 self.sel_h.to(h);
             }
         }
-        self.ensure_visible();
         self.start_anim();
     }
 
@@ -2182,6 +2369,8 @@ impl App {
         let n = self.results.len() as i32;
         self.selected = (self.selected as i32 + delta).clamp(0, n - 1) as usize;
         self.navigated = true;
+        // held key: the list keeps up with the selection (and scrolls a row ahead, below)
+        self.scroll.retune(if self.key_repeat { SCROLL_RESPONSE_HELD } else { SCROLL_RESPONSE }, 1.0);
         self.update_echo();
         self.retarget(false);
         if self.peek.is_some() {
@@ -2246,14 +2435,17 @@ impl App {
         let max = (view::content_height(&self.lines, &self.results) - self.view_height()).max(0.0);
         if let Some((y, h)) = view::row_y(&self.lines, &self.results, self.selected) {
             let view_h = self.view_height();
+            // while a key is held, keep one row of room past the selection so the scroll spring's
+            // small lag never hides the highlighted row
+            let ahead = if self.key_repeat && view_h >= 3.0 * view::ROW_H { view::ROW_H } else { 0.0 };
             let mut target = self.scroll.target;
             // include the section header above the first row of a section
             let header_above = self.selected > 0 && self.lines.iter().position(|l| matches!(l, Line::Row(i) if *i == self.selected)).map(|p| p > 0 && matches!(self.lines[p - 1], Line::Header(_))).unwrap_or(false);
             let top = if self.selected == 0 { 0.0 } else if header_above { y - view::HEADER_H } else { y };
-            if top < target {
-                target = top.max(0.0);
-            } else if y + h > target + view_h {
-                target = y + h - view_h;
+            if top - ahead < target {
+                target = (top - ahead).max(0.0);
+            } else if y + h + ahead > target + view_h {
+                target = y + h + ahead - view_h;
             }
             self.scroll.to(target.clamp(0.0, max));
         } else {
@@ -2443,6 +2635,17 @@ impl App {
             self.store.add_history(text.trim(), "glare", None, 1.0);
         }
         self.hide();
+        // already open → bring its window forward, right as the bar starts closing (decision 62);
+        // Shift+Enter (and the Ctrl+K "Open new window" row) always start a new one
+        if let Action::LaunchApp { parsing, exe } = &r.action {
+            if self.cfg.switch_to_open && !ctrl && !shift && r.key != "menu:new" {
+                if let Some(w) = running::find(parsing, exe.as_deref()) {
+                    if running::activate(w) {
+                        return;
+                    }
+                }
+            }
+        }
         if ctrl && !shift {
             let target = r.reveal.clone().or_else(|| match &r.action {
                 Action::Open(p) => Some(p.clone()),
@@ -2952,6 +3155,7 @@ impl App {
 fn spawn_update_check(hwnd: HWND, manual: bool) {
     let hv = hwnd.0 as isize;
     std::thread::spawn(move || {
+        qos::background();
         let u = update::check();
         *UPDATE_FOUND.lock() = u;
         unsafe {
@@ -3080,6 +3284,13 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             a.on_results();
             LRESULT(0)
         }
+        WM_APP_TICK => {
+            TICK_QUEUED.store(false, Ordering::Release);
+            if a.anim_running {
+                a.tick_anim();
+            }
+            LRESULT(0)
+        }
         WM_APP_ICON => {
             a.on_icons();
             LRESULT(0)
@@ -3143,7 +3354,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         }
         WM_TIMER => {
             match wp.0 {
-                T_ANIM => a.tick_anim(),
+                // with vblank pacing this timer is only a safety net
+                T_ANIM if VSYNC.get().is_none() || a.last_tick.elapsed() > Duration::from_millis(40) => a.tick_anim(),
+                T_LIVE => {
+                    let _ = KillTimer(Some(hwnd), T_LIVE);
+                    a.start_live();
+                }
                 T_CARET => {
                     a.caret_on = !a.caret_on;
                     a.render();
@@ -3180,11 +3396,20 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         }
         WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEWHEEL if a.closing.is_some() => LRESULT(0),
         WM_KEYDOWN => {
+            // bit 30: the key was already down (auto-repeat while held)
+            a.key_repeat = (lp.0 >> 30) & 1 == 1;
             if a.key_down(wp.0 as u16) {
                 LRESULT(0)
             } else {
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+        }
+        WM_KEYUP => {
+            if a.key_repeat {
+                a.key_repeat = false;
+                a.scroll.retune(SCROLL_RESPONSE, 1.0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SYSKEYDOWN => {
             if wp.0 as u16 == VK_F4.0 {
@@ -3243,6 +3468,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         WM_DPICHANGED => LRESULT(0),
         WM_DISPLAYCHANGE => {
             // monitors or GPU changed: rebuild the graphics on the next open
+            VSYNC_EPOCH.fetch_add(1, Ordering::Relaxed);
             a.live = None;
             if !a.visible {
                 a.gfx = None;

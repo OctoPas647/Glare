@@ -105,7 +105,7 @@ Start here for code changes: **`docs/CODEMAP.md`** (what is where and how it wor
 
 Tracked in the grilling session; each answer becomes a row above or an ADR in `docs/adr/`.
 
-### Round 3 (asked 2026-11-29) — settings + speed. Nothing built yet; being grilled.
+### Round 3 (asked 2026-11-29) — settings + speed. Version C built (0.6); D and E still to grill.
 
 Request, in the owner's words (shortened):
 - **Settings**, in two big groups.
@@ -138,6 +138,17 @@ Answers (grilling, 2026-11-29):
 | 70 | Smart home (Version E): **Home Assistant, Xiaomi Mi Home, Google Home** | Q40 |
 | 71 | Self-hosted apps (Version E): **auto-detected in the background** on the owner's own Tailscale devices (Immich, Jellyfin, Nextcloud, Home Assistant, …). This is the one exception to decision 24, limited to his tailnet, and it gets a toggle like everything else | Q41 |
 
+### Decided while building Version C (by Claude, within the answers above)
+
+| # | Decision |
+|---|----------|
+| 72 | "Most recently used window" = first non-minimised match in Z-order (else a minimised one); a window belongs to the app by its AUMID (window or packaged process), its exe (the Start shortcut's target) or, for File Explorer, its Explorer window. Only windows Alt+Tab would show count (other virtual desktops excluded) |
+| 73 | The switch happens the moment the bar starts closing; if Windows refuses to bring the window forward, nothing new is launched (no duplicate) unless activation clearly failed |
+| 74 | Ctrl+K on an app gets "Open a new window (Shift+Enter)"; `switch_to_open: false` in settings makes Enter always open new (until Version D's window has the toggle) |
+| 75 | Fast pass helpers: 0 on PCs with < 4 threads; otherwise fast cores − 1, at most 3 (9700X: 3, 3rd-gen i3: 1). Persistent threads, created once (flat memory) |
+| 76 | Animation pacing waits for the vertical blank of the monitor under the bar; capped at ~285 Hz; a 50 ms timer stays as a safety net if the wait ever stalls |
+| 77 | Holding an arrow key: list scroll spring 0.07 s and one row of look-ahead; single presses keep the 0.28 s feel |
+
 Version D (settings window + Looks) and Version E (toggles + integrations) get their own grilling
 round before they are built.
 
@@ -147,6 +158,9 @@ dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outl
 
 ## Versions after the first three builds
 
+- **Version C (0.6)** — scroll highlight locked to the list while it scrolls + vblank-paced animations,
+  Enter switches to an already-open app (Shift+Enter = new), bar ready sooner (live capture deferred),
+  Apple-style QoS with the fast search pass spread over the P-cores.
 - **Version A (0.2)** — items 1–7: bar-only open, single-column List, selection echo, crisp icons + Peek, new calculator, Spotlight animations, performance tiers + flat memory.
 - **Version B (0.3)** — item 8: OpenRouter, Everything, WizTree, uninstall + Geek, Ctrl+K actions, Windows services/devices/system info/terminal.
 - **0.5.11 — the startup crash, found by the first crash report**: `Snap::free` recursed through `Drop` and overflowed the stack on every first open (since 0.2). Fixed; Glare bugs no longer lower the graphics level; CI runs the real app (`--showtest`).

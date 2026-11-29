@@ -34,6 +34,9 @@ pub struct Config {
 
     /// Apps to prewarm at startup (most used)
     pub prewarm_top_apps: usize,
+    /// Enter on an app that's already open brings its last used window to the front
+    /// (Shift+Enter always opens a new one). false = Enter always opens a new one.
+    pub switch_to_open: bool,
 
     /// AI (build 3). Off by default: only `ai:` or the "Look with LLM" row use it.
     pub ai_endpoint: String,
@@ -80,6 +83,7 @@ impl Default for Config {
             ],
             max_file_results: 12,
             prewarm_top_apps: 8,
+            switch_to_open: true,
             ai_endpoint: "http://127.0.0.1:9931/v1".into(),
             ai_server_exe: String::new(),
             ai_model_path: String::new(),

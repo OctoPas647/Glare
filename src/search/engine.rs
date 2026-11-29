@@ -26,12 +26,34 @@ pub struct Engine {
     pub store: Arc<Store>,
     providers: Vec<Arc<dyn Provider>>,
     /// panics per provider in this run (see `crate::catch`)
-    failures: Mutex<HashMap<&'static str, u32>>,
+    failures: Arc<Mutex<HashMap<&'static str, u32>>>,
+    /// helpers for the fast pass (decision 65); None = one thread
+    pool: Option<super::pool::Pool>,
+    /// runs first on every thread that searches (COM + QoS, set by the Windows layer)
+    thread_init: Option<fn()>,
+}
+
+/// One provider's results. A panic inside it (a bug, odd data on this PC) costs only its results
+/// for this search; after `MAX_PROVIDER_FAILURES` it is switched off for this run.
+fn run_guarded(failures: &Mutex<HashMap<&'static str, u32>>, p: &Arc<dyn Provider>, q: &Query, cancel: &AtomicBool) -> Vec<SearchResult> {
+    let name = p.name();
+    if failures.lock().map(|f| f.get(name).copied().unwrap_or(0) >= MAX_PROVIDER_FAILURES).unwrap_or(false) {
+        return Vec::new();
+    }
+    match crate::catch::guarded(name, || p.search(q, cancel)) {
+        Some(v) => v,
+        None => {
+            if let Ok(mut f) = failures.lock() {
+                *f.entry(name).or_insert(0) += 1;
+            }
+            Vec::new()
+        }
+    }
 }
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Engine {
-        let mut e = Engine { store: store.clone(), providers: Vec::new(), failures: Mutex::new(HashMap::new()) };
+        let mut e = Engine { store: store.clone(), providers: Vec::new(), failures: Arc::new(Mutex::new(HashMap::new())), pool: None, thread_init: None };
         e.add(Arc::new(MathProvider { utc_offset: store.utc_offset() }));
         e.add(Arc::new(HistoryProvider { store }));
         e.add(Arc::new(WebProvider));
@@ -42,22 +64,19 @@ impl Engine {
         self.providers.push(p);
     }
 
-    /// One provider's results. A panic inside it (a bug, odd data on this PC) costs only its
-    /// results for this search; after `MAX_PROVIDER_FAILURES` it is switched off for this run.
+    /// Let the fast pass use `helpers` extra threads (0 = keep it on one thread). `init` runs first
+    /// on each helper and on every slow-pass thread.
+    pub fn use_threads(&mut self, helpers: usize, init: Option<fn()>) {
+        self.thread_init = init;
+        self.pool = super::pool::Pool::new(helpers, init);
+    }
+
+    pub fn helper_threads(&self) -> usize {
+        self.pool.as_ref().map(|p| p.threads()).unwrap_or(0)
+    }
+
     fn run(&self, p: &Arc<dyn Provider>, q: &Query, cancel: &AtomicBool) -> Vec<SearchResult> {
-        let name = p.name();
-        if self.failures.lock().map(|f| f.get(name).copied().unwrap_or(0) >= MAX_PROVIDER_FAILURES).unwrap_or(false) {
-            return Vec::new();
-        }
-        match crate::catch::guarded(name, || p.search(q, cancel)) {
-            Some(v) => v,
-            None => {
-                if let Ok(mut f) = self.failures.lock() {
-                    *f.entry(name).or_insert(0) += 1;
-                }
-                Vec::new()
-            }
-        }
+        run_guarded(&self.failures, p, q, cancel)
     }
 
     /// Providers that failed in this run and how often.
@@ -88,7 +107,18 @@ impl Engine {
             let ps: Vec<&Arc<dyn Provider>> = self.providers.iter().filter(|p| p.slow() && p.accepts(q)).collect();
             if ps.len() > 1 {
                 std::thread::scope(|s| {
-                    let hs: Vec<_> = ps.iter().map(|p| s.spawn(move || self.run(p, q, cancel))).collect();
+                    let init = self.thread_init;
+                    let hs: Vec<_> = ps
+                        .iter()
+                        .map(|p| {
+                            s.spawn(move || {
+                                if let Some(f) = init {
+                                    f();
+                                }
+                                self.run(p, q, cancel)
+                            })
+                        })
+                        .collect();
                     for h in hs {
                         if let Ok(v) = h.join() {
                             out.extend(v);
@@ -110,6 +140,48 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// The fast pass, spread over the helper threads when there are any: providers are dealt out
+    /// round-robin and their results put back in provider order, so ranking is identical to the
+    /// one-thread pass.
+    pub fn search_fast(&self, q: &Query, cancel: &Arc<AtomicBool>) -> Vec<SearchResult> {
+        let Some(pool) = &self.pool else { return self.search(q, false, cancel) };
+        if super::extra::is_secret_query(&q.text) {
+            return self.search(q, false, cancel);
+        }
+        let ps: Vec<(usize, Arc<dyn Provider>)> = self.providers.iter().enumerate().filter(|(_, p)| !p.slow() && p.accepts(q)).map(|(i, p)| (i, p.clone())).collect();
+        let buckets = (pool.threads() + 1).min(ps.len());
+        if buckets <= 1 {
+            return self.search(q, false, cancel);
+        }
+        let mut groups: Vec<Vec<(usize, Arc<dyn Provider>)>> = (0..buckets).map(|_| Vec::new()).collect();
+        for (k, p) in ps.into_iter().enumerate() {
+            groups[k % buckets].push(p);
+        }
+        type Part = Vec<(usize, Vec<SearchResult>)>;
+        let jobs: Vec<Box<dyn FnOnce() -> Part + Send>> = groups
+            .into_iter()
+            .map(|g| {
+                let (q, cancel, failures) = (q.clone(), cancel.clone(), self.failures.clone());
+                Box::new(move || {
+                    let mut part = Vec::with_capacity(g.len());
+                    for (i, p) in g {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        part.push((i, run_guarded(&failures, &p, &q, &cancel)));
+                    }
+                    part
+                }) as Box<dyn FnOnce() -> Part + Send>
+            })
+            .collect();
+        let mut parts: Part = pool.map(jobs).into_iter().flatten().collect();
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
+        parts.sort_by_key(|(i, _)| *i);
+        parts.into_iter().flat_map(|(_, v)| v).collect()
     }
 
     /// Merge fast + slow results, apply learning, choose Top Hit, cap and order sections.
@@ -237,6 +309,22 @@ mod failure_tests {
         std::panic::set_hook(prev);
         // switched off after MAX_PROVIDER_FAILURES, not called again
         assert_eq!(e.failures(), vec![("boom", MAX_PROVIDER_FAILURES)]);
+    }
+
+    #[test]
+    fn parallel_fast_pass_matches_one_thread() {
+        let store = Arc::new(Store::in_memory());
+        let one = Engine::new(store.clone());
+        let mut many = Engine::new(store);
+        many.use_threads(3, None);
+        assert_eq!(many.helper_threads(), 3);
+        let cancel = Arc::new(AtomicBool::new(false));
+        for text in ["2+2", "5 km to mi", "days until 25 dec", "spotify", "x"] {
+            let q = Query::parse(text, Filter::None);
+            let a: Vec<String> = one.rank(&q, one.search(&q, false, &cancel)).into_iter().map(|r| r.key).collect();
+            let b: Vec<String> = many.rank(&q, many.search_fast(&q, &cancel)).into_iter().map(|r| r.key).collect();
+            assert_eq!(a, b, "{text}");
+        }
     }
 }
 

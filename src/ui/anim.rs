@@ -17,6 +17,13 @@ impl Spring {
         Spring { v, vel: 0.0, target: v, k: w * w, c: 2.0 * damping * w }
     }
 
+    /// Change how fast it reacts, keeping its position and speed.
+    pub fn retune(&mut self, response: f32, damping: f32) {
+        let w = std::f32::consts::TAU / response.max(0.01);
+        self.k = w * w;
+        self.c = 2.0 * damping * w;
+    }
+
     /// Jump without animating.
     pub fn set(&mut self, v: f32) {
         self.v = v;
