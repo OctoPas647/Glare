@@ -182,6 +182,8 @@ pub struct Looks {
     pub snap: bool,
     /// default height on the monitor: share of the work area above the bar
     pub top: f32,
+    /// Display Auto-Fit: adapt width (prioritizing a wide bar) and keep the Panel on screen
+    pub fit_to_screen: bool,
     // ---- layout & era (Version D2) ----
     /// "list" (single column) | "pane" (list + preview pane on the right) | "classic" (dropdown
     /// from the top-right corner, category names in a left column)
@@ -233,6 +235,7 @@ impl Default for Looks {
             draggable: true,
             snap: true,
             top: 0.20,
+            fit_to_screen: true,
             layout: "list".into(),
             gap: 8.0,
             pane_split: 0.42,
@@ -269,6 +272,8 @@ pub struct Metrics {
     pub era: u8,
     /// pane layout: the List's share of the width
     pub split: f32,
+    /// true when the Bar is near the bottom of the monitor and the Panel grows upward above it
+    pub flipped: bool,
 }
 
 impl Default for Metrics {
@@ -325,7 +330,62 @@ impl Looks {
                 _ => 0,
             },
             split: self.pane_split.clamp(0.3, 0.7),
+            flipped: false,
         }
+    }
+
+    /// Display Auto-Fit (GLOSSARY: Display Auto-Fit): adapt metrics to the target monitor's work
+    /// area, prioritizing a wider Bar across display sizes, capping Panel height so results never
+    /// extend off the bottom of the screen, and flipping the Panel upward above the Bar when near
+    /// the bottom edge.
+    pub fn fit_for_display(&self, work_w_dip: f32, work_h_dip: f32, avail_below_dip: f32, avail_above_dip: f32, allow_flip: bool) -> Metrics {
+        let mut m = self.metrics();
+        let work_w = work_w_dip.max(360.0);
+        let work_h = work_h_dip.max(240.0);
+        if work_h < 740.0 || work_w < 900.0 {
+            m.margin = 24.0;
+        }
+        let max_w = (work_w - 24.0).max(320.0);
+        if self.fit_to_screen {
+            // Prioritize a wider search bar on larger displays while preserving compact choices
+            // (width < 700) and maximizing comfortable width on smaller / high-DPI screens.
+            let display_boost = if work_w >= 1200.0 {
+                (1.0 + ((work_w - 1200.0) / 1400.0) * 0.35).clamp(1.0, 1.35)
+            } else {
+                1.0
+            };
+            let wide_floor = if self.width >= 700.0 {
+                (work_w * 0.48).clamp(m.width, 980.0)
+            } else {
+                m.width
+            };
+            let preferred_w = (m.width * display_boost).max(wide_floor);
+            m.width = preferred_w.min(max_w).clamp(320.0, 1600.0).round();
+            // On taller screens let the default List breathe slightly; on shorter screens fit cleanly
+            if work_h > 1050.0 && self.list_height >= 420.0 {
+                let extra = ((work_h - 1050.0) * 0.25).min(140.0);
+                m.list_h = (m.list_h + extra).min(900.0).round();
+            }
+        } else {
+            // Even with Fit to screen off, never let the Bar run off the monitor horizontally
+            m.width = m.width.min(max_w).clamp(320.0, 1600.0).round();
+        }
+
+        // Always prevent results from extending off the bottom (or top when flipped) of the monitor
+        let edge_pad = 10.0;
+        let below = (avail_below_dip - edge_pad - m.gap).max(0.0);
+        let above = (avail_above_dip - edge_pad - m.gap).max(0.0);
+        let min_comfortable = (m.row_h * 3.0 + m.header_h + 2.0 * m.pad).min(m.list_h);
+        let min_list = (m.row_h + 2.0 * m.pad).min(m.list_h);
+
+        if allow_flip && below < min_comfortable && above > below + m.row_h {
+            m.flipped = true;
+            m.list_h = m.list_h.min(above.max(min_list)).floor();
+        } else {
+            m.flipped = false;
+            m.list_h = m.list_h.min(below.max(min_list)).floor();
+        }
+        m
     }
 
     /// The era whose glass applies ("" when Era glass is off or the look has no era).
@@ -625,5 +685,44 @@ mod tests {
         assert_eq!(choose(&ps, "Default", &r, true, true, "\\\\.\\DISPLAY2").unwrap().name, "TV");
         r.dark = Some("Gone".into());
         assert_eq!(choose(&ps, "Default", &r, true, false, "x").unwrap().name, "Default");
+    }
+
+    #[test]
+    fn display_auto_fit_prioritizes_wide_bar_and_prevents_offscreen() {
+        let l = Looks::default();
+        // 1920x1080 display: widens bar from 720 while staying comfortably inside work area
+        let fhd = l.fit_for_display(1920.0, 1040.0, 750.0, 200.0, true);
+        assert!(fhd.width > 720.0 && fhd.width <= 1896.0);
+        assert!(!fhd.flipped);
+        assert!(fhd.list_h <= 750.0);
+
+        // 2560x1440 display: wider bar than 1080p
+        let qhd = l.fit_for_display(2560.0, 1400.0, 950.0, 280.0, true);
+        assert!(qhd.width >= fhd.width);
+        assert!(!qhd.flipped);
+
+        // Compact 1366x768 @ 125% (~1092x582 DIP) with limited space below: never goes off screen
+        let small = l.fit_for_display(1092.0, 582.0, 300.0, 120.0, true);
+        assert!(small.width <= 1068.0);
+        assert!(!small.flipped);
+        assert!(small.list_h <= 300.0 - 10.0 - small.gap);
+
+        // Near bottom of screen (< 3 rows below, plenty of room above): flips upward above the bar
+        let bottom = l.fit_for_display(1920.0, 1040.0, 60.0, 820.0, true);
+        assert!(bottom.flipped);
+        assert!(bottom.list_h <= 820.0 - 10.0 - bottom.gap);
+        assert!(bottom.list_h >= 400.0);
+
+        // Narrow portrait screen: clamps bar width cleanly inside monitor
+        let portrait = l.fit_for_display(600.0, 1200.0, 700.0, 200.0, true);
+        assert!(portrait.width <= 576.0);
+        assert!(!portrait.flipped);
+
+        // Fit-to-screen off: keeps configured width when it fits, still prevents bottom overflow
+        let fixed = Looks { fit_to_screen: false, ..Looks::default() };
+        let m = fixed.fit_for_display(1920.0, 1040.0, 260.0, 600.0, true);
+        assert_eq!(m.width, 720.0);
+        assert!(!m.flipped);
+        assert!(m.list_h <= 260.0 - 10.0 - m.gap);
     }
 }

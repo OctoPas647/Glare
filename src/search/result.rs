@@ -234,7 +234,7 @@ pub struct Query {
     pub alt: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Filter {
     #[default]
     None,
@@ -279,9 +279,14 @@ impl Query {
     /// Best match score over the typed text and its other-layout twin.
     pub fn score(&self, candidate: &str) -> f64 {
         let cn = super::matcher::normalize(candidate);
-        let mut s = super::matcher::score_norm(candidate, &cn, &self.norm);
+        self.score_pre(candidate, &cn)
+    }
+
+    /// Best match score when `candidate_norm` was already normalized once at load time.
+    pub fn score_pre(&self, candidate: &str, candidate_norm: &str) -> f64 {
+        let mut s = super::matcher::score_norm(candidate, candidate_norm, &self.norm);
         if let Some(a) = &self.alt {
-            s = s.max(super::matcher::score_norm(candidate, &cn, a) * 0.95);
+            s = s.max(super::matcher::score_norm(candidate, candidate_norm, a) * 0.95);
         }
         s
     }

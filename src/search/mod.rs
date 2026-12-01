@@ -4,6 +4,7 @@ pub mod datecalc;
 pub mod emoji;
 pub mod engine;
 pub mod extra;
+pub mod hotcache;
 pub mod layout;
 pub mod matcher;
 pub mod pool;

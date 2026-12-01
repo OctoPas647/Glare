@@ -1,12 +1,13 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is on `main` (0.10 =
-performance fix, 2026-11-29; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.11 =
+stability, startup, display auto-fit & speed, 2026-12-02; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
+- `GLOSSARY.md` — root domain glossary (strictly domain terms, no implementation details).
 - `docs/CONTEXT.md` — glossary + every decision the owner made (numbered rows, `Qn` = grilling question).
-- `docs/adr/000N-*.md` — the big, hard-to-reverse decisions with their reasons.
+- `docs/adr/000N-*.md` — the big, hard-to-reverse decisions with their reasons (0007 Local Index, 0008 Emergency Fallback).
 - This file — the *code*: which file does what, how data flows, where to change things.
 
 Rule of the project: **ask the owner before building**. New requests are grilled one question at a
@@ -81,14 +82,17 @@ channels + `PostMessageW(WM_APP_*)`.
 | `WM_APP_SHOW` | open the bar (hotkey, second instance, Start menu) |
 | `WM_APP_FRAME` (capture.rs) | a new live-capture frame arrived: `on_frame` only sets `frame_waiting` + `ensure_ticking`; the next `WM_APP_TICK` applies it (`apply_live_frame`) |
 | `WM_APP_RESULTS` | search worker posted results |
-| `WM_APP_ICON` | icon worker posted pixels |
-| `WM_APP_TRAY`, `WM_APP_RELOAD`, `WM_APP_UPDATE`, `WM_APP_REPORT`, `WM_APP_QUIT` | tray, app list reloaded, update found, crash report ready, quit |
+| `WM_APP_ICON` | icon worker posted pixels (or skipped stale generation) |
+| `WM_APP_PEEK` (WM_APP+11) | off-UI-thread `glare-peek` worker finished building Peek / preview pane metadata |
+| `WM_APP_HOTCACHE` (WM_APP+12) | `glare-hotcache` finished warming frequent queries; UI queues low-priority icon preloads |
+| `WM_APP_TRAY`, `WM_APP_RELOAD`, `WM_APP_UPDATE`, `WM_APP_REPORT`, `WM_APP_QUIT` | tray, app/index list reloaded, update found, crash report ready, quit |
 | `WM_APP_TICK` (WM_APP+10) | one animation frame, posted by `glare-vsync` once per monitor refresh (coalesced by `TICK_QUEUED`) |
 | `T_ANIM` | 8 ms animation tick only when the vsync thread couldn't start; otherwise a 50 ms safety net that ticks only if no frame came for 40 ms |
 | `T_LIVE` (10 ms, low-priority WM_TIMER) | starts live capture after the first frame, once no input is waiting (`start_live`) |
 | `T_CARET` (530 ms) | caret blink |
 | `T_TRIM` | 1.5 s after hide: drop big thumbnails only |
 | `T_FOCUS` (250 ms) | only while the bar is open *without* keyboard focus (`take_focus` failed): `check_focus` hides it when the foreground window changes, or after 8 s unless the mouse is on it |
+| `T_ENTER` (1500 ms) | Committed Enter (Smart Wait) timeout: executes whatever current result is available if slow providers haven't finished |
 | `T_STARTUP`, `T_REMIND`, `T_AI`, `T_UPDATE`, `T_HOTKEY`, `T_SHOWTEST` | startup work, reminders, AI idle stop, update check, hotkey retry, CI show test |
 
 ---
@@ -422,6 +426,18 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ---
 
 ## Change log
+
+- 2026-12-02 — **0.11 stability, startup, display auto-fit & speed**: Task Manager–synced Startup Registration
+  (`win/install.rs`, `prefs::Kind::SystemToggle`); Section Header highlight fix (`view::row_section_bounds`,
+  `tick_anim` clamp, header-exclusion render guard); silent Committed Enter (`WM_CHAR` drain, `PendingEnter`,
+  `URGENT_ENTER`, `T_ENTER`); plain-GDI Emergency Fallback (`ui/fallback.rs`, ADR 0008) & hung-instance ping/takeover;
+  Display Auto-Fit (`Looks::fit_for_display`, `App::apply_display_fit`, `Metrics.flipped`, wide-Bar priority, bottom
+  clamping & upward flip); two-layer Local Index (`win/index.rs`, ADR 0007: Boot Snapshots across all fast providers +
+  bounded single-startup `LocalIndexProvider`); Hot Query Cache (`search/hotcache.rs`, `Store::top_queries`,
+  `WM_APP_HOTCACHE`); audit perf fixes (cached `RecentProvider`, `SlowDevicesProvider`, off-UI `glare-clip` &
+  `glare-peek`, batched `record_pick`, cached HLSL shaders & `bench_glass`, reused `d2d_brush`, single-layout rows,
+  prioritized/cancellable `glare-icons`, negative-edge `copy_backdrop_from`, `DXGI_ERROR_DEVICE_HUNG`, `WM_SETTINGCHANGE`,
+  `WM_DPICHANGED`). Decisions 134–141.
 
 - 2026-11-29 — **0.10 performance fix**: live frames go through the vblank tick (`on_frame` → `frame_waiting`,
   `apply_live_frame`), dirty regions + 30 fps cap in `capture.rs` (`Live::latest(&RECT)`, `capture::WHOLE` for the

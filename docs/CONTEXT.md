@@ -244,6 +244,19 @@ The owner asked for "a new version with the fixes".
 | 132 | The bar's own Present **never blocks the UI thread**; a frame the swap chain can't take yet is drawn again on the next tick. Ticks redraw only when something inside the glass changed (pop-in/close stay compositor-only) | same |
 | 133 | A bar that opens **without keyboard focus** (Windows refused the switch) closes when the user switches to another window, or after 8 s unless the mouse is on it. A second Glare.exe hands the foreground to the running one (`AllowSetForegroundWindow`) | same |
 
+### 0.11 stability, startup, display scaling & speed grilling (2026-12-01)
+
+| # | Decision | Source |
+|---|----------|--------|
+| 134 | **Startup Registration synced with Task Manager**: Glare registers in `HKCU\...\Run\Glare` (enabled by default on fresh install; never overrides an existing Task Manager disable on upgrade). Both Settings → Behaviour and the tray toggle read/write `HKCU\...\Explorer\StartupApproved\Run\Glare` while keeping the `Run` value intact so Glare stays controllable from Task Manager and never disagrees with it | Q1 |
+| 135 | **Section Header highlight bug**: selection highlight pill is structurally prevented from landing on, crossing, overshooting onto, or stopping on a Section Header (section-bounded spring clamp, header-crossing snap, and header-exclusion guard in rendering) | Q2 |
+| 136 | **Committed Enter (Smart Wait)**: pressing Enter while typing fast drains queued `WM_CHAR` messages, matches exact query generation, and waits silently (no `"Searching…"` or extra footer status text) for up-to-date fast-pass results (and cold Start menu app list if still loading). Launches immediately on any real match; bypasses the 110 ms debounce and waits up to 1.5 s for slow providers only when fast pass has no strong match. `Esc` or further typing cancels; `confirm` actions still require a second Enter | Q3, Q11 |
+| 137 | **Launch no matter what & Emergency Fallback** (ADR 0008): minimal plain-GDI fallback window with zero D3D11/DComp/D2D/DWrite activates automatically if GPU + WARP fail or repeat GPU losses occur; hung singleton instances (~500 ms ping) are terminated and replaced on relaunch; early `WA_INACTIVE` (< 200 ms) is ignored; pop-in starts at 0.15 opacity and forces 1.0 after 250 ms | Q4, Q5 |
+| 138 | **Display Auto-Fit & off-screen detection**: adapts to displays of various sizes (**prioritizing a wider Bar**), caps Panel max height so results never extend below the monitor work area / taskbar, and flips the Panel upward above the Bar when near the bottom edge. Controlled by *"Fit to screen"* in Looks → Position (on by default) | Q8 |
+| 139 | **Two-layer Local Index (single startup pass)** (ADR 0007, supersedes #13): Boot Snapshots on disk for all fast providers (Apps, Settings + Control Panel, Recent, Browsers, Programs, Terminal/WSL) plus a bounded Local File Index of main user folders + configurable extra folders, refreshed **once at program startup** on EcoQoS (plus manual *"Rebuild local index now"* button; no continuous watcher/crawler; auto-skipped on ≤ 4 GB RAM PCs per ADR 0003) | Q10 |
+| 140 | **Hot Query Cache**: tracks top frequent local queries/prefixes from `glare.db` and preloads ranked local results, shell icons, and open-window targets into RAM right after startup (refreshed on index/learning changes; toggleable in Behaviour; cleared by Forget; network stays explicit-only per #24) | Q9 |
+| 141 | **Audit performance & stability fixes**: cached `RecentProvider`, pre-normalized provider indexes, cached `wt_available()`, `powercfg`/Bluetooth moved off fast pass, off-UI-thread clipboard capture & Peek/pane I/O, batched SQLite `record_pick`, cached compiled HLSL shaders, hardware-keyed cached `bench_glass`, reused D2D brush, single-layout row drawing, prioritized/cancellable icon worker, negative-edge `apply_live_frame` alignment, `DXGI_ERROR_DEVICE_HUNG` recovery, `WM_SETTINGCHANGE`/`WM_DPICHANGED` handling | Q6, Q7 |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
@@ -252,6 +265,10 @@ dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outl
 
 ## Versions after the first three builds
 
+- **0.11 — stability, startup, display auto-fit & speed** — Task Manager–synced Startup Registration (Settings + tray),
+  Section Header highlight fix, silent Committed Enter (Smart Wait), plain-GDI Emergency Fallback (ADR 0008) & hung-instance
+  takeover, Display Auto-Fit prioritizing a wider Bar with bottom clamping & upward flip, single-startup Local Index + Boot
+  Snapshots (ADR 0007), Hot Query Cache for frequent local queries, plus deep audit performance & stability hardening.
 - **0.10 — performance fix** — live glass: one redraw per refresh at most, none when the change isn't behind the
   bar, 30 fps capture cap; non-blocking Present; no redraws for the pop-in; an unfocused bar no longer stays open.
 - **Version E1 (0.9)** — function settings: every search source and browser on/off, learning/prewarm/imports,

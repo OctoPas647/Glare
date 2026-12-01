@@ -12,6 +12,7 @@ pub mod files;
 pub mod http;
 pub mod icons;
 pub mod import;
+pub mod index;
 pub mod install;
 pub mod layouts;
 pub mod live;

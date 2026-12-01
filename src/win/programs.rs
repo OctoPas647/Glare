@@ -3,17 +3,20 @@
 //! row opens Geek Uninstaller to sweep leftovers.
 
 use super::apps::AppsProvider;
+use super::index::{load_cache, save_cache};
 use super::util::*;
 use crate::search::engine::Provider;
+use crate::search::matcher::normalize;
 use crate::search::result::*;
 use parking_lot::RwLock;
-use std::sync::atomic::AtomicBool;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::System::Registry::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Program {
     pub name: String,
     pub publisher: String,
@@ -22,6 +25,18 @@ pub struct Program {
     pub icon: Option<String>,
     /// "w32|<command line>" or "store|<package family name>"
     pub how: String,
+    #[serde(skip)]
+    pub name_norm: String,
+    #[serde(skip)]
+    pub pub_norm: String,
+}
+
+fn prepare_programs(mut list: Vec<Program>) -> Vec<Program> {
+    for p in &mut list {
+        p.name_norm = normalize(&p.name);
+        p.pub_norm = normalize(&p.publisher);
+    }
+    list
 }
 
 fn reg_string(key: HKEY, name: &str) -> Option<String> {
@@ -80,6 +95,8 @@ fn read_uninstall(root: HKEY, path: &str, out: &mut Vec<Program>) {
                     size_kb: reg_dword(sk, "EstimatedSize").unwrap_or(0),
                     icon,
                     how: format!("w32|{cmd}"),
+                    name_norm: String::new(),
+                    pub_norm: String::new(),
                 });
             }
             let _ = RegCloseKey(sk);
@@ -98,7 +115,7 @@ pub fn installed(apps: &AppsProvider) -> Vec<Program> {
     for a in apps.apps().iter() {
         if let Some((pfn, _)) = a.parsing.split_once('!') {
             if pfn.contains('_') && !pfn.starts_with("Microsoft.Windows.") && !v.iter().any(|p: &Program| p.name.eq_ignore_ascii_case(&a.name)) {
-                v.push(Program { name: a.name.clone(), publisher: "Microsoft Store".into(), version: String::new(), size_kb: 0, icon: None, how: format!("store|{pfn}") });
+                v.push(Program { name: a.name.clone(), publisher: "Microsoft Store".into(), version: String::new(), size_kb: 0, icon: None, how: format!("store|{pfn}"), name_norm: String::new(), pub_norm: String::new() });
             }
         }
     }
@@ -110,19 +127,56 @@ pub fn installed(apps: &AppsProvider) -> Vec<Program> {
 pub struct ProgramsProvider {
     apps: Arc<AppsProvider>,
     cache: RwLock<Option<(Instant, Arc<Vec<Program>>)>>,
+    boot: RwLock<Arc<Vec<Program>>>,
+    loading: AtomicBool,
 }
 
 impl ProgramsProvider {
     pub fn new(apps: Arc<AppsProvider>) -> Arc<ProgramsProvider> {
-        Arc::new(ProgramsProvider { apps, cache: RwLock::new(None) })
+        let cached = load_cache::<Vec<Program>>("programs-cache").map(prepare_programs).unwrap_or_default();
+        let p = Arc::new(ProgramsProvider {
+            apps,
+            cache: RwLock::new(None),
+            boot: RwLock::new(Arc::new(cached)),
+            loading: AtomicBool::new(false),
+        });
+        p.refresh_async();
+        p
     }
+
+    pub fn refresh_async(self: &Arc<Self>) {
+        if self.loading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("glare-programs".into()).spawn(move || {
+            lower_thread_io_priority();
+            let raw = installed(&me.apps);
+            save_cache("programs-cache", &raw);
+            let l = Arc::new(prepare_programs(raw));
+            *me.boot.write() = l.clone();
+            *me.cache.write() = Some((Instant::now(), l));
+            me.loading.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.loading.store(false, Ordering::SeqCst);
+        }
+    }
+
     fn list(&self) -> Arc<Vec<Program>> {
         if let Some((t, l)) = self.cache.read().as_ref() {
             if t.elapsed() < Duration::from_secs(120) {
                 return l.clone();
             }
         }
-        let l = Arc::new(installed(&self.apps));
+        let boot = self.boot.read().clone();
+        if !boot.is_empty() {
+            return boot;
+        }
+        let raw = installed(&self.apps);
+        save_cache("programs-cache", &raw);
+        let l = Arc::new(prepare_programs(raw));
+        *self.boot.write() = l.clone();
         *self.cache.write() = Some((Instant::now(), l.clone()));
         l
     }
@@ -167,7 +221,7 @@ impl Provider for ProgramsProvider {
                 if target.is_empty() {
                     return Some((0.5, p));
                 }
-                let s = sub_q.score(&p.name).max(sub_q.score(&p.publisher) * 0.6);
+                let s = sub_q.score_pre(&p.name, &p.name_norm).max(sub_q.score_pre(&p.publisher, &p.pub_norm) * 0.6);
                 (s >= 0.5).then_some((s, p))
             })
             .collect();

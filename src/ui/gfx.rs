@@ -65,6 +65,7 @@ pub struct Gfx {
     /// Lite tier: quarter-resolution, single-round blur
     pub lite: bool,
     pub d2d: ID2D1DeviceContext,
+    pub d2d_brush: ID2D1SolidColorBrush,
     pub dwrite: IDWriteFactory,
     pub width: u32,
     pub height: u32,
@@ -113,12 +114,23 @@ fn compile(entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
     }
 }
 
+/// Compiled HLSL bytecode cached once per process so Settings opens and GPU rebuilds
+/// never re-run D3DCompile from source.
+fn cached_shaders() -> windows::core::Result<&'static (Vec<u8>, Vec<u8>, Vec<u8>)> {
+    static CACHE: std::sync::OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    if let Some(c) = CACHE.get() {
+        return Ok(c);
+    }
+    let vs = compile("VS", "vs_4_0")?;
+    let blur = compile("BlurPS", "ps_4_0")?;
+    let glass = compile("GlassPS", "ps_4_0")?;
+    let _ = CACHE.set((vs, blur, glass));
+    Ok(CACHE.get().unwrap())
+}
+
 /// Compile every shader (no GPU needed). Used by the self-test.
 pub fn compile_check() -> Result<(), String> {
-    for (e, t) in [("VS", "vs_4_0"), ("BlurPS", "ps_4_0"), ("GlassPS", "ps_4_0")] {
-        compile(e, t).map_err(|err| format!("{e}: {err:?} (details in glare.log)"))?;
-    }
-    Ok(())
+    cached_shaders().map(|_| ()).map_err(|err| format!("shaders: {err:?} (details in glare.log)"))
 }
 
 impl Gfx {
@@ -199,18 +211,17 @@ impl Gfx {
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
             let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
             let d2d = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let d2d_brush = d2d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            // shaders
-            let vs_code = compile("VS", "vs_4_0")?;
-            let blur_code = compile("BlurPS", "ps_4_0")?;
-            let glass_code = compile("GlassPS", "ps_4_0")?;
+            // shaders (bytecode cached once per process)
+            let (vs_code, blur_code, glass_code) = cached_shaders()?;
             let mut vs = None;
-            device.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
+            device.CreateVertexShader(vs_code, None, Some(&mut vs))?;
             let mut blur_ps = None;
-            device.CreatePixelShader(&blur_code, None, Some(&mut blur_ps))?;
+            device.CreatePixelShader(blur_code, None, Some(&mut blur_ps))?;
             let mut glass_ps = None;
-            device.CreatePixelShader(&glass_code, None, Some(&mut glass_ps))?;
+            device.CreatePixelShader(glass_code, None, Some(&mut glass_ps))?;
 
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -270,6 +281,7 @@ impl Gfx {
                 software,
                 lite: false,
                 d2d,
+                d2d_brush,
                 dwrite,
                 width,
                 height,
@@ -385,6 +397,20 @@ impl Gfx {
         }
     }
 
+    /// Adapter name used to key the cached GPU benchmark across startups.
+    pub fn adapter_name(&self) -> String {
+        if self.software {
+            return "WARP".into();
+        }
+        unsafe {
+            self.dxgi_device
+                .GetAdapter()
+                .and_then(|a| a.GetDesc())
+                .map(|d| crate::win::util::from_wide_buf(&d.Description))
+                .unwrap_or_else(|_| "GPU".into())
+        }
+    }
+
     /// Milliseconds one glass pass takes on this PC (used to pick the tier once).
     pub fn bench_glass(&self, k: &GlassConsts) -> f32 {
         unsafe {
@@ -394,7 +420,7 @@ impl Gfx {
                 return 0.0;
             }
             let Some(q) = q else { return 0.0 };
-            // warm up (shader compile in the driver), then time 3 passes
+            // warm up (shader compile in the driver), then time 2 passes
             self.backdrop_dirty.set(true);
             self.draw_glass(k);
             self.ctx.End(&q);
@@ -403,15 +429,15 @@ impl Gfx {
                 loop {
                     let mut done = windows::core::BOOL(0);
                     let _ = self.ctx.GetData(q, Some(&mut done as *mut _ as _), 4, 0);
-                    if done.as_bool() || t.elapsed().as_millis() > 2000 {
+                    if done.as_bool() || t.elapsed().as_millis() > 1500 {
                         break;
                     }
-                    std::thread::yield_now();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             };
             wait(&q);
             let t = std::time::Instant::now();
-            for _ in 0..3 {
+            for _ in 0..2 {
                 self.backdrop_dirty.set(true);
                 self.blur_backdrop(1.3);
                 self.draw_glass(k);
@@ -419,7 +445,7 @@ impl Gfx {
             self.ctx.End(&q);
             wait(&q);
             self.backdrop_dirty.set(true);
-            t.elapsed().as_secs_f32() * 1000.0 / 3.0
+            t.elapsed().as_secs_f32() * 1000.0 / 2.0
         }
     }
 
@@ -434,18 +460,25 @@ impl Gfx {
     }
 
     /// Copy a region of a GPU texture (e.g. a screen capture frame) into the backdrop.
-    pub fn copy_backdrop_from(&self, src: &ID3D11Texture2D, left: u32, top: u32) {
+    /// `dst_x`/`dst_y` keep the refracted backdrop aligned 1:1 even when the window's transparent
+    /// margin extends past the left or top edge of the monitor.
+    pub fn copy_backdrop_from(&self, src: &ID3D11Texture2D, left: u32, top: u32, dst_x: u32, dst_y: u32) {
         self.backdrop_dirty.set(true);
         if let Some(s) = &self.sharp {
+            if dst_x >= s.w || dst_y >= s.h {
+                return;
+            }
             let mut d = D3D11_TEXTURE2D_DESC::default();
             unsafe { src.GetDesc(&mut d) };
-            let right = (left + s.w).min(d.Width);
-            let bottom = (top + s.h).min(d.Height);
+            let avail_w = s.w - dst_x;
+            let avail_h = s.h - dst_y;
+            let right = (left + avail_w).min(d.Width);
+            let bottom = (top + avail_h).min(d.Height);
             if right <= left || bottom <= top {
                 return;
             }
             let b = D3D11_BOX { left, top, front: 0, right, bottom, back: 1 };
-            unsafe { self.ctx.CopySubresourceRegion(&s.tex, 0, 0, 0, 0, src, 0, Some(&b)) };
+            unsafe { self.ctx.CopySubresourceRegion(&s.tex, 0, dst_x, dst_y, 0, src, 0, Some(&b)) };
         }
     }
 

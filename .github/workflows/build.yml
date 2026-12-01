@@ -22,9 +22,12 @@ jobs:
           rustflags: ""
 
       - name: Unit tests (search core, adaptive graphics, symbol table)
+        shell: pwsh
         run: |
           cargo test --lib --release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo test --manifest-path tools/symtab/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Build
         run: cargo build --release
@@ -126,6 +129,7 @@ jobs:
           "mm=$($v.Groups[1].Value).$($v.Groups[2].Value)" >> $env:GITHUB_OUTPUT
 
       - name: Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.mm }}.${{ github.run_number }}

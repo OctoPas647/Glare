@@ -4,6 +4,7 @@
 use super::util::*;
 use crate::search::store::Store;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
@@ -19,6 +20,9 @@ const CF_DIB: u32 = 8;
 /// Set while Glare itself writes, so its own writes aren't recorded again.
 pub static SELF_WRITE: AtomicBool = AtomicBool::new(false);
 
+static CLIP_PENDING: AtomicBool = AtomicBool::new(false);
+static CLIP_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+
 pub fn image_dir() -> std::path::PathBuf {
     crate::config::data_dir().join("clips")
 }
@@ -26,6 +30,32 @@ pub fn image_dir() -> std::path::PathBuf {
 pub fn start_listening(hwnd: HWND) {
     unsafe {
         let _ = AddClipboardFormatListener(hwnd);
+    }
+}
+
+/// Off-UI-thread clipboard worker: `WM_CLIPBOARDUPDATE` only sets a flag and unparks this thread
+/// so clipboard open retries, BMP image saves and SQLite writes never stall the UI thread.
+pub fn capture_async(store: &Arc<Store>) {
+    let t = CLIP_THREAD.get_or_init(|| {
+        let st = store.clone();
+        std::thread::Builder::new()
+            .name("glare-clip".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                super::util::lower_thread_io_priority();
+                loop {
+                    while !CLIP_PENDING.swap(false, Ordering::AcqRel) {
+                        std::thread::park();
+                    }
+                    let _ = crate::catch::guarded("clipboard", || capture(&st));
+                }
+            })
+            .ok()
+            .map(|h| h.thread().clone())
+    });
+    if let Some(t) = t {
+        CLIP_PENDING.store(true, Ordering::Release);
+        t.unpark();
     }
 }
 

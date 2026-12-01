@@ -22,31 +22,59 @@ pub struct SettingEntry {
     pub args: Option<String>,
     pub shell_item: bool,
     pub glyph: u32,
+    #[serde(skip)]
+    pub title_norm: String,
+    #[serde(skip)]
+    pub hay: String,
+}
+
+fn prepare_settings(mut list: Vec<SettingEntry>) -> Vec<SettingEntry> {
+    for e in &mut list {
+        e.title_norm = normalize(&e.title);
+        e.hay = if e.keywords.is_empty() { e.title_norm.clone() } else { format!("{} {}", e.title_norm, e.keywords) };
+    }
+    list
 }
 
 pub struct SettingsProvider {
     entries: RwLock<Arc<Vec<SettingEntry>>>,
+    loading: AtomicBool,
 }
 
 impl SettingsProvider {
     pub fn new() -> Arc<SettingsProvider> {
-        let p = Arc::new(SettingsProvider { entries: RwLock::new(Arc::new(builtin())) });
-        let me = p.clone();
-        std::thread::Builder::new()
-            .name("glare-settings".into())
-            .spawn(move || {
-                com_init_sta();
-                lower_thread_io_priority();
-                let mut all = builtin();
-                all.extend(cached_or_scan_settings_index());
-                all.extend(control_panel_items());
-                // de-duplicate by title+target
-                let mut seen = std::collections::HashSet::new();
-                all.retain(|e| seen.insert(format!("{}|{}", e.title.to_lowercase(), e.target.to_lowercase())));
-                *me.entries.write() = Arc::new(all);
-            })
-            .ok();
+        let build = windows_build();
+        let initial = super::index::load_cache::<IndexCache>("settings-all")
+            .filter(|c| c.build == build && !c.entries.is_empty())
+            .map(|c| prepare_settings(c.entries))
+            .unwrap_or_else(|| prepare_settings(builtin()));
+        let p = Arc::new(SettingsProvider { entries: RwLock::new(Arc::new(initial)), loading: AtomicBool::new(false) });
+        p.refresh_async();
         p
+    }
+
+    pub fn refresh_async(self: &Arc<Self>) {
+        if self.loading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("glare-settings".into()).spawn(move || {
+            com_init_sta();
+            lower_thread_io_priority();
+            let mut all = builtin();
+            all.extend(cached_or_scan_settings_index());
+            all.extend(control_panel_items());
+            // de-duplicate by title+target
+            let mut seen = std::collections::HashSet::new();
+            all.retain(|e| seen.insert(format!("{}|{}", e.title.to_lowercase(), e.target.to_lowercase())));
+            super::index::save_cache("settings-all", &IndexCache { build: windows_build(), entries: all.clone() });
+            let all = prepare_settings(all);
+            *me.entries.write() = Arc::new(all);
+            me.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -73,11 +101,10 @@ impl Provider for SettingsProvider {
         let words: Vec<&str> = q.norm.split(' ').filter(|w| !w.is_empty()).collect();
         let mut scored: Vec<(f64, &SettingEntry)> = Vec::new();
         for e in entries.iter() {
-            let mut s = q.score(&e.title);
+            let mut s = q.score_pre(&e.title, &e.title_norm);
             if s < 0.6 && !words.is_empty() {
                 // every typed word must start some keyword/title word
-                let hay = format!("{} {}", normalize(&e.title), e.keywords);
-                let hits = words.iter().filter(|w| hay.split(' ').any(|k| k.starts_with(**w))).count();
+                let hits = words.iter().filter(|w| e.hay.split(' ').any(|k| k.starts_with(**w))).count();
                 if hits == words.len() {
                     s = s.max(0.5 + 0.05 * words.len().min(3) as f64);
                 }
@@ -245,6 +272,8 @@ fn scan_settings_index() -> Vec<SettingEntry> {
                 args,
                 shell_item: false,
                 glyph: 0xE713,
+                title_norm: String::new(),
+                hay: String::new(),
             });
         }
     }
@@ -316,7 +345,7 @@ fn enum_shell_folder(path: &str, kind: &str, out: &mut Vec<SettingEntry>) {
                 });
                 if let (Ok(n), Ok(p)) = (name, parsing) {
                     if !n.is_empty() && !p.is_empty() {
-                        out.push(SettingEntry { title: n, keywords: String::new(), kind: kind.into(), target: p, args: None, shell_item: true, glyph: 0xE713 });
+                        out.push(SettingEntry { title: n, keywords: String::new(), kind: kind.into(), target: p, args: None, shell_item: true, glyph: 0xE713, title_norm: String::new(), hay: String::new() });
                     }
                 }
             }
@@ -423,7 +452,7 @@ fn builtin() -> Vec<SettingEntry> {
     ];
     let mut v: Vec<SettingEntry> = S
         .iter()
-        .map(|(t, u, k, g)| SettingEntry { title: t.to_string(), keywords: normalize(k), kind: "Settings".into(), target: u.to_string(), args: None, shell_item: false, glyph: *g })
+        .map(|(t, u, k, g)| SettingEntry { title: t.to_string(), keywords: normalize(k), kind: "Settings".into(), target: u.to_string(), args: None, shell_item: false, glyph: *g, title_norm: String::new(), hay: String::new() })
         .collect();
     v.extend(TOOLS.iter().map(|(t, exe, a, k, g)| SettingEntry {
         title: t.to_string(),
@@ -433,6 +462,8 @@ fn builtin() -> Vec<SettingEntry> {
         args: a.map(str::to_string),
         shell_item: false,
         glyph: *g,
+        title_norm: String::new(),
+        hay: String::new(),
     }));
     v
 }

@@ -127,6 +127,7 @@ impl Store {
             c
         };
         let db = self.db.lock();
+        let _ = db.execute_batch("BEGIN IMMEDIATE;");
         let _ = db.execute(
             "INSERT INTO launches(key,title,path,count,last) VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(key) DO UPDATE SET title=?2,path=?3,count=?4,last=?5",
@@ -135,21 +136,51 @@ impl Store {
         let _ = db.execute("INSERT INTO launch_events(key,ts) VALUES(?1,?2)", params![key, now]);
 
         let q: Vec<char> = query_norm.trim().chars().collect();
-        if q.is_empty() {
-            return;
+        if !q.is_empty() {
+            let mut m = self.m.lock();
+            for len in 1..=q.len().min(MAX_PREFIX) {
+                let p: String = q[..len].iter().collect();
+                let e = m.choices.entry(p.clone()).or_default().entry(key.to_string()).or_insert(0.0);
+                *e += 1.0;
+                let c = *e;
+                let _ = db.execute(
+                    "INSERT INTO choices(prefix,key,count,last) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(prefix,key) DO UPDATE SET count=?3,last=?4",
+                    params![p, key, c, now],
+                );
+            }
         }
-        let mut m = self.m.lock();
-        for len in 1..=q.len().min(MAX_PREFIX) {
-            let p: String = q[..len].iter().collect();
-            let e = m.choices.entry(p.clone()).or_default().entry(key.to_string()).or_insert(0.0);
-            *e += 1.0;
-            let c = *e;
-            let _ = db.execute(
-                "INSERT INTO choices(prefix,key,count,last) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(prefix,key) DO UPDATE SET count=?3,last=?4",
-                params![p, key, c, now],
-            );
+        let _ = db.execute_batch("COMMIT;");
+    }
+
+    /// Most frequently used queries and prefixes for the Hot Query Cache.
+    pub fn top_queries(&self, n: usize) -> Vec<String> {
+        let mut scored: HashMap<String, f64> = HashMap::new();
+        {
+            let m = self.m.lock();
+            for (prefix, picks) in &m.choices {
+                let total: f64 = picks.values().sum();
+                if total >= 1.0 && !prefix.is_empty() {
+                    *scored.entry(prefix.clone()).or_insert(0.0) += total * 2.0;
+                }
+            }
         }
+        {
+            let db = self.db.lock();
+            if let Ok(mut st) = db.prepare("SELECT query, count FROM history WHERE source='glare' ORDER BY count DESC, last DESC LIMIT ?1") {
+                if let Ok(rows) = st.query_map([(n * 2) as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))) {
+                    for (q, c) in rows.flatten() {
+                        let k = q.trim().to_lowercase();
+                        if !k.is_empty() && !super::extra::is_secret_query(&k) {
+                            *scored.entry(k).or_insert(0.0) += c;
+                        }
+                    }
+                }
+            };
+        }
+        let mut v: Vec<(String, f64)> = scored.into_iter().collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.into_iter().take(n).map(|(q, _)| q).collect()
     }
 
     /// Ranking bonus from frequency/recency and from past picks for these exact letters.

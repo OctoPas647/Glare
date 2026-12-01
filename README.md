@@ -7,7 +7,7 @@ grow underneath it in a single list as you type, just like Spotlight on macOS.
 ## Install
 
 Download `Glare.exe` from the [latest release](https://github.com/OctoPas647/glare/releases/latest) and run it once.
-It copies itself to `%LOCALAPPDATA%\Programs\Glare` (closing an older Glare first), adds a Start menu entry and sits in the tray.
+It copies itself to `%LOCALAPPDATA%\Programs\Glare` (closing an older Glare first), adds a Start menu entry, registers to start with Windows (synced live with **Task Manager → Startup apps** and **Settings → Behaviour**), and sits in the tray.
 
 ## What it finds
 
@@ -59,12 +59,15 @@ unless you pick "Search the web".
 
 Glare searches on the CPU's fast cores, like macOS does: on Intel P/E-core CPUs the typing and
 search threads prefer the P-cores and the providers of each keystroke run side by side on them,
-while background work (prewarm, browser refresh, the app list) runs as EcoQoS on the E-cores. On CPUs
+while background work (prewarm, browser refresh, the app list, startup indexing) runs as EcoQoS on the E-cores. On CPUs
 with one core type (e.g. Ryzen) Windows puts the search on the CPU's preferred cores. Animations run
 at your monitor's refresh rate, and holding ↓ moves the highlight together with the list.
 
+At startup, Glare loads on-disk **Boot Snapshots** immediately so apps, settings, recent files, browsers and tools are searchable right away, runs one background EcoQoS refresh pass to keep a bounded **Local File Index** of your main user folders fresh (auto-skipped on ≤ 4 GB RAM PCs; no continuous crawler), and preloads ranked local answers, icons and window targets for your most frequent queries in a **Hot Query Cache**. Pressing Enter while typing fast drains pending characters and waits briefly if needed so Glare launches the exact match you typed.
 
-Glare measures the PC once at start. On a strong PC the glass refracts a live view of what's behind it;
+Glare adapts to monitors of any size (**Display Auto-Fit**, prioritizing a wider search bar), caps panel height so results never fall off the bottom of the screen, and flips the panel upward above the bar when placed near the bottom edge.
+
+Glare measures the PC once (cached per GPU/CPU). On a strong PC the glass refracts a live view of what's behind it;
 on a weak one (no GPU, ≤ 4 GB RAM, dual-core — think 3rd-gen i3 with 2 GB) the backdrop is frozen when
 Glare opens and the blur is cheaper, so typing and animations stay smooth. Memory is allocated once and
 reused, so it stays flat while you use Glare (the self-test checks this on every build). Force a tier with
@@ -76,7 +79,7 @@ animations too.
 If anything in the graphics ever crashes (a GPU driver, screen capture, a lost GPU), Glare writes what
 happened to `%LOCALAPPDATA%\Glare\glare.log`, restarts itself and steps down one level:
 **Full** (live glass) → **Snapshot** (glass over a snapshot) → **Lite** → **Software** (no GPU driver at
-all). The tray menu shows the level and has **Try full glass again** and **Open log file**.
+all) → **Emergency Fallback** (a minimal plain-GDI bar with zero GPU/DirectComposition dependencies, so Glare still opens even if the entire GPU stack is broken). Launching Glare again also detects and replaces a hung background instance automatically. The tray menu shows the level and has **Try full glass again** and **Open log file**.
 
 Every crash leaves a **crash report** in `%LOCALAPPDATA%\Glare\crashes` that starts with what to fix:
 the function and source line, the module that crashed (GPU driver? Windows? an overlay?), what Glare was

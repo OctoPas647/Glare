@@ -1,36 +1,71 @@
 //! Every app in Start's "All apps" (Win32 + Store), enumerated from shell:AppsFolder.
+//! Persisted as a Boot Snapshot (`apps-cache`) so apps are searchable immediately at startup,
+//! then refreshed silently in the background on EcoQoS.
 
+use super::index::{load_cache, save_cache};
 use super::util::*;
 use crate::search::engine::{app_from_key, Provider};
+use crate::search::matcher::normalize;
 use crate::search::result::*;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Shell::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppEntry {
     pub name: String,
     /// AUMID or (known-folder) path, exactly as shell:AppsFolder knows it
     pub parsing: String,
     pub exe: Option<String>,
     pub key: String,
+    #[serde(skip)]
+    pub norm: String,
+    #[serde(skip)]
+    pub stem: Option<(String, String)>,
+}
+
+fn prepare(mut list: Vec<AppEntry>) -> Vec<AppEntry> {
+    for a in &mut list {
+        a.norm = normalize(&a.name);
+        a.stem = a
+            .exe
+            .as_deref()
+            .and_then(|e| std::path::Path::new(e).file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| (s.to_string(), normalize(s)));
+    }
+    list
 }
 
 pub struct AppsProvider {
     apps: RwLock<Arc<Vec<AppEntry>>>,
     loaded: RwLock<Option<Instant>>,
+    ready: AtomicBool,
     loading: AtomicBool,
 }
 
 impl AppsProvider {
     pub fn new() -> Arc<AppsProvider> {
-        Arc::new(AppsProvider { apps: RwLock::new(Arc::new(Vec::new())), loaded: RwLock::new(None), loading: AtomicBool::new(false) })
+        let cached = load_cache::<Vec<AppEntry>>("apps-cache").map(prepare).unwrap_or_default();
+        let has_cached = !cached.is_empty();
+        Arc::new(AppsProvider {
+            apps: RwLock::new(Arc::new(cached)),
+            loaded: RwLock::new(None),
+            ready: AtomicBool::new(has_cached),
+            loading: AtomicBool::new(false),
+        })
     }
 
     pub fn apps(&self) -> Arc<Vec<AppEntry>> {
         self.apps.read().clone()
+    }
+
+    /// True once either a Boot Snapshot was loaded or the first live enumeration completed.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     /// Re-enumerate in the background if older than `max_age`.
@@ -44,19 +79,23 @@ impl AppsProvider {
             return;
         }
         let me = self.clone();
-        std::thread::Builder::new()
-            .name("glare-apps".into())
-            .spawn(move || {
-                com_init_sta();
-                super::qos::background();
-                if let Some(list) = enumerate() {
-                    *me.apps.write() = Arc::new(list);
-                    *me.loaded.write() = Some(Instant::now());
-                }
-                me.loading.store(false, Ordering::SeqCst);
-                on_done();
-            })
-            .ok();
+        let spawned = std::thread::Builder::new().name("glare-apps".into()).spawn(move || {
+            com_init_sta();
+            super::qos::background();
+            if let Some(list) = enumerate() {
+                save_cache("apps-cache", &list);
+                let list = prepare(list);
+                *me.apps.write() = Arc::new(list);
+                *me.loaded.write() = Some(Instant::now());
+            }
+            me.ready.store(true, Ordering::Release);
+            me.loading.store(false, Ordering::SeqCst);
+            on_done();
+        });
+        if spawned.is_err() {
+            self.loading.store(false, Ordering::SeqCst);
+            self.ready.store(true, Ordering::Release);
+        }
     }
 
     pub fn find(&self, key: &str) -> Option<AppEntry> {
@@ -94,9 +133,8 @@ fn enumerate() -> Option<Vec<AppEntry>> {
                 if !seen.insert(format!("{name}|{parsing}")) {
                     continue;
                 }
-                let exe = resolve_known_path(&parsing)
-                    .filter(|p| p.to_lowercase().ends_with(".exe") && std::path::Path::new(p).exists());
-                out.push(AppEntry { key: format!("app:{}", parsing.to_lowercase()), name, parsing, exe });
+                let exe = resolve_known_path(&parsing).filter(|p| p.to_lowercase().ends_with(".exe") && std::path::Path::new(p).exists());
+                out.push(AppEntry { key: format!("app:{}", parsing.to_lowercase()), name, parsing, exe, norm: String::new(), stem: None });
             }
         }
         out.sort_by_key(|a| a.name.to_lowercase());
@@ -137,11 +175,11 @@ impl Provider for AppsProvider {
             return out;
         }
         for a in apps.iter() {
-            let mut s = q.score(&a.name);
+            let mut s = q.score_pre(&a.name, &a.norm);
             if s <= 0.0 {
                 // "wt" -> Windows Terminal (wt.exe), "code" -> code.exe
-                if let Some(stem) = a.exe.as_deref().and_then(|e| std::path::Path::new(e).file_stem()).and_then(|s| s.to_str()) {
-                    s = q.score(stem) * 0.85;
+                if let Some((stem, stem_norm)) = &a.stem {
+                    s = q.score_pre(stem, stem_norm) * 0.85;
                 }
             }
             if s > 0.0 {

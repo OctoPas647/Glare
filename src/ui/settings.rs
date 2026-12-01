@@ -79,6 +79,7 @@ enum Hit {
     Browser(&'static str),
     Guard(&'static str),
     Danger(&'static str),
+    SystemToggle(&'static str),
     QuickEdit(Option<usize>),
     QuickDel(String),
 }
@@ -394,12 +395,26 @@ impl App {
             if before.switches.off_sources != self.cfg.switches.off_sources || before.switches.off_browsers != self.cfg.switches.off_browsers {
                 self.search(); // the open bar / preview shows the change at once
             }
+            if before.switches.local_index != self.cfg.switches.local_index {
+                self.rebuild_local_file_index();
+            }
+            if before.switches.hot_cache != self.cfg.switches.hot_cache
+                || before.switches.off_sources != self.cfg.switches.off_sources
+                || before.switches.off_browsers != self.cfg.switches.off_browsers
+                || before.switches.learning != self.cfg.switches.learning
+            {
+                self.refresh_hot_cache();
+            }
+        }
+        if before.index_paths != self.cfg.index_paths || before.excluded_paths != self.cfg.excluded_paths {
+            self.rebuild_local_file_index();
         }
         if before.web_search_url != self.cfg.web_search_url {
             *live::SEARCH_URL.write() = self.cfg.web_search_url.clone();
         }
         if before.quick_keys != self.cfg.quick_keys {
             *self.quick_keys.write() = self.cfg.quick_keys.clone();
+            self.refresh_hot_cache();
         }
         if before.ai_provider != self.cfg.ai_provider || before.openrouter_model != self.cfg.openrouter_model {
             *crate::search::extra::AI_LABEL.write() = ai::provider_label(&self.cfg);
@@ -433,7 +448,7 @@ impl App {
         // a jump to one setting: scroll to it once its place is known, and flash it
         if let Some(id) = sw.jump.take() {
             if let Some(y) = sw.hits.iter().find_map(|(r, h)| match h {
-                Hit::Slider(i, ..) | Hit::Toggle(i) | Hit::Text(i) | Hit::Reset(i) | Hit::Pill(i, _) | Hit::Guard(i) | Hit::Danger(i) if *i == id => Some(r.top),
+                Hit::Slider(i, ..) | Hit::Toggle(i) | Hit::SystemToggle(i) | Hit::Text(i) | Hit::Reset(i) | Hit::Pill(i, _) | Hit::Guard(i) | Hit::Danger(i) if *i == id => Some(r.top),
                 _ => None,
             }) {
                 sw.scroll = (sw.scroll + y - (INSET + HEADER + 90.0)).clamp(0.0, (sw.content_h - (H - HEADER - 2.0 * INSET)).max(0.0));
@@ -479,7 +494,7 @@ impl SettingsWin {
         self.hits.clear();
         unsafe {
             g.d2d.BeginDraw();
-            let p = Painter::new(&g.d2d, &g.dwrite, fonts, theme, s);
+            let p = Painter::new(&g.d2d, &g.d2d_brush, &g.dwrite, fonts, theme, s);
             let mut hits = Vec::new();
             let content_h = self.paint(&p, sf, a, &mut hits);
             self.hits = hits;
@@ -747,6 +762,13 @@ impl SettingsWin {
             }
             Kind::Source(name) => self.switch(p, sf, it, cfg, cfg.switches.source_on(name), Hit::Source(name), x, y, w, lw, hits),
             Kind::Browser(name) => self.switch(p, sf, it, cfg, !cfg.switches.off_browsers.contains(name), Hit::Browser(name), x, y, w, lw, hits),
+            Kind::SystemToggle(id) => {
+                let on = match id {
+                    "autostart" => install::autostart_enabled(),
+                    _ => false,
+                };
+                self.switch(p, sf, it, cfg, on, Hit::SystemToggle(id), x, y, w, lw, hits)
+            }
             Kind::Guard { get, warning, .. } => {
                 let on = get(cfg);
                 let mut h = self.switch(p, sf, it, cfg, on, Hit::Guard(it.id), x, y, w, lw, hits);
@@ -1306,6 +1328,13 @@ unsafe fn settings_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) as u32 != WA_INACTIVE {
+                // Re-read live OS toggles (e.g. Task Manager Startup status) when returning to Settings
+                a.settings_render();
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             a.close_settings();
             LRESULT(0)
@@ -1574,6 +1603,13 @@ impl App {
                     self.settings_render();
                 }
             }
+            Hit::SystemToggle(id) => {
+                if id == "autostart" {
+                    let cur = install::autostart_enabled();
+                    install::set_autostart(!cur);
+                    self.settings_render();
+                }
+            }
             Hit::QuickEdit(row) => {
                 let text = row.and_then(|i| self.cfg.quick_keys.iter().nth(i)).map(|(k, v)| format!("{k} = {v}")).unwrap_or_default();
                 sw.text.set(&text);
@@ -1591,16 +1627,23 @@ impl App {
     /// Forget buttons (decision 123): wipes stored data — not undoable, hence the second click.
     fn settings_forget(&mut self, id: &str) {
         match id {
-            "forget_learning" => self.store.forget_learning(),
+            "forget_learning" => {
+                self.store.forget_learning();
+                self.hot_cache.invalidate();
+            }
             "forget_clips" => {
                 for f in self.store.prune_clips(-1, 0) {
                     let _ = std::fs::remove_file(f);
                 }
             }
-            "forget_imported" => self.store.forget_imported_history(),
+            "forget_imported" => {
+                self.store.forget_imported_history();
+                self.hot_cache.invalidate();
+            }
             "forget_searches" => {
                 self.store.clear_history();
                 self.last_query.clear();
+                self.hot_cache.invalidate();
             }
             _ => {}
         }
@@ -1611,6 +1654,10 @@ impl App {
     fn settings_button(&mut self, id: &str) {
         match id {
             "check_update" => spawn_update_check(self.hwnd, true),
+            "rebuild_index" => {
+                self.rebuild_local_index();
+                system::notify(self.hwnd, "Glare", "Refreshing local index in the background.");
+            }
             "try_full" => {
                 guard::reset();
                 self.apply_level();
