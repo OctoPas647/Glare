@@ -159,7 +159,7 @@ fn default_roots(extra: &[String]) -> Vec<PathBuf> {
     ];
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
-    let mut add = |p: PathBuf| {
+    let push_root = |roots: &mut Vec<PathBuf>, seen: &mut HashSet<String>, p: PathBuf| {
         if p.is_dir() {
             let k = p.to_string_lossy().to_lowercase();
             if seen.insert(k) {
@@ -169,13 +169,13 @@ fn default_roots(extra: &[String]) -> Vec<PathBuf> {
     };
     for g in GUIDS {
         if let Some(p) = known_folder(g) {
-            add(PathBuf::from(p));
+            push_root(&mut roots, &mut seen, PathBuf::from(p));
         }
     }
     if roots.is_empty() {
         let home = PathBuf::from(home_dir());
         for sub in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
-            add(home.join(sub));
+            push_root(&mut roots, &mut seen, home.join(sub));
         }
     }
     for raw in extra {
@@ -186,7 +186,7 @@ fn default_roots(extra: &[String]) -> Vec<PathBuf> {
             expanded
         };
         if !expanded.is_empty() {
-            add(PathBuf::from(expanded));
+            push_root(&mut roots, &mut seen, PathBuf::from(expanded));
         }
     }
     roots

@@ -176,7 +176,7 @@ impl Store {
                         }
                     }
                 }
-            }
+            };
         }
         let mut v: Vec<(String, f64)> = scored.into_iter().collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

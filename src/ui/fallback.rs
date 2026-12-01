@@ -228,11 +228,11 @@ unsafe fn make_font(height: i32, weight: i32) -> HFONT {
         0,
         0,
         0,
-        1, // DEFAULT_CHARSET
-        0, // OUT_DEFAULT_PRECIS
-        0, // CLIP_DEFAULT_PRECIS
-        5, // CLEARTYPE_QUALITY
-        0, // DEFAULT_PITCH | FF_DONTCARE
+        FONT_CHARSET(1),          // DEFAULT_CHARSET
+        FONT_OUTPUT_PRECISION(0), // OUT_DEFAULT_PRECIS
+        FONT_CLIP_PRECISION(0),   // CLIP_DEFAULT_PRECIS
+        FONT_QUALITY(5),          // CLEARTYPE_QUALITY
+        0,                        // DEFAULT_PITCH | FF_DONTCARE
         w!("Segoe UI"),
     )
 }

@@ -22,9 +22,12 @@ jobs:
           rustflags: ""
 
       - name: Unit tests (search core, adaptive graphics, symbol table)
+        shell: pwsh
         run: |
           cargo test --lib --release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo test --manifest-path tools/symtab/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Build
         run: cargo build --release
