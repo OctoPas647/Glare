@@ -78,6 +78,8 @@ pub enum Kind {
     Guard { get: GetB, set: SetB, warning: &'static str },
     /// a button that destroys stored data: needs a second click (decision 123)
     Danger(&'static str),
+    /// a live OS-synced toggle (e.g. Task Manager Startup Registration), read directly from Windows
+    SystemToggle(&'static str),
     /// the Quick Keys editor
     QuickKeys,
 }
@@ -142,7 +144,7 @@ impl Item {
     }
 
     pub fn resettable(&self) -> bool {
-        !matches!(self.kind, Kind::Profiles | Kind::Button(_) | Kind::Info(_) | Kind::Danger(_))
+        !matches!(self.kind, Kind::Profiles | Kind::Button(_) | Kind::Info(_) | Kind::Danger(_) | Kind::SystemToggle(_))
     }
 }
 
@@ -349,7 +351,17 @@ fn build() -> Vec<Item> {
         ltoggle!("draggable", "Position", "Draggable", "Drag the bar by its empty edges; the spot is remembered per monitor. Double-click an edge to reset", "move drag position static", draggable),
         ltoggle!("snap", "Position", "Snap to the centre", "Snaps to the monitor's centre lines while dragging", "snap align centre center", snap),
         lslider!("top", "Position", "Height on screen", "Where the bar opens: share of the screen above it", "position top height", top, 0.0, 0.7, 0.01, "%"),
+        ltoggle!("fit_to_screen", "Position", "Fit to screen", "Adapts to each display (prioritizing a wider bar), caps results to screen height, and flips upward near the bottom", "fit screen scale display size flip bottom offscreen monitor", fit_to_screen),
         // ------------------------------------------------------------ Behaviour
+        Item {
+            id: "autostart",
+            page: Page::Behaviour,
+            section: "Startup",
+            label: "Start with Windows",
+            help: "Launch Glare in the background when you sign in (synced with Task Manager › Startup apps)",
+            keywords: "startup autostart boot windows task manager login launch",
+            kind: Kind::SystemToggle("autostart"),
+        },
         Item {
             id: "switch_to_open",
             page: Page::Behaviour,
@@ -387,6 +399,32 @@ fn build() -> Vec<Item> {
             help: "Path parts hidden from file results, separated by ; (after Glare restarts)",
             keywords: "exclude hide folders paths",
             kind: Kind::Text { get: |c| c.excluded_paths.join("; "), set: |c, v| c.excluded_paths = v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() },
+        },
+        stoggle!(
+            "local_index",
+            "Search",
+            "Local file index",
+            "Indexes user folders once at startup for instant file results (skipped on ≤ 4 GB / Lite PCs)",
+            "local index files folders startup cache fast",
+            local_index
+        ),
+        Item {
+            id: "index_paths",
+            page: Page::Behaviour,
+            section: "Search",
+            label: "Extra indexed folders",
+            help: "Extra folders included in the local file index, separated by ;",
+            keywords: "index folders paths extra local",
+            kind: Kind::Text { get: |c| c.index_paths.join("; "), set: |c, v| c.index_paths = v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() },
+        },
+        Item {
+            id: "rebuild_index",
+            page: Page::Behaviour,
+            section: "Search",
+            label: "Rebuild local index now",
+            help: "Refreshes cached apps, settings, files and preloaded queries",
+            keywords: "rebuild index refresh cache",
+            kind: Kind::Button("rebuild_index"),
         },
         Item {
             id: "prewarm_top_apps",
@@ -470,6 +508,7 @@ fn build() -> Vec<Item> {
         stoggle!("commands_first", "Bar", "What you typed beats learning", "An explicit command (volume 30, kill chrome) goes right under the answer", "explicit command learning", commands_first),
         stoggle!("learning", "Learning", "Learn from your picks", "Ranks what you pick for which letters higher (stored data is kept when off)", "learning ranking predict", learning),
         stoggle!("prewarm", "Learning", "Prewarm likely apps", "Reads likely apps into the file cache so they open faster (standby memory only)", "prewarm preload cache", prewarm),
+        stoggle!("hot_cache", "Learning", "Preload common queries", "Keeps local results, icons and window targets for your most frequent queries ready in RAM", "hot cache preload common queries answers fast", hot_cache),
         stoggle!("import_userassist", "Learning", "Import Windows launch counts", "How often you opened apps before Glare (UserAssist)", "import userassist history", import_userassist),
         stoggle!("import_typed", "Learning", "Import Windows typed history", "File Explorer search, Win+R and address bar history", "import history explorer run", import_typed),
         Item {
@@ -673,9 +712,9 @@ pub fn snap(v: f32, min: f32, max: f32, step: f32) -> f32 {
 /// Load a preset's look into the profile being edited, keeping its position settings.
 pub fn apply_preset(c: &mut Config, looks: &Looks) {
     let l = c.looks_mut();
-    let keep = (l.monitor.clone(), l.draggable, l.snap, l.top);
+    let keep = (l.monitor.clone(), l.draggable, l.snap, l.top, l.fit_to_screen);
     *l = looks.clone();
-    (l.monitor, l.draggable, l.snap, l.top) = keep;
+    (l.monitor, l.draggable, l.snap, l.top, l.fit_to_screen) = keep;
 }
 
 // ---------------------------------------------------------------- the bar: `settings blur`
@@ -774,6 +813,10 @@ mod tests {
         assert_eq!(search("transparency").first().map(|i| i.id), Some("frost"));
         assert!(search("corner").iter().any(|i| i.id == "bar_radius"));
         assert!(search("alt tab").iter().any(|i| i.id == "switch_to_open"));
+        assert!(search("task manager").iter().any(|i| i.id == "autostart"));
+        assert!(search("fit to screen").iter().any(|i| i.id == "fit_to_screen"));
+        assert!(search("local index").iter().any(|i| i.id == "local_index"));
+        assert!(search("preload").iter().any(|i| i.id == "hot_cache"));
         assert!(search("zzzzqqq").is_empty());
     }
 

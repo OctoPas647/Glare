@@ -102,7 +102,12 @@ pub fn wsl_distros() -> Vec<String> {
 }
 
 fn wt_available() -> bool {
-    std::env::var("LOCALAPPDATA").map(|l| std::path::Path::new(&format!("{l}\\Microsoft\\WindowsApps\\wt.exe")).exists()).unwrap_or(false)
+    static WT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WT.get_or_init(|| {
+        std::env::var("LOCALAPPDATA")
+            .map(|l| std::path::Path::new(&format!("{l}\\Microsoft\\WindowsApps\\wt.exe")).exists())
+            .unwrap_or(false)
+    })
 }
 
 // ---------------------------------------------------------------- startup apps
@@ -233,19 +238,53 @@ pub fn set_startup(arg: &str) -> Result<String, String> {
 
 pub struct TerminalProvider {
     cache: RwLock<Option<(Instant, Vec<String>, Vec<String>)>>,
+    boot: RwLock<(Vec<String>, Vec<String>)>,
+    loading: AtomicBool,
 }
 
 impl TerminalProvider {
     pub fn new() -> std::sync::Arc<TerminalProvider> {
-        std::sync::Arc::new(TerminalProvider { cache: RwLock::new(None) })
+        let cached = super::index::load_cache::<(Vec<String>, Vec<String>)>("terminal-cache").unwrap_or_default();
+        let p = std::sync::Arc::new(TerminalProvider {
+            cache: RwLock::new(None),
+            boot: RwLock::new(cached),
+            loading: AtomicBool::new(false),
+        });
+        p.refresh_async();
+        p
     }
+
+    pub fn refresh_async(self: &std::sync::Arc<Self>) {
+        if self.loading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("glare-terminal".into()).spawn(move || {
+            lower_thread_io_priority();
+            let (a, b) = (terminal_profiles(), wsl_distros());
+            super::index::save_cache("terminal-cache", &(a.clone(), b.clone()));
+            *me.boot.write() = (a.clone(), b.clone());
+            *me.cache.write() = Some((Instant::now(), a, b));
+            me.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn lists(&self) -> (Vec<String>, Vec<String>) {
         if let Some((t, a, b)) = self.cache.read().as_ref() {
             if t.elapsed() < Duration::from_secs(300) {
                 return (a.clone(), b.clone());
             }
         }
+        let boot = self.boot.read().clone();
+        if !boot.0.is_empty() || !boot.1.is_empty() {
+            return boot;
+        }
         let (a, b) = (terminal_profiles(), wsl_distros());
+        super::index::save_cache("terminal-cache", &(a.clone(), b.clone()));
+        *self.boot.write() = (a.clone(), b.clone());
         *self.cache.write() = Some((Instant::now(), a.clone(), b.clone()));
         (a, b)
     }

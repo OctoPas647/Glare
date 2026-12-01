@@ -51,6 +51,10 @@ pub struct Switches {
     // ---- learning & prewarm ----
     pub learning: bool,
     pub prewarm: bool,
+    /// Local File Index: index main user folders once at startup for instant file results
+    pub local_index: bool,
+    /// Hot Query Cache: preload local results, icons and window targets for top queries
+    pub hot_cache: bool,
     pub import_userassist: bool,
     pub import_typed: bool,
     // ---- bar behaviours ----
@@ -91,6 +95,8 @@ impl Default for Switches {
             off_browsers: BTreeSet::new(),
             learning: true,
             prewarm: true,
+            local_index: true,
+            hot_cache: true,
             import_userassist: true,
             import_typed: true,
             echo: true,

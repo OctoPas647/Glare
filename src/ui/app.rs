@@ -4,6 +4,7 @@
 use super::capture::{self, Live, WM_APP_FRAME};
 use super::editor::Editor;
 use super::anim::{ease_out, Spring};
+use super::fallback;
 use super::gfx::{GlassConsts, Gfx};
 use super::crash;
 use super::guard::{self, Stage};
@@ -13,15 +14,16 @@ use crate::config::{self, Config};
 use crate::looks::{self, Looks};
 use crate::search::complete;
 use crate::search::engine::Engine;
+use crate::search::hotcache::{self, HotCache};
 use crate::search::result::*;
 use crate::search::store::Store;
 use crate::search::extra::{AiRowProvider, ClipboardProvider, CommandProvider};
 use crate::search::quick::QuickProvider;
-use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
+use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, index::{self, LocalIndexProvider}, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -44,6 +46,8 @@ const WM_APP_RESULTS: u32 = WM_APP + 3;
 const WM_APP_ICON: u32 = WM_APP + 4;
 const WM_APP_TRAY: u32 = WM_APP + 5;
 const WM_APP_RELOAD: u32 = WM_APP + 6;
+const WM_APP_PEEK: u32 = WM_APP + 11;
+const WM_APP_HOTCACHE: u32 = WM_APP + 12;
 
 const T_ANIM: usize = 1;
 const T_CARET: usize = 2;
@@ -64,12 +68,21 @@ const T_PANE: usize = 11;
 /// the bar opened without keyboard focus (Windows refused the switch): hide it when the user
 /// moves on, instead of leaving it open (and capturing the screen) forever
 const T_FOCUS: usize = 12;
+/// Committed Enter timeout: max wait for pending results before acting on what is available
+const T_ENTER: usize = 13;
 /// list scroll spring: normal, and while an arrow key is held (decision 68)
 const SCROLL_RESPONSE: f32 = 0.28;
 const SCROLL_RESPONSE_HELD: f32 = 0.07;
 /// an animation frame, paced by the monitor's vertical blank (decision 68)
 const WM_APP_TICK: u32 = WM_APP + 10;
 static SHOWTEST_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// latest icon request generation (stale live requests < this are skipped by the icon worker)
+static ICON_GEN: AtomicU64 = AtomicU64::new(0);
+/// Committed Enter is waiting for results: skip slow-provider debounce and wait briefly for cold apps
+static URGENT_ENTER: AtomicBool = AtomicBool::new(false);
+/// deduplicates background Hot Query Cache refreshes
+static HOT_WARMING: AtomicBool = AtomicBool::new(false);
+static HOT_PRELOAD: Mutex<Vec<SearchResult>> = Mutex::new(Vec::new());
 const WM_APP_UPDATE: u32 = WM_APP + 8;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const NIN_BALLOONUSERCLICK: u32 = 0x0405;
@@ -119,6 +132,7 @@ struct SearchReq {
     raw: String,
     filter: Filter,
     cancel: Arc<AtomicBool>,
+    urgent: bool,
 }
 
 struct SearchResp {
@@ -128,6 +142,8 @@ struct SearchResp {
     /// "= 4" shown right after the query
     inline: Option<String>,
     norm: String,
+    /// true when no slow pass will follow for this generation
+    final_pass: bool,
 }
 
 struct IconReq {
@@ -135,11 +151,36 @@ struct IconReq {
     parsing: String,
     size: i32,
     thumb: bool,
+    /// 0 = background Hot Query Cache preload; > 0 = live search generation
+    gen: u64,
 }
 
 struct IconResp {
     key: String,
     px: Option<icons::Pixels>,
+    /// true when skipped because a newer live generation superseded it
+    skipped: bool,
+}
+
+struct PeekReq {
+    gen: u64,
+    for_pane: bool,
+    result: SearchResult,
+    scale: f32,
+}
+
+struct PeekResp {
+    gen: u64,
+    for_pane: bool,
+    peek: Peek,
+    icon_req: Option<(String, String, i32, bool)>,
+}
+
+/// Committed Enter (Smart Wait): remember an Enter press while waiting silently for current results.
+struct PendingEnter {
+    gen: u64,
+    ctrl: bool,
+    shift: bool,
 }
 
 // ------------------------------------------------------------------ state
@@ -185,9 +226,18 @@ struct Peek {
 
 struct App {
     hwnd: HWND,
+    /// Plain-GDI Emergency Fallback window (ADR 0008): created only if GPU + WARP fail
+    fallback_hwnd: Option<HWND>,
     cfg: Config,
     store: Arc<Store>,
+    engine: Arc<Engine>,
+    hot_cache: Arc<HotCache>,
     apps: Arc<AppsProvider>,
+    local_index: Arc<LocalIndexProvider>,
+    recent: Arc<files::RecentProvider>,
+    settings_prov: Arc<settings::SettingsProvider>,
+    programs_prov: Arc<programs::ProgramsProvider>,
+    terminal_prov: Arc<terminal::TerminalProvider>,
     gfx: Option<Gfx>,
     fonts: Option<Fonts>,
     theme: Theme,
@@ -232,11 +282,18 @@ struct App {
     echo_prev: Option<view::Echo>,
 
     gen: u64,
+    results_gen: u64,
+    results_final: bool,
+    pending_enter: Option<PendingEnter>,
     cancel: Arc<AtomicBool>,
     req_tx: Sender<SearchReq>,
     resp_rx: Receiver<SearchResp>,
     icon_tx: Sender<IconReq>,
     icon_rx: Receiver<IconResp>,
+    icon_gen: u64,
+    peek_tx: Sender<PeekReq>,
+    peek_rx: Receiver<PeekResp>,
+    peek_gen: u64,
 
     visible: bool,
     closing: Option<Instant>,
@@ -268,6 +325,7 @@ struct App {
     live: Option<Live>,
     snap: capture::Snap,
     win: RECT,
+    work_rect: RECT,
     scale: f32,
     region_h: i32,
     hotkey_ok: bool,
@@ -356,31 +414,54 @@ pub fn run() {
             return;
         }
     }
+    if !testing {
+        install::ensure_startup_registered();
+    }
 
-    // single instance: tell the running one to show itself
+    // single instance: tell a responsive running copy to show itself, or replace a hung one
     unsafe {
-        let _m = CreateMutexW(None, true, w!("Local\\Glare.Singleton"));
+        let mut mutex = CreateMutexW(None, true, w!("Local\\Glare.Singleton"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // the other instance may still be creating its window
-            for _ in 0..30 {
-                if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
-                    // we were just started by the user, so we may hand the foreground to the
-                    // running Glare (otherwise its bar opens behind the active window, unfocused)
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(h, Some(&mut pid));
+            let mut existing = None;
+            for _ in 0..20 {
+                if let Some(h) = find_glare_window() {
+                    existing = Some(h);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(75));
+            }
+            if let Some(h) = existing {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                // Ping with a 500 ms timeout; if the existing instance answers, hand it focus.
+                let alive = SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, None).0 != 0;
+                if alive {
                     if pid != 0 {
                         let _ = AllowSetForegroundWindow(pid);
                     }
                     // wParam 1: a --background launch (startup task, Start menu shortcut). The running
                     // one ignores it right after its own start (two startup entries), else shows.
                     let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(background as usize), LPARAM(0));
-                    break;
+                    return;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                // Unresponsive / hung instance: terminate and take over cleanly so Glare always launches.
+                log(&format!("existing Glare (pid {pid}) is unresponsive; terminating and taking over"));
+                if pid != 0 && pid != std::process::id() {
+                    if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+                        let _ = TerminateProcess(p, 1);
+                        let _ = WaitForSingleObject(p, 2000);
+                        let _ = CloseHandle(p);
+                    }
+                }
+                if let Ok(m) = mutex {
+                    let _ = CloseHandle(m);
+                }
+                mutex = CreateMutexW(None, true, w!("Local\\Glare.Singleton"));
+            } else {
+                return;
             }
-            return;
         }
-        std::mem::forget(_m);
+        std::mem::forget(mutex);
     }
 
     let graphics_note = guard::init();
@@ -392,10 +473,14 @@ pub fn run() {
     let store = Arc::new(Store::open(&config::data_dir().join("glare.db"), offset).unwrap_or_else(|_| Store::in_memory()));
 
     let apps = AppsProvider::new();
+    let settings_prov = settings::SettingsProvider::new();
+    let recent = files::RecentProvider::new();
+    let local_index = LocalIndexProvider::new(cfg.max_file_results);
     let mut engine = Engine::new(store.clone());
     engine.add(apps.clone());
-    engine.add(settings::SettingsProvider::new());
-    engine.add(files::RecentProvider::new());
+    engine.add(settings_prov.clone());
+    engine.add(recent.clone());
+    engine.add(local_index.clone());
     engine.add(files::FilesProvider::new(cfg.excluded_paths.clone(), cfg.max_file_results));
     let quick_keys = Arc::new(parking_lot::RwLock::new(cfg.quick_keys.clone()));
     engine.add(Arc::new(QuickProvider { quick_keys: quick_keys.clone(), utc_offset: offset, notes_path: system::notes_path(), store: store.clone() }));
@@ -405,17 +490,21 @@ pub fn run() {
     engine.add(Arc::new(live::LiveProvider::new(cfg.default_city.clone(), cfg.default_currency.clone())));
     let browser = browser::BrowserProvider::new();
     engine.add(browser.clone());
-    add_windows_providers(&mut engine, &apps, &cfg);
+    let (programs_prov, terminal_prov) = add_windows_providers(&mut engine, &apps, &cfg);
     engine.add(Arc::new(crate::prefs::GlareSettingsProvider));
     engine.add(Arc::new(live::WebSuggestProvider));
     engine.use_threads(qos::search_helpers(), Some(search_thread_init));
     let engine = Arc::new(engine);
+    let hot_cache = HotCache::new();
     *crate::search::extra::AI_LABEL.write() = ai::provider_label(&cfg);
 
     prewarm::start();
     capture::request_borderless();
 
-    let hwnd = create_window();
+    let Some(hwnd) = create_window() else {
+        log("failed to create Glare window");
+        return;
+    };
     unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
@@ -428,10 +517,13 @@ pub fn run() {
     // workers
     let (req_tx, req_rx) = unbounded::<SearchReq>();
     let (resp_tx, resp_rx) = unbounded::<SearchResp>();
-    spawn_search_worker(engine.clone(), store.clone(), req_rx, resp_tx, hwnd);
+    spawn_search_worker(engine.clone(), store.clone(), hot_cache.clone(), apps.clone(), req_rx, resp_tx, hwnd);
     let (icon_tx, icon_req_rx) = unbounded::<IconReq>();
     let (icon_resp_tx, icon_rx) = unbounded::<IconResp>();
     spawn_icon_worker(icon_req_rx, icon_resp_tx, hwnd);
+    let (peek_tx, peek_req_rx) = unbounded::<PeekReq>();
+    let (peek_resp_tx, peek_rx) = unbounded::<PeekResp>();
+    spawn_peek_worker(store.clone(), peek_req_rx, peek_resp_tx, hwnd);
 
     let scale = primary_scale();
     let (windows_dark, win_accent) = system_theme();
@@ -445,9 +537,17 @@ pub fn run() {
     let motion = super::anim::system_animations_on();
     let mut a = Box::new(App {
         hwnd,
+        fallback_hwnd: None,
         cfg,
         store: store.clone(),
+        engine: engine.clone(),
+        hot_cache: hot_cache.clone(),
         apps: apps.clone(),
+        local_index: local_index.clone(),
+        recent,
+        settings_prov,
+        programs_prov,
+        terminal_prov,
         gfx: None,
         fonts: None,
         theme,
@@ -481,11 +581,18 @@ pub fn run() {
         echo: None,
         echo_prev: None,
         gen: 0,
+        results_gen: 0,
+        results_final: true,
+        pending_enter: None,
         cancel: Arc::new(AtomicBool::new(false)),
         req_tx,
         resp_rx,
         icon_tx,
         icon_rx,
+        icon_gen: 0,
+        peek_tx,
+        peek_rx,
+        peek_gen: 0,
         visible: false,
         closing: None,
         opened_at: Instant::now(),
@@ -514,6 +621,7 @@ pub fn run() {
         live: None,
         snap: capture::Snap::new(),
         win: RECT::default(),
+        work_rect: RECT::default(),
         scale,
         region_h: -1,
         hotkey_ok: false,
@@ -548,13 +656,23 @@ pub fn run() {
     let a = app().unwrap();
     add_tray_icon(hwnd);
     a.register_hotkey();
-    // graphics are created once, up front, and reused: memory stays flat while you use Glare
-    a.init_graphics();
+    // graphics are created once, up front, and reused: memory stays flat while you use Glare.
+    // Guarded so any graphics init failure drops smoothly into plain-GDI Emergency Fallback (ADR 0008).
+    let _ = crate::catch::guarded("gfx:init", || a.init_graphics());
+    if a.gfx.is_none() {
+        a.enter_fallback();
+    }
 
-    // background: app list, then imports of Windows' own history
+    // Warm the Hot Query Cache right away from Boot Snapshots so frequent queries hit RAM immediately
+    spawn_hot_warm(engine.clone(), store.clone(), hot_cache.clone(), hwnd);
+
+    // Single startup refresh pass on EcoQoS: refresh apps + import Windows history, and build the
+    // Local File Index once (no continuous watcher/crawler).
     let hwnd_val = hwnd.0 as isize;
     let st = store.clone();
     let ap = apps.clone();
+    let eng_a = engine.clone();
+    let hc_a = hot_cache.clone();
     apps.refresh_if_stale(Duration::ZERO, move || {
         tools::set_known_exes(ap.apps().iter().filter_map(|a| a.exe.clone()).collect());
         let (ua, typed) = crate::switches::with(|s| (s.import_userassist, s.import_typed));
@@ -566,6 +684,17 @@ pub fn run() {
             import::import_typed_history(&st);
         }
         st.maintenance();
+        spawn_hot_warm(eng_a, st, hc_a, HWND(hwnd_val as _));
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd_val as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+        }
+    });
+    let eng_i = engine.clone();
+    let st_i = store.clone();
+    let hc_i = hot_cache.clone();
+    local_index.build_once(a.cfg.excluded_paths.clone(), a.cfg.index_paths.clone(), move |n| {
+        log(&format!("local file index ready: {n} items"));
+        spawn_hot_warm(eng_i, st_i, hc_i, HWND(hwnd_val as _));
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd_val as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
         }
@@ -626,10 +755,20 @@ fn wait_for_exit(pid: u32, ms: u32) {
     }
 }
 
+/// Find an existing Glare main or Emergency Fallback window.
+fn find_glare_window() -> Option<HWND> {
+    unsafe {
+        FindWindowW(CLASS, PCWSTR::null())
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .or_else(|| FindWindowW(fallback::CLASS_FALLBACK, PCWSTR::null()).ok().filter(|h| !h.is_invalid()))
+    }
+}
+
 /// Ask a running Glare to quit and wait for it, so its exe can be replaced.
 fn quit_running_glare() {
     unsafe {
-        let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) else { return };
+        let Some(h) = find_glare_window() else { return };
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
         if pid == 0 || pid == std::process::id() {
@@ -678,7 +817,12 @@ fn self_test(out: &str) -> i32 {
     layouts::install_from_system();
     let sc = super::gfx::compile_check();
     check("shaders compile", sc.is_ok(), format!("{sc:?}"), &mut r);
-    let hwnd = create_window();
+    check("emergency fallback (plain GDI)", fallback::self_test(), "created + painted without GPU".into(), &mut r);
+    let Some(hwnd) = create_window() else {
+        check("create window", false, "CreateWindowExW failed".into(), &mut r);
+        let _ = std::fs::write(out, &r);
+        return 1;
+    };
     let (wd, hd) = view::window_size_dip();
     let t = Instant::now();
     let mut gfx_fonts: Option<(Gfx, Fonts)> = None;
@@ -721,7 +865,7 @@ fn self_test(out: &str) -> i32 {
                     while t.elapsed() < Duration::from_secs(3) {
                         if let Some(tex) = live.latest(&capture::WHOLE) {
                             frames += 1;
-                            g.copy_backdrop_from(&tex, 0, 0);
+                            g.copy_backdrop_from(&tex, 0, 0, 0, 0);
                             g.blur_backdrop(1.3);
                         }
                         if let Err(e) = draw_test_frame(&g, &fonts, &sample_results(), true).and_then(|_| g.present()) {
@@ -738,16 +882,19 @@ fn self_test(out: &str) -> i32 {
                 }
             }
             // its own window: DirectComposition allows one composition target per window
-            let hwnd_sw = create_window();
-            match Gfx::new(hwnd_sw, wd as u32, hd as u32, 1.0, true) {
-                Ok(sw) => {
-                    let end = draw_test_frame(&sw, &fonts, &sample_results(), false).and_then(|_| sw.present());
-                    check("software rendering (safe level)", end.is_ok() && sw.software, format!("{end:?}"), &mut r);
+            if let Some(hwnd_sw) = create_window() {
+                match Gfx::new(hwnd_sw, wd as u32, hd as u32, 1.0, true) {
+                    Ok(sw) => {
+                        let end = draw_test_frame(&sw, &fonts, &sample_results(), false).and_then(|_| sw.present());
+                        check("software rendering (safe level)", end.is_ok() && sw.software, format!("{end:?}"), &mut r);
+                    }
+                    Err(e) => check("software rendering (safe level)", false, format!("{e:?}"), &mut r),
                 }
-                Err(e) => check("software rendering (safe level)", false, format!("{e:?}"), &mut r),
-            }
-            unsafe {
-                let _ = DestroyWindow(hwnd_sw);
+                unsafe {
+                    let _ = DestroyWindow(hwnd_sw);
+                }
+            } else {
+                check("software rendering (safe level)", false, "CreateWindowExW failed".into(), &mut r);
             }
             let st = guard::state();
             let _ = writeln!(r, "[INFO] graphics level on this machine: {} {}", st.level.label(), st.reason);
@@ -853,6 +1000,12 @@ fn self_test(out: &str) -> i32 {
     let qq = Query::parse("spo", Filter::None);
     let g = complete::complete(&qq.text, Some("Spotify"), &store);
     check("tab completion", g.as_deref() == Some("tify"), format!("{g:?}"), &mut r);
+    let hc = HotCache::new();
+    let pre = hc.warm(&engine, &store, &["notepad".into(), "2+2*3".into()]);
+    let hc_hit = hc.get("notepad", Filter::None).and_then(|e| e.results.first().map(|x| x.title.clone()));
+    check("hot query cache", hc_hit.as_deref() == Some("Notepad") && !pre.is_empty(), format!("top = {hc_hit:?}, {} preloaded", pre.len()), &mut r);
+    let li = LocalIndexProvider::new(12);
+    let _ = writeln!(r, "[INFO] local file index snapshot: {} entries", li.count());
     let n = import::import_typed_history(&store);
     check("history import", true, format!("{n} typed entries"), &mut r);
 
@@ -1022,16 +1175,20 @@ fn self_test(out: &str) -> i32 {
 
 /// Version B: Everything, WizTree/drives, programs (uninstall), services & processes, devices,
 /// system info, Terminal/WSL/startup/env/emoji.
-fn add_windows_providers(engine: &mut Engine, apps: &Arc<AppsProvider>, cfg: &Config) {
+fn add_windows_providers(engine: &mut Engine, apps: &Arc<AppsProvider>, cfg: &Config) -> (Arc<programs::ProgramsProvider>, Arc<terminal::TerminalProvider>) {
     engine.add(everything::EverythingProvider::new(cfg.excluded_paths.clone(), cfg.max_file_results));
     engine.add(tools::shared());
-    engine.add(programs::ProgramsProvider::new(apps.clone()));
+    let programs_prov = programs::ProgramsProvider::new(apps.clone());
+    engine.add(programs_prov.clone());
     engine.add(Arc::new(services::ServicesProvider));
     engine.add(Arc::new(services::CpuProvider));
     engine.add(Arc::new(devices::DevicesProvider));
+    engine.add(Arc::new(devices::SlowDevicesProvider));
     engine.add(Arc::new(sysinfo::SysInfoProvider));
     engine.add(Arc::new(sysinfo::WifiProvider));
-    engine.add(terminal::TerminalProvider::new());
+    let terminal_prov = terminal::TerminalProvider::new();
+    engine.add(terminal_prov.clone());
+    (programs_prov, terminal_prov)
 }
 
 fn working_set_mb() -> f64 {
@@ -1109,7 +1266,7 @@ fn draw_test_frame(g: &Gfx, fonts: &Fonts, results: &[SearchResult], full: bool)
     };
     unsafe {
         g.d2d.BeginDraw();
-        let p = Painter::new(&g.d2d, &g.dwrite, fonts, Theme::new(true, (0.0, 0.47, 0.84)), 1.0);
+        let p = Painter::new(&g.d2d, &g.d2d_brush, &g.dwrite, fonts, Theme::new(true, (0.0, 0.47, 0.84)), 1.0);
         view::draw(&p, &f);
         g.d2d.EndDraw(None, None)
     }
@@ -1125,7 +1282,7 @@ fn local_utc_offset() -> i64 {
     }
 }
 
-fn create_window() -> HWND {
+fn create_window() -> Option<HWND> {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -1154,13 +1311,78 @@ fn create_window() -> HWND {
             Some(hinst.into()),
             None,
         )
-        .expect("window")
+        .or_else(|_| {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                CLASS,
+                w!("Glare"),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        })
+        .ok()
     }
 }
 
 // ------------------------------------------------------------------ workers
 
-fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<SearchReq>, tx: Sender<SearchResp>, hwnd: HWND) {
+static HOT_WARM_AGAIN: AtomicBool = AtomicBool::new(false);
+
+fn spawn_hot_warm(engine: Arc<Engine>, store: Arc<Store>, hot_cache: Arc<HotCache>, hwnd: HWND) {
+    if !crate::switches::with(|s| s.hot_cache) {
+        hot_cache.invalidate();
+        return;
+    }
+    if HOT_WARMING.swap(true, Ordering::AcqRel) {
+        HOT_WARM_AGAIN.store(true, Ordering::Release);
+        return;
+    }
+    let hv = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("glare-hotcache".into()).spawn(move || {
+        util::com_init_mta();
+        qos::background();
+        loop {
+            HOT_WARM_AGAIN.store(false, Ordering::Release);
+            let _ = crate::catch::guarded("hotcache", || {
+                let queries = store.top_queries(hotcache::MAX_HOT_QUERIES);
+                let preload = hot_cache.warm(&engine, &store, &queries);
+                for r in preload.iter().take(12) {
+                    if let Action::LaunchApp { parsing, exe: None } = &r.action {
+                        running::prefetch(parsing);
+                    }
+                }
+                *HOT_PRELOAD.lock() = preload;
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_HOTCACHE, WPARAM(0), LPARAM(0));
+                }
+            });
+            if !HOT_WARM_AGAIN.swap(false, Ordering::AcqRel) {
+                break;
+            }
+        }
+        HOT_WARMING.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        HOT_WARMING.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_search_worker(
+    engine: Arc<Engine>,
+    store: Arc<Store>,
+    hot_cache: Arc<HotCache>,
+    apps: Arc<AppsProvider>,
+    rx: Receiver<SearchReq>,
+    tx: Sender<SearchResp>,
+    hwnd: HWND,
+) {
     let hv = hwnd.0 as isize;
     std::thread::Builder::new()
         .name("glare-search".into())
@@ -1175,49 +1397,61 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                     let q = Query::parse(&req.raw, req.filter);
                     // an empty bar shows nothing (no suggestions) unless a category is picked
                     if q.is_empty() && q.filter == Filter::None && q.prefix.is_none() {
-                        let _ = tx.send(SearchResp { gen: req.gen, results: Vec::new(), ghost: None, inline: None, norm: String::new() });
+                        let _ = tx.send(SearchResp { gen: req.gen, results: Vec::new(), ghost: None, inline: None, norm: String::new(), final_pass: true });
                         unsafe {
                             let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
                         }
                         return;
+                    }
+                    // On a cold first run (no Boot Snapshot yet), if the user already pressed Enter,
+                    // wait briefly for the initial Start menu app list before ranking.
+                    if (req.urgent || URGENT_ENTER.load(Ordering::Acquire)) && !apps.is_ready() {
+                        let t = Instant::now();
+                        while !apps.is_ready() && t.elapsed() < Duration::from_millis(600) {
+                            if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                     }
                     let fast = engine.search_fast(&q, &req.cancel);
                     if req.cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    let post = |results: Vec<SearchResult>| {
-                        let top = results.first().and_then(|r| r.completion.clone());
-                        let ghost = if q.prefix.is_some() {
-                            if q.text.is_empty() { None } else { complete::complete(req.raw.trim_start(), None, &store) }
-                        } else if q.text.is_empty() || !req.raw.trim_end().ends_with(q.text.as_str()) || req.raw.ends_with(' ') {
-                            None
-                        } else {
-                            complete::complete(&q.text, top.as_deref(), &store)
-                        };
-                        let inline = results.first().filter(|r| r.category == Category::Answer).map(|r| {
-                            if r.title.starts_with(|c: char| c.is_alphabetic()) {
-                                format!("→ {}", r.title)
-                            } else {
-                                format!("= {}", r.title)
-                            }
+                    let has_slow = engine.has_slow(&q);
+                    let post = |results: Vec<SearchResult>, final_pass: bool, cache_fast: bool| {
+                        let entry = hotcache::build_entry(&q, &req.raw, results, has_slow, &store);
+                        if cache_fast && hotcache::is_cacheable(&q) {
+                            hot_cache.put(&req.raw, req.filter, entry.clone());
+                        }
+                        let _ = tx.send(SearchResp {
+                            gen: req.gen,
+                            results: entry.results,
+                            ghost: entry.ghost,
+                            inline: entry.inline,
+                            norm: entry.norm,
+                            final_pass,
                         });
-                        let ghost = if inline.is_some() { None } else { ghost };
-                        let _ = tx.send(SearchResp { gen: req.gen, results, ghost, inline, norm: q.norm.clone() });
                         unsafe {
                             let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RESULTS, WPARAM(0), LPARAM(0));
                         }
                     };
                     let ranked = engine.rank(&q, fast.clone());
-                    post(ranked);
-                    if engine.has_slow(&q) {
-                        // debounce: only hit the index once typing pauses
-                        let t = Instant::now();
-                        let wait = Duration::from_millis(crate::switches::with(|s| s.debounce_ms) as u64);
-                        while t.elapsed() < wait {
-                            if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
-                                break;
+                    post(ranked, !has_slow, true);
+                    if has_slow {
+                        // debounce: wait unless Committed Enter is waiting urgently
+                        if !req.urgent && !URGENT_ENTER.load(Ordering::Acquire) {
+                            let t = Instant::now();
+                            let wait = Duration::from_millis(crate::switches::with(|s| s.debounce_ms) as u64);
+                            while t.elapsed() < wait {
+                                if URGENT_ENTER.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
                             }
-                            std::thread::sleep(Duration::from_millis(10));
                         }
                         if req.cancel.load(Ordering::Relaxed) || !rx.is_empty() {
                             return;
@@ -1228,7 +1462,7 @@ fn spawn_search_worker(engine: Arc<Engine>, store: Arc<Store>, rx: Receiver<Sear
                         }
                         let mut all = fast;
                         all.extend(slow);
-                        post(engine.rank(&q, all));
+                        post(engine.rank(&q, all), true, false);
                     }
                 });
             }
@@ -1324,12 +1558,152 @@ fn spawn_icon_worker(rx: Receiver<IconReq>, tx: Sender<IconResp>, hwnd: HWND) {
         .name("glare-icons".into())
         .spawn(move || {
             util::com_init_sta();
-            while let Ok(r) = rx.recv() {
+            let mut queue: Vec<IconReq> = Vec::new();
+            loop {
+                if queue.is_empty() {
+                    let Ok(r) = rx.recv() else { break };
+                    queue.push(r);
+                }
+                while queue.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(r) => queue.push(r),
+                        Err(_) => break,
+                    }
+                }
+                let live_gen = ICON_GEN.load(Ordering::Acquire);
+                // Drop stale live requests from superseded searches so icons for the current list
+                // never wait behind old typing frames, and notify UI to clear icon_pending.
+                let mut skipped_any = false;
+                let mut keep = Vec::with_capacity(queue.len());
+                for r in queue.drain(..) {
+                    if r.gen > 0 && r.gen < live_gen {
+                        let _ = tx.send(IconResp { key: r.key, px: None, skipped: true });
+                        skipped_any = true;
+                    } else {
+                        keep.push(r);
+                    }
+                }
+                queue = keep;
+                if skipped_any {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_ICON, WPARAM(0), LPARAM(0));
+                    }
+                }
+                if queue.is_empty() {
+                    continue;
+                }
+                // Always serve live search icons (gen > 0) ahead of Hot Query Cache preloads (gen == 0).
+                let idx = queue.iter().position(|r| r.gen > 0).unwrap_or(0);
+                let r = queue.remove(idx);
                 let px = crate::catch::guarded("icons", || icons::load(&r.parsing, r.size, r.thumb)).flatten();
-                let _ = tx.send(IconResp { key: r.key, px });
+                let _ = tx.send(IconResp { key: r.key, px, skipped: false });
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_ICON, WPARAM(0), LPARAM(0));
                 }
+            }
+        })
+        .ok();
+}
+
+/// Off-UI-thread Peek / Preview Pane worker: keeps `.lnk` COM resolution, `fs::metadata`,
+/// `read_dir`, and text file reads completely off the UI message loop.
+fn spawn_peek_worker(store: Arc<Store>, rx: Receiver<PeekReq>, tx: Sender<PeekResp>, hwnd: HWND) {
+    let hv = hwnd.0 as isize;
+    std::thread::Builder::new()
+        .name("glare-peek".into())
+        .spawn(move || {
+            util::com_init_sta();
+            util::lower_thread_io_priority();
+            while let Ok(mut req) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    req = newer;
+                }
+                crate::catch::guarded("peek", || {
+                    let r = &req.result;
+                    let mut path = match &r.preview {
+                        Preview::File { path } | Preview::Folder { path } => Some(path.clone()),
+                        Preview::App { exe } => exe.clone(),
+                        _ => None,
+                    };
+                    if let Some(p) = &path {
+                        if p.to_lowercase().ends_with(".lnk") {
+                            if let Some(t) = actions::resolve_lnk(p) {
+                                path = Some(t);
+                            }
+                        }
+                    }
+                    let mut meta = String::new();
+                    let mut lines = Vec::new();
+                    let mut image_key = None;
+                    let mut icon_req = None;
+                    let big = (256.0 * req.scale).round().min(512.0) as i32;
+                    match &r.preview {
+                        Preview::App { exe } => {
+                            let (count, last) = store.launch_count(&r.key);
+                            if count >= 1.0 {
+                                meta.push_str(&format!("Opened {} times · last {}\n", count.round(), ago(last)));
+                            }
+                            meta.push_str(exe.as_deref().map(util::short_home).as_deref().unwrap_or("Microsoft Store app"));
+                        }
+                        Preview::File { .. } | Preview::Folder { .. } => {
+                            let p = path.clone().unwrap_or_default();
+                            let md = std::fs::metadata(&p);
+                            if let Ok(md) = &md {
+                                if md.is_file() {
+                                    meta.push_str(&format!("{} · ", human_size(md.len())));
+                                }
+                                if let Ok(t) = md.modified() {
+                                    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                                    meta.push_str(&format!("modified {}\n", ago(secs)));
+                                }
+                            }
+                            meta.push_str(&util::short_home(&p));
+                            if md.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+                                if let Ok(rd) = std::fs::read_dir(&p) {
+                                    let mut names: Vec<String> = rd.flatten().take(200).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+                                    names.sort_by_key(|n| n.to_lowercase());
+                                    lines = names.into_iter().take(18).collect();
+                                }
+                            } else if is_text_file(&p) {
+                                if let Ok(mut f) = std::fs::File::open(&p) {
+                                    use std::io::Read;
+                                    let mut buf = vec![0u8; 16 * 1024];
+                                    let n = f.read(&mut buf).unwrap_or(0);
+                                    let s = String::from_utf8_lossy(&buf[..n]);
+                                    lines = s.lines().take(40).map(|l| l.replace('\t', "    ").chars().take(120).collect()).collect();
+                                }
+                            } else if !p.is_empty() {
+                                let key = format!("thumb|{p}");
+                                icon_req = Some((key.clone(), p.clone(), big, true));
+                                image_key = Some(key);
+                            }
+                        }
+                        _ => {
+                            meta = r.subtitle.clone();
+                        }
+                    }
+                    if image_key.is_none() {
+                        if let Icon::Shell(k) = &r.icon {
+                            let key = format!("big|{k}");
+                            icon_req = Some((key.clone(), k.clone(), big, false));
+                            image_key = Some(key);
+                        }
+                    }
+                    if let Some(p) = &r.prewarm {
+                        if r.category == Category::Applications || r.category == Category::TopHit {
+                            prewarm::request(p);
+                        }
+                    }
+                    let _ = tx.send(PeekResp {
+                        gen: req.gen,
+                        for_pane: req.for_pane,
+                        peek: Peek { key: r.key.clone(), meta, lines, image_key },
+                        icon_req,
+                    });
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_PEEK, WPARAM(0), LPARAM(0));
+                    }
+                });
             }
         })
         .ok();
@@ -1657,6 +2031,104 @@ impl App {
         format!("{} is used by {who}. Glare takes it over automatically as soon as it's free.{meanwhile}", self.cfg.hotkey)
     }
 
+    /// The window currently shown on screen: the glass window normally, or the plain-GDI
+    /// Emergency Fallback window (ADR 0008) when GPU + WARP graphics are unavailable.
+    fn active_hwnd(&self) -> HWND {
+        if self.gfx.is_none() {
+            self.fallback_hwnd.unwrap_or(self.hwnd)
+        } else {
+            self.hwnd
+        }
+    }
+
+    fn enter_fallback(&mut self) {
+        if self.fallback_hwnd.is_none() {
+            if let Some(fh) = fallback::create_fallback_window(Some(wndproc)) {
+                self.fallback_hwnd = Some(fh);
+                log("entered plain-GDI Emergency Fallback mode (ADR 0008)");
+            }
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.region_h = -1;
+    }
+
+    fn exit_fallback(&mut self) {
+        if let Some(fh) = self.fallback_hwnd.take() {
+            unsafe {
+                let _ = ShowWindow(fh, SW_HIDE);
+                let _ = DestroyWindow(fh);
+            }
+        }
+        self.region_h = -1;
+    }
+
+    /// Re-warm the Hot Query Cache on a background EcoQoS thread.
+    pub(super) fn refresh_hot_cache(&self) {
+        spawn_hot_warm(self.engine.clone(), self.store.clone(), self.hot_cache.clone(), self.hwnd);
+    }
+
+    /// Rebuild only the Local File Index (called when `local_index` toggle or indexed paths change).
+    pub(super) fn rebuild_local_file_index(&mut self) {
+        if !crate::switches::with(|s| s.local_index) {
+            self.local_index.clear();
+            self.refresh_hot_cache();
+            return;
+        }
+        let hv = self.hwnd.0 as isize;
+        let eng = self.engine.clone();
+        let st = self.store.clone();
+        let hc = self.hot_cache.clone();
+        self.local_index.build_once(self.cfg.excluded_paths.clone(), self.cfg.index_paths.clone(), move |n| {
+            log(&format!("local file index rebuilt: {n} items"));
+            spawn_hot_warm(eng, st, hc, HWND(hv as _));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// Manual "Rebuild local index now" button in Settings → Behaviour: refreshes all local
+    /// Boot Snapshots and rebuilds the Local File Index once in the background.
+    pub(super) fn rebuild_local_index(&mut self) {
+        let hv = self.hwnd.0 as isize;
+        let ap = self.apps.clone();
+        let eng = self.engine.clone();
+        let st = self.store.clone();
+        let hc = self.hot_cache.clone();
+        self.apps.refresh_if_stale(Duration::ZERO, move || {
+            tools::set_known_exes(ap.apps().iter().filter_map(|a| a.exe.clone()).collect());
+            spawn_hot_warm(eng, st, hc, HWND(hv as _));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+            }
+        });
+        self.recent.refresh_if_stale(Duration::ZERO);
+        self.settings_prov.refresh_async();
+        self.browser.refresh_now();
+        self.programs_prov.refresh_async();
+        self.terminal_prov.refresh_async();
+        self.rebuild_local_file_index();
+    }
+
+    /// Preload icons for the top Hot Query Cache results at low priority (`gen == 0`) so frequent
+    /// picks draw with crisp icons on their very first frame.
+    fn on_hot_preload(&mut self) {
+        let items = std::mem::take(&mut *HOT_PRELOAD.lock());
+        if self.gfx.is_none() || items.is_empty() {
+            return;
+        }
+        let size = (view::m().icon * self.scale).round() as i32;
+        for r in items.into_iter().take(24) {
+            if let Some(k) = view::icon_key(&r.icon) {
+                if !self.icons.contains_key(&k) && self.icon_pending.insert(k.clone()) {
+                    let _ = self.icon_tx.send(IconReq { key: k.clone(), parsing: k, size, thumb: false, gen: 0 });
+                }
+            }
+        }
+    }
+
     fn ensure_gfx(&mut self, w: u32, h: u32) {
         if let Some(g) = &mut self.gfx {
             if g.resize(w, h, self.scale).is_err() {
@@ -1683,8 +2155,12 @@ impl App {
                     self.icons.clear();
                     self.icon_pending.clear();
                     self.gfx = Some(g);
+                    self.exit_fallback();
                 }
-                Err(e) => log(&format!("graphics init failed: {e:?}")),
+                Err(e) => {
+                    log(&format!("graphics init failed: {e:?}; falling back to plain GDI"));
+                    self.enter_fallback();
+                }
             }
         }
     }
@@ -1702,12 +2178,30 @@ impl App {
         }
     }
 
-    /// Measure the PC once (ADR 0003): GPU or software, one glass pass, RAM, threads.
+    /// Measure the PC once (ADR 0003): GPU or software, glass pass (cached per adapter/cores), RAM, threads.
     fn measure_pc(&mut self) {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct BenchCache {
+            adapter: String,
+            software: bool,
+            cores: usize,
+            ms: f32,
+        }
         let mut pc = PcInfo { ram_gb: total_ram_gb(), cores: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4), ..Default::default() };
         if let Some(g) = &self.gfx {
             pc.software = g.software;
-            pc.bench_ms = g.bench_glass(&self.glass_consts(g, view::m().list_h));
+            let adapter = g.adapter_name();
+            let cached = index::load_cache::<BenchCache>("gpu-bench")
+                .filter(|b| b.adapter == adapter && b.software == g.software && b.cores == pc.cores && b.ms.is_finite() && b.ms >= 0.0)
+                .map(|b| b.ms);
+            pc.bench_ms = match cached {
+                Some(ms) => ms,
+                None => {
+                    let ms = g.bench_glass(&self.glass_consts(g, view::m().list_h));
+                    index::save_cache("gpu-bench", &BenchCache { adapter, software: g.software, cores: pc.cores, ms });
+                    ms
+                }
+            };
         }
         self.pc = pc;
     }
@@ -1760,7 +2254,7 @@ impl App {
     /// Everything that follows from the look: sizes, fonts, colours, springs, tier.
     /// Called on every open (profile rules) and live from the settings window.
     fn apply_looks(&mut self, l: Looks) {
-        let size_changed = l.metrics() != self.look.metrics() || l.font != self.look.font;
+        let size_changed = l.metrics() != self.look.metrics() || l.font != self.look.font || l.fit_to_screen != self.look.fit_to_screen || l.top != self.look.top;
         let tier_changed = l.smoothness != self.look.smoothness;
         let layout_changed = l.layout != self.look.layout;
         self.look = l;
@@ -1768,11 +2262,15 @@ impl App {
         if layout_changed {
             self.pane = None;
         }
-        view::set_metrics(self.look.metrics());
+        if !self.visible {
+            view::set_metrics(self.look.metrics());
+        }
         self.theme = Theme::for_looks(&self.look, self.windows_dark, self.win_accent);
         if size_changed {
-            if let Some(g) = &self.gfx {
-                self.fonts = Some(Fonts::new(&g.dwrite, &self.look.font));
+            if !self.visible {
+                if let Some(g) = &self.gfx {
+                    self.fonts = Some(Fonts::new(&g.dwrite, &self.look.font));
+                }
             }
             self.lines = view::lines(&self.results);
             self.icons.clear();
@@ -1814,6 +2312,10 @@ impl App {
         if self.visible {
             if size_changed {
                 self.resize_visible();
+                if let Some(g) = &self.gfx {
+                    self.fonts = Some(Fonts::new(&g.dwrite, &self.look.font));
+                }
+                self.lines = view::lines(&self.results);
             }
             if self.look.live_backdrop {
                 self.start_live();
@@ -1833,21 +2335,85 @@ impl App {
         (if held { SCROLL_RESPONSE_HELD } else { SCROLL_RESPONSE }) / s
     }
 
-    /// The look changed size while open: keep the bar where it is (its top-left in preview,
-    /// its centre otherwise), resize the window and the graphics, grab what's behind again.
+    /// Display Auto-Fit: adapt metrics to `work` (prioritizing a wider Bar, capping Panel height
+    /// so results stay on screen, and flipping the Panel upward when near the bottom edge), apply
+    /// the fitted metrics, and return the window's `(x, y)` in physical pixels.
+    fn apply_display_fit(&mut self, work: &RECT, allow_flip: bool) -> (i32, i32) {
+        let s = self.scale.max(0.5);
+        let work_w_dip = ((work.right - work.left).max(320)) as f32 / s;
+        let work_h_dip = ((work.bottom - work.top).max(200)) as f32 / s;
+        // Provisional metrics give exact fitted Bar width & height before measuring room above/below.
+        let m0 = self.look.fit_for_display(work_w_dip, work_h_dip, work_h_dip, 0.0, false);
+        let bw_px = (m0.width * s).round() as i32;
+        let bh_px = (m0.bar_h * s).round() as i32;
+
+        let (mut bar_left, mut bar_top) = if self.preview {
+            (work.left + (16.0 * s).round() as i32, work.top + (16.0 * s).round() as i32)
+        } else if self.look.draggable {
+            if let Some(&(fx, fy)) = self.cfg.positions.get(&self.position_key(&self.monitor_name)) {
+                let cx = work.left as f32 + fx * (work.right - work.left) as f32;
+                let cy = work.top as f32 + fy * (work.bottom - work.top) as f32;
+                ((cx - bw_px as f32 * 0.5).round() as i32, (cy - bh_px as f32 * 0.5).round() as i32)
+            } else if m0.layout == 2 {
+                (work.right - bw_px - (6.0 * s).round() as i32, work.top + (4.0 * s).round() as i32)
+            } else {
+                (
+                    work.left + ((work.right - work.left) - bw_px) / 2,
+                    work.top + ((work.bottom - work.top) as f32 * self.look.top.clamp(0.0, 0.9)).round() as i32,
+                )
+            }
+        } else if m0.layout == 2 {
+            (work.right - bw_px - (6.0 * s).round() as i32, work.top + (4.0 * s).round() as i32)
+        } else {
+            (
+                work.left + ((work.right - work.left) - bw_px) / 2,
+                work.top + ((work.bottom - work.top) as f32 * self.look.top.clamp(0.0, 0.9)).round() as i32,
+            )
+        };
+        bar_left = bar_left.clamp(work.left, (work.right - bw_px).max(work.left));
+        bar_top = bar_top.clamp(work.top, (work.bottom - bh_px).max(work.top));
+
+        let avail_below_dip = (work.bottom - (bar_top + bh_px)).max(0) as f32 / s;
+        let avail_above_dip = (bar_top - work.top).max(0) as f32 / s;
+        let fitted = self.look.fit_for_display(work_w_dip, work_h_dip, avail_below_dip, avail_above_dip, allow_flip && !self.preview);
+        let prev = view::m();
+        view::set_metrics(fitted);
+        if fitted.bar_text != prev.bar_text || fitted.list_text != prev.list_text || fitted.layout != prev.layout || fitted.row_h != prev.row_h {
+            if let Some(g) = &self.gfx {
+                self.fonts = Some(Fonts::new(&g.dwrite, &self.look.font));
+            }
+            self.lines = view::lines(&self.results);
+        }
+        let br = view::bar_rect();
+        let win_x = bar_left - (br.left * s).round() as i32;
+        let win_y = bar_top - (br.top * s).round() as i32;
+        (win_x, win_y)
+    }
+
+    /// The look or DPI changed while open: re-apply Display Auto-Fit, resize window + graphics,
+    /// and re-grab the backdrop.
     fn resize_visible(&mut self) {
+        let work = if self.work_rect.right > self.work_rect.left {
+            self.work_rect
+        } else {
+            unsafe {
+                let mon = MonitorFromWindow(self.active_hwnd(), MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(mon, &mut mi);
+                mi.rcWork
+            }
+        };
+        self.work_rect = work;
+        let (x, y) = self.apply_display_fit(&work, !self.preview);
         let (wd, hd) = view::window_size_dip();
         let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
-        let (x, y) = if self.preview {
-            (self.win.left, self.win.top)
-        } else {
-            ((self.win.left + self.win.right) / 2 - w / 2, self.win.top)
-        };
         self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-        }
         self.ensure_gfx(w as u32, h as u32);
+        let ah = self.active_hwnd();
+        unsafe {
+            let _ = SetWindowPos(ah, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        }
+        self.region_h = -1;
         self.regrab_backdrop();
     }
 
@@ -1888,7 +2454,7 @@ impl App {
             match self.cfg.looks().monitor.as_str() {
                 "active" => {
                     let fg = HWND(self.prev_foreground as _);
-                    if !fg.is_invalid() && fg != self.hwnd {
+                    if !fg.is_invalid() && fg != self.hwnd && Some(fg) != self.fallback_hwnd {
                         return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
                     }
                 }
@@ -1901,34 +2467,6 @@ impl App {
         }
     }
 
-    /// Where the window goes on this work area: the top-left corner for the preview, the spot
-    /// you dragged it to on this monitor, or centred at the look's height (decision 64).
-    fn bar_position(&self, work: &RECT, w: i32, h: i32) -> (i32, i32) {
-        let s = self.scale;
-        let m = view::m();
-        if self.preview {
-            return (work.left + ((16.0 - m.margin) * s) as i32, work.top + ((16.0 - m.margin) * s) as i32);
-        }
-        let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
-        if self.look.draggable {
-            if let Some(&(fx, fy)) = self.cfg.positions.get(&self.position_key(&self.monitor_name)) {
-                let cx = work.left as f32 + fx * ww;
-                let cy = work.top as f32 + fy * wh;
-                let x = cx - (m.margin + m.width / 2.0) * s;
-                let y = cy - (m.margin + m.bar_h / 2.0) * s;
-                return self.clamp_to(work, x as i32, y as i32);
-            }
-        }
-        if m.layout == 2 {
-            // Classic: drops from the top-right corner, as from the Mac menu bar's magnifier
-            return (work.right - ((m.margin + m.width + 6.0) * s) as i32, work.top - ((m.margin - 4.0) * s) as i32);
-        }
-        let x = work.left + ((work.right - work.left) - w) / 2;
-        let y = (work.top + (wh * self.look.top.clamp(0.0, 0.9)) as i32 - (m.margin * s) as i32).max(work.top - (m.margin * s) as i32);
-        let _ = h;
-        (x, y)
-    }
-
     /// Dragged spots are kept per monitor, and separately for the Classic (top-right) layout.
     fn position_key(&self, monitor: &str) -> String {
         if self.look.layout == "classic" {
@@ -1938,12 +2476,18 @@ impl App {
         }
     }
 
-    /// Keep the bar itself (not its transparent margin) on the work area.
+    /// Keep the bar itself (not its transparent margin or flipped panel above it) on the work area.
     fn clamp_to(&self, work: &RECT, x: i32, y: i32) -> (i32, i32) {
         let s = self.scale;
-        let m = view::m();
-        let (mg, bw, bh) = ((m.margin * s) as i32, (m.width * s) as i32, (m.bar_h * s) as i32);
-        (x.clamp(work.left - mg, (work.right - mg - bw).max(work.left - mg)), y.clamp(work.top - mg, (work.bottom - mg - bh).max(work.top - mg)))
+        let br = view::bar_rect();
+        let bl = (br.left * s).round() as i32;
+        let bt = (br.top * s).round() as i32;
+        let bw = ((br.right - br.left) * s).round() as i32;
+        let bh = ((br.bottom - br.top) * s).round() as i32;
+        (
+            x.clamp(work.left - bl, (work.right - bl - bw).max(work.left - bl)),
+            y.clamp(work.top - bt, (work.bottom - bt - bh).max(work.top - bt)),
+        )
     }
 
     /// The bar's empty edges, where it can be dragged (and the grab cursor shows).
@@ -1963,7 +2507,11 @@ impl App {
         let (mut x, mut y) = (d.win.left + cursor.x - d.cursor.x, d.win.top + cursor.y - d.cursor.y);
         let (w, h) = (d.win.right - d.win.left, d.win.bottom - d.win.top);
         let s = self.scale;
-        let m = view::m();
+        let br = view::bar_rect();
+        let bcx = (br.left + br.right) * 0.5 * s;
+        let bcy = (br.top + br.bottom) * 0.5 * s;
+        let bh = (br.bottom - br.top) * s;
+        let ah = self.active_hwnd();
         unsafe {
             let mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -1971,24 +2519,24 @@ impl App {
             let work = mi.rcWork;
             if self.look.snap {
                 // snap the bar's centre to the monitor's centre lines and to the default height
-                let cx = x as f32 + (m.margin + m.width / 2.0) * s;
-                let cy = y as f32 + (m.margin + m.bar_h / 2.0) * s;
+                let cx = x as f32 + bcx;
+                let cy = y as f32 + bcy;
                 let wcx = (work.left + work.right) as f32 / 2.0;
                 let wcy = (work.top + work.bottom) as f32 / 2.0;
-                let dflt = work.top as f32 + (work.bottom - work.top) as f32 * self.look.top + (m.bar_h / 2.0) * s;
+                let dflt = work.top as f32 + (work.bottom - work.top) as f32 * self.look.top + bh * 0.5;
                 let r = 14.0 * s;
                 if (cx - wcx).abs() < r {
-                    x = (wcx - (m.margin + m.width / 2.0) * s) as i32;
+                    x = (wcx - bcx) as i32;
                 }
                 for line in [wcy, dflt] {
                     if (cy - line).abs() < r {
-                        y = (line - (m.margin + m.bar_h / 2.0) * s) as i32;
+                        y = (line - bcy) as i32;
                     }
                 }
             }
             (x, y) = self.clamp_to(&work, x, y);
             self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+            let _ = SetWindowPos(ah, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
         }
         if self.live.is_none() {
             self.regrab_backdrop();
@@ -1996,7 +2544,8 @@ impl App {
         self.render();
     }
 
-    /// Drop: remember the spot for this monitor (as a share of its work area).
+    /// Drop: remember the spot for this monitor (as a share of its work area) and re-run Display
+    /// Auto-Fit so dragging near the bottom automatically flips the Panel upward above the Bar.
     fn end_drag(&mut self) {
         if self.drag.take().is_none() {
             return;
@@ -2005,9 +2554,11 @@ impl App {
             let _ = ReleaseCapture();
         }
         let s = self.scale;
-        let m = view::m();
+        let br = view::bar_rect();
+        let bcx = ((br.left + br.right) * 0.5 * s) as i32;
+        let bcy = ((br.top + br.bottom) * 0.5 * s) as i32;
         unsafe {
-            let c = POINT { x: self.win.left + ((m.margin + m.width / 2.0) * s) as i32, y: self.win.top + ((m.margin + m.bar_h / 2.0) * s) as i32 };
+            let c = POINT { x: self.win.left + bcx, y: self.win.top + bcy };
             let mon = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
             let mut mix = MONITORINFOEXW::default();
             mix.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -2019,15 +2570,23 @@ impl App {
             let key = self.position_key(&name);
             self.cfg.positions.insert(key, (fx, fy));
             self.cfg.save();
-            if name != self.monitor_name {
-                // moved to another monitor: capture that one
+            self.work_rect = work;
+            let mon_changed = name != self.monitor_name;
+            if mon_changed {
                 self.monitor_name = name;
                 self.mon = mon;
                 self.mon_origin = (mix.monitorInfo.rcMonitor.left, mix.monitorInfo.rcMonitor.top);
+                let (mut dx, mut dy) = (96u32, 96u32);
+                let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+                self.scale = dx as f32 / 96.0;
                 self.live = None;
-                self.regrab_backdrop();
+            }
+            self.resize_visible();
+            self.retarget(true);
+            if mon_changed {
                 self.start_live();
             }
+            self.render();
         }
     }
 
@@ -2037,17 +2596,13 @@ impl App {
         self.cfg.positions.remove(&key);
         self.cfg.save();
         unsafe {
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mon = MonitorFromWindow(self.active_hwnd(), MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(mon, &mut mi);
-            let (w, h) = (self.win.right - self.win.left, self.win.bottom - self.win.top);
-            let (x, y) = self.bar_position(&mi.rcWork, w, h);
-            self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+            self.work_rect = mi.rcWork;
         }
-        if self.live.is_none() {
-            self.regrab_backdrop();
-        }
+        self.resize_visible();
+        self.retarget(true);
         self.render();
     }
 
@@ -2058,9 +2613,10 @@ impl App {
         let reopening = self.closing.take().is_some();
         let _stage = guard::enter(Stage::Show);
         self.browser.refresh_if_stale();
+        self.recent.refresh_if_stale(Duration::from_secs(120));
         unsafe {
             let fg = GetForegroundWindow();
-            if fg != self.hwnd {
+            if fg != self.hwnd && Some(fg) != self.fallback_hwnd {
                 self.prev_foreground = fg.0 as isize;
             }
             if !reopening {
@@ -2073,6 +2629,7 @@ impl App {
                 mix.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
                 let _ = GetMonitorInfoW(mon, &mut mix as *mut MONITORINFOEXW as *mut MONITORINFO);
                 let mi = mix.monitorInfo;
+                self.work_rect = mi.rcWork;
                 self.monitor_name = util::from_wide_buf(&mix.szDevice);
                 let look = if self.preview {
                     self.cfg.looks().clone()
@@ -2086,12 +2643,17 @@ impl App {
                 let (mut dx, mut dy) = (96u32, 96u32);
                 let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
                 self.scale = dx as f32 / 96.0;
+                let (x, y) = self.apply_display_fit(&mi.rcWork, true);
                 let (wd, hd) = view::window_size_dip();
                 let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
-                let (x, y) = self.bar_position(&mi.rcWork, w, h);
                 self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
-                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-                self.ensure_gfx(w as u32, h as u32);
+                if self.device_losses <= 6 {
+                    self.ensure_gfx(w as u32, h as u32);
+                } else {
+                    self.enter_fallback();
+                }
+                let ah = self.active_hwnd();
+                let _ = SetWindowPos(ah, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
 
                 // what's behind us, before we appear (into the reused buffer)
                 self.regrab_backdrop();
@@ -2116,6 +2678,7 @@ impl App {
                 self.menu = None;
                 self.status.clear();
                 self.pending_confirm = None;
+                self.cancel_pending_enter();
                 if self.stream.as_ref().map(|s| !s.running).unwrap_or(false) {
                     self.stream = None;
                     self.chat.clear();
@@ -2141,7 +2704,7 @@ impl App {
             self.visible = true;
             self.opened_at = Instant::now();
             self.caret_on = true;
-            if self.anim_on(&self.anim.pop_in) {
+            if self.anim_on(&self.anim.pop_in) && self.gfx.is_some() {
                 self.open_s.set(if reopening { self.last_visual.1.max(0.9) } else { 0.94 });
                 self.open_s.to(1.0);
             } else {
@@ -2149,16 +2712,18 @@ impl App {
             }
             let (cx, cy) = self.bar_center_px();
             if let Some(g) = &self.gfx {
-                let o = if self.anim_on(&self.anim.pop_in) { 0.0 } else { 1.0 };
+                // Never start at 0.0 opacity: even if the first animation tick is delayed, the bar is visible immediately.
+                let o = if self.anim_on(&self.anim.pop_in) { 0.15 } else { 1.0 };
                 g.set_visual(o, self.open_s.v, cx, cy);
                 self.last_visual = (o, self.open_s.v);
             }
             self.render();
+            let ah = self.active_hwnd();
             if self.preview {
                 // the settings window keeps the keyboard; click the preview to type in it
-                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                let _ = ShowWindow(ah, SW_SHOWNA);
             } else {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = ShowWindow(ah, SW_SHOW);
                 self.take_focus();
             }
             KillTimer(Some(self.hwnd), T_TRIM).ok();
@@ -2181,20 +2746,22 @@ impl App {
     /// then borrow the foreground thread's input once, and if that fails too, watch with
     /// `T_FOCUS` so an unfocused bar closes as soon as the user moves on.
     unsafe fn take_focus(&mut self) {
-        let _ = SetForegroundWindow(self.hwnd);
+        let ah = self.active_hwnd();
+        let _ = BringWindowToTop(ah);
+        let _ = SetForegroundWindow(ah);
         let fg = GetForegroundWindow();
-        if fg != self.hwnd && !fg.is_invalid() {
+        if fg != ah && !fg.is_invalid() {
             let theirs = GetWindowThreadProcessId(fg, None);
             let ours = GetCurrentThreadId();
             if theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool() {
-                let _ = BringWindowToTop(self.hwnd);
-                let _ = SetForegroundWindow(self.hwnd);
+                let _ = BringWindowToTop(ah);
+                let _ = SetForegroundWindow(ah);
                 let _ = AttachThreadInput(ours, theirs, false);
             }
         }
-        let _ = SetFocus(Some(self.hwnd));
+        let _ = SetFocus(Some(ah));
         let fg = GetForegroundWindow();
-        if fg == self.hwnd {
+        if fg == ah {
             self.unfocused = None;
         } else {
             if !SHOWTEST.load(Ordering::Relaxed) {
@@ -2209,10 +2776,11 @@ impl App {
     /// switches to yet another window, or after 8 s unless the mouse is on it.
     fn check_focus(&mut self) {
         let fg = unsafe { GetForegroundWindow() };
+        let ah = self.active_hwnd();
         let done = match self.unfocused {
             _ if !self.visible || self.closing.is_some() => true,
             None => true,
-            Some(_) if fg == self.hwnd => true,
+            Some(_) if fg == ah => true,
             Some((at_open, since)) => {
                 if fg.0 as isize != at_open || (since.elapsed() > Duration::from_secs(8) && !self.mouse_in_bar) {
                     self.hide();
@@ -2255,11 +2823,12 @@ impl App {
         if !self.visible || self.closing.is_some() || self.preview {
             return;
         }
+        self.cancel_pending_enter();
         self.live = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_CARET);
         }
-        if !self.anim_on(&self.anim.close) {
+        if !self.anim_on(&self.anim.close) || self.gfx.is_none() {
             self.finish_hide();
             return;
         }
@@ -2270,8 +2839,12 @@ impl App {
     fn finish_hide(&mut self) {
         self.closing = None;
         self.visible = false;
+        self.cancel_pending_enter();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            if let Some(fh) = self.fallback_hwnd {
+                let _ = ShowWindow(fh, SW_HIDE);
+            }
             let _ = KillTimer(Some(self.hwnd), T_LIVE);
             SetTimer(Some(self.hwnd), T_TRIM, 1500, None);
         }
@@ -2345,12 +2918,15 @@ impl App {
             let e = ease_out(t);
             (1.0 - e, self.open_s.v * (1.0 - 0.035 * e))
         } else {
-            let t = self.opened_at.elapsed().as_secs_f32() / self.anim.duration(&self.anim.pop_in, 0.16);
-            if t < 1.0 {
+            let elapsed = self.opened_at.elapsed();
+            let t = elapsed.as_secs_f32() / self.anim.duration(&self.anim.pop_in, 0.16);
+            if t < 1.0 && elapsed <= Duration::from_millis(250) {
                 moving = true;
             }
             moving |= self.open_s.step(dt);
-            (ease_out(t), self.open_s.v)
+            // Guarantee full opacity after 250 ms even if frames were delayed
+            let o = if elapsed > Duration::from_millis(250) { 1.0 } else { (0.15 + 0.85 * ease_out(t)).min(1.0) };
+            (o, self.open_s.v)
         };
         // what the glass shows inside (not the compositor transform above): only a change here
         // needs a redraw (0.10: the pop-in used to redraw everything every frame)
@@ -2387,6 +2963,14 @@ impl App {
         moving |= self.panel.step(dt);
         moving |= self.sel_y.step(dt);
         moving |= self.sel_h.step(dt);
+        // Hard clamp: spring overshoot can never push the selection highlight onto a Section Header.
+        if let Some((_, _, smin, smax)) = view::row_section_bounds(&self.lines, &self.results, self.selected) {
+            let hi = (smax - self.sel_h.v.max(1.0)).max(smin);
+            if self.sel_y.v < smin || self.sel_y.v > hi {
+                self.sel_y.v = self.sel_y.v.clamp(smin, hi);
+                self.sel_y.vel = 0.0;
+            }
+        }
         moving |= self.scroll.step(dt);
         moving |= self.chips.step(dt);
         moving |= self.echo_t.step(dt);
@@ -2436,7 +3020,25 @@ impl App {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.gen += 1;
-        let _ = self.req_tx.send(SearchReq { gen: self.gen, raw: self.editor.text(), filter: self.filter, cancel: self.cancel.clone() });
+        self.results_final = false;
+        let raw = self.editor.text();
+        // Hot Query Cache: serve preloaded local fast-pass results straight from RAM (< 1 ms)
+        if let Some(entry) = self.hot_cache.get(&raw, self.filter) {
+            let has_slow = entry.has_slow;
+            let gen = self.gen;
+            self.apply_search_response(SearchResp {
+                gen,
+                results: entry.results,
+                ghost: entry.ghost,
+                inline: entry.inline,
+                norm: entry.norm,
+                final_pass: !has_slow,
+            });
+            if !has_slow {
+                return;
+            }
+        }
+        let _ = self.req_tx.send(SearchReq { gen: self.gen, raw, filter: self.filter, cancel: self.cancel.clone(), urgent: false });
     }
 
     fn on_results(&mut self) {
@@ -2446,13 +3048,20 @@ impl App {
                 latest = Some(r);
             }
         }
-        let Some(mut r) = latest else { return };
+        let Some(r) = latest else { return };
+        self.apply_search_response(r);
+    }
+
+    fn apply_search_response(&mut self, mut r: SearchResp) {
         if self.closing.is_some() {
             return;
         }
         if self.preview && self.editor.is_empty() && self.filter == Filter::None {
             r.results = App::preview_samples();
+            r.final_pass = true;
         }
+        self.results_gen = r.gen;
+        self.results_final = r.final_pass;
         if let Some(m) = &mut self.menu {
             m.saved = r.results; // keep the menu on screen; Esc goes back to fresh results
             return;
@@ -2480,14 +3089,32 @@ impl App {
         self.row_born.retain(|k, _| keys.contains(k.as_str()));
 
         // keep the selection on the same item while you navigate, else the top
-        self.selected = if self.navigated { prev_key.and_then(|k| self.results.iter().position(|x| x.key == k)).unwrap_or(0) } else { 0 };
+        self.selected = if self.results.is_empty() {
+            0
+        } else if self.navigated {
+            prev_key.and_then(|k| self.results.iter().position(|x| x.key == k)).unwrap_or(0)
+        } else {
+            0
+        };
         if self.selected == 0 {
             self.scroll.to(0.0);
         }
         if self.navigated {
             self.update_echo();
         }
-        self.retarget(was_empty);
+        self.retarget(was_empty || !self.navigated);
+
+        // Committed Enter (Smart Wait): as soon as up-to-date results arrive with a real match
+        // (or the final pass finishes), execute immediately without extra delay.
+        if let Some(pe) = self.pending_enter.as_ref() {
+            if pe.gen == self.gen && (self.results_final || has_strong_match(&self.results)) {
+                let (ctrl, shift) = (pe.ctrl, pe.shift);
+                self.cancel_pending_enter();
+                self.execute_now(ctrl, shift);
+                return;
+            }
+        }
+
         self.request_icons();
         // apps known only by an AUMID: find their exe now, so Enter can switch at once
         for r in self.results.iter().take(4) {
@@ -2529,31 +3156,49 @@ impl App {
             self.schedule_pane();
         }
         self.panel.to(target);
+        if self.results.is_empty() {
+            self.selected = 0;
+            self.sel_y.set(0.0);
+            self.sel_h.set(0.0);
+            self.scroll.to(0.0);
+            self.start_anim();
+            return;
+        }
+        self.selected = self.selected.min(self.results.len() - 1);
         // Scroll first: when the List has to move, the highlight is locked to its row and moves
         // with the text as one piece (both are drawn at `y - scroll`). It glides on its own only
-        // between rows that are already visible. Two separate springs here made it fall behind
-        // while ↓ was held (decision 68).
+        // between rows that are already visible within the same section (never crossing a Section Header).
         let before = self.scroll.target;
         self.ensure_visible();
         let scrolling = (self.scroll.target - before).abs() > 0.5 || !self.scroll.settled();
-        if let Some((y, h)) = view::row_y(&self.lines, &self.results, self.selected) {
-            if jump || self.sel_h.v < 1.0 || scrolling {
+        if let Some((y, h, smin, smax)) = view::row_section_bounds(&self.lines, &self.results, self.selected) {
+            let crossing_header = self.sel_y.v < smin - 0.5 || self.sel_y.v + self.sel_h.v > smax + 0.5;
+            if jump || self.sel_h.v < 1.0 || scrolling || crossing_header || !self.anim_on(&self.anim.selection) {
                 self.sel_y.set(y);
                 self.sel_h.set(h);
             } else {
                 self.sel_y.to(y);
                 self.sel_h.to(h);
             }
+        } else {
+            self.sel_y.set(0.0);
+            self.sel_h.set(0.0);
         }
         self.start_anim();
     }
 
     fn request_icons(&mut self) {
+        if self.gfx.is_none() {
+            return;
+        }
+        self.icon_gen += 1;
+        let gen = self.icon_gen;
+        ICON_GEN.store(gen, Ordering::Release);
         let size = (view::m().icon * self.scale).round() as i32;
         for r in &self.results {
             if let Some(k) = view::icon_key(&r.icon) {
                 if !self.icons.contains_key(&k) && self.icon_pending.insert(k.clone()) {
-                    let _ = self.icon_tx.send(IconReq { key: k.clone(), parsing: k, size, thumb: false });
+                    let _ = self.icon_tx.send(IconReq { key: k.clone(), parsing: k, size, thumb: false, gen });
                 }
             }
         }
@@ -2563,6 +3208,9 @@ impl App {
         let mut changed = false;
         while let Ok(r) = self.icon_rx.try_recv() {
             self.icon_pending.remove(&r.key);
+            if r.skipped {
+                continue;
+            }
             let bmp = match (&self.gfx, r.px) {
                 (Some(g), Some(px)) => view::make_bitmap(&g.d2d, px.width, px.height, &px.data),
                 _ => None,
@@ -2630,29 +3278,28 @@ impl App {
             return;
         }
         let Some(r) = self.results.get(self.selected).cloned() else { return };
-        let mut path = match &r.preview {
-            Preview::File { path } | Preview::Folder { path } => Some(path.clone()),
-            Preview::App { exe } => exe.clone(),
-            _ => None,
-        };
-        if let Some(p) = &path {
-            if p.to_lowercase().ends_with(".lnk") {
-                if let Some(t) = actions::resolve_lnk(p) {
-                    path = Some(t);
+        if let Some(ql) = &self.quicklook {
+            let mut path = match &r.preview {
+                Preview::File { path } | Preview::Folder { path } => Some(path.clone()),
+                Preview::App { exe } => exe.clone(),
+                _ => None,
+            };
+            if let Some(p) = &path {
+                if p.to_lowercase().ends_with(".lnk") {
+                    if let Some(t) = actions::resolve_lnk(p) {
+                        path = Some(t);
+                    }
+                }
+            }
+            if let Some(p) = &path {
+                if std::path::Path::new(p).exists() {
+                    let _ = std::process::Command::new(ql).arg(p).spawn();
+                    return;
                 }
             }
         }
-        if let (Some(ql), Some(p)) = (&self.quicklook, &path) {
-            if std::path::Path::new(p).exists() {
-                let _ = std::process::Command::new(ql).arg(p).spawn();
-                return;
-            }
-        }
-        self.peek = Some(self.build_peek(&r, path));
-        self.content.set(0.0);
-        self.content.to(1.0);
-        self.retarget(false);
-        self.render();
+        self.peek_gen += 1;
+        let _ = self.peek_tx.send(PeekReq { gen: self.peek_gen, for_pane: false, result: r, scale: self.scale });
     }
 
     fn schedule_pane(&mut self) {
@@ -2665,8 +3312,7 @@ impl App {
         }
     }
 
-    /// Fill the preview pane for the selected result (decision 105). Thumbnails come from the icon
-    /// worker; at most ~24 big pictures are kept while open, all dropped on close (`trim`).
+    /// Fill the preview pane for the selected result off the UI thread (decision 105).
     fn update_pane(&mut self) {
         if view::m().layout != 1 || !self.visible {
             self.pane = None;
@@ -2676,96 +3322,46 @@ impl App {
             self.pane = None;
             return;
         };
-        let mut path = match &r.preview {
-            Preview::File { path } | Preview::Folder { path } => Some(path.clone()),
-            Preview::App { exe } => exe.clone(),
-            _ => None,
-        };
-        if let Some(p) = &path {
-            if p.to_lowercase().ends_with(".lnk") {
-                if let Some(t) = actions::resolve_lnk(p) {
-                    path = Some(t);
-                }
-            }
-        }
-        let pk = self.build_peek(&r, path);
-        let keep = pk.image_key.clone();
-        let big = self.icons.keys().filter(|k| k.starts_with("thumb|") || k.starts_with("big|")).count();
-        if big > 24 {
-            self.icons.retain(|k, _| !(k.starts_with("thumb|") || k.starts_with("big|")) || Some(k) == keep.as_ref());
-        }
-        self.pane = Some(pk);
-        self.render();
+        self.peek_gen += 1;
+        let _ = self.peek_tx.send(PeekReq { gen: self.peek_gen, for_pane: true, result: r, scale: self.scale });
     }
 
-    fn build_peek(&mut self, r: &SearchResult, path: Option<String>) -> Peek {
-        let mut meta = String::new();
-        let mut lines = Vec::new();
-        let mut image_key = None;
-        let big = (256.0 * self.scale).round().min(512.0) as i32;
-        match &r.preview {
-            Preview::App { exe } => {
-                let (count, last) = self.store.launch_count(&r.key);
-                if count >= 1.0 {
-                    meta.push_str(&format!("Opened {} times · last {}\n", count.round(), ago(last)));
-                }
-                meta.push_str(exe.as_deref().map(util::short_home).as_deref().unwrap_or("Microsoft Store app"));
-            }
-            Preview::File { .. } | Preview::Folder { .. } => {
-                let p = path.clone().unwrap_or_default();
-                let md = std::fs::metadata(&p);
-                if let Ok(md) = &md {
-                    if md.is_file() {
-                        meta.push_str(&format!("{} · ", human_size(md.len())));
-                    }
-                    if let Ok(t) = md.modified() {
-                        let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                        meta.push_str(&format!("modified {}\n", ago(secs)));
-                    }
-                }
-                meta.push_str(&util::short_home(&p));
-                if md.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
-                    if let Ok(rd) = std::fs::read_dir(&p) {
-                        let mut names: Vec<String> = rd.flatten().take(200).map(|e| e.file_name().to_string_lossy().to_string()).collect();
-                        names.sort_by_key(|n| n.to_lowercase());
-                        lines = names.into_iter().take(18).collect();
-                    }
-                } else if is_text_file(&p) {
-                    if let Ok(mut f) = std::fs::File::open(&p) {
-                        use std::io::Read;
-                        let mut buf = vec![0u8; 16 * 1024];
-                        let n = f.read(&mut buf).unwrap_or(0);
-                        let s = String::from_utf8_lossy(&buf[..n]);
-                        lines = s.lines().take(40).map(|l| l.replace('\t', "    ").chars().take(120).collect()).collect();
-                    }
-                } else {
-                    // real thumbnail (photos, videos, PDFs, documents)
-                    let key = format!("thumb|{p}");
-                    if !self.icons.contains_key(&key) && self.icon_pending.insert(key.clone()) {
-                        let _ = self.icon_tx.send(IconReq { key: key.clone(), parsing: p.clone(), size: big, thumb: true });
-                    }
-                    image_key = Some(key);
-                }
-            }
-            _ => {
-                meta = r.subtitle.clone();
+    fn on_peek(&mut self) {
+        let mut latest = None;
+        while let Ok(resp) = self.peek_rx.try_recv() {
+            if resp.gen == self.peek_gen {
+                latest = Some(resp);
             }
         }
-        if image_key.is_none() {
-            if let Icon::Shell(k) = &r.icon {
-                let key = format!("big|{k}");
-                if !self.icons.contains_key(&key) && self.icon_pending.insert(key.clone()) {
-                    let _ = self.icon_tx.send(IconReq { key: key.clone(), parsing: k.clone(), size: big, thumb: false });
-                }
-                image_key = Some(key);
+        let Some(resp) = latest else { return };
+        if !self.visible || self.closing.is_some() {
+            return;
+        }
+        let sel_key = self.results.get(self.selected).map(|r| r.key.as_str());
+        if sel_key != Some(resp.peek.key.as_str()) {
+            return;
+        }
+        if let Some((key, parsing, size, thumb)) = resp.icon_req {
+            if self.gfx.is_some() && !self.icons.contains_key(&key) && self.icon_pending.insert(key.clone()) {
+                let gen = self.icon_gen.max(1);
+                let _ = self.icon_tx.send(IconReq { key, parsing, size, thumb, gen });
             }
         }
-        if let Some(p) = &r.prewarm {
-            if r.category == Category::Applications || r.category == Category::TopHit {
-                prewarm::request(p);
+        if resp.for_pane {
+            let keep = resp.peek.image_key.clone();
+            let big = self.icons.keys().filter(|k| k.starts_with("thumb|") || k.starts_with("big|")).count();
+            if big > 24 {
+                self.icons.retain(|k, _| !(k.starts_with("thumb|") || k.starts_with("big|")) || Some(k) == keep.as_ref());
             }
+            self.pane = Some(resp.peek);
+            self.render();
+        } else {
+            self.peek = Some(resp.peek);
+            self.content.set(0.0);
+            self.content.to(1.0);
+            self.retarget(false);
+            self.render();
         }
-        Peek { key: r.key.clone(), meta, lines, image_key }
     }
 
     // ---------------- rendering ----------------
@@ -2815,18 +3411,48 @@ impl App {
         if !self.visible {
             return;
         }
+        // panel height snapped to whole pixels: the glass cache hits more often
+        let panel_h = ((self.panel.v.max(0.0) * self.scale).round() / self.scale).min(view::m().list_h + 4.0);
+        if self.gfx.is_none() {
+            if let Some(fh) = self.fallback_hwnd {
+                let status = self.footer_text().to_string();
+                let placeholder = if self.stream.as_ref().map(|s| s.chat).unwrap_or(false) { "Ask a follow-up…" } else { "Search or Ask" };
+                let ac = self.theme.accent;
+                let accent_rgb = ((ac.r * 255.0).clamp(0.0, 255.0) as u8, (ac.g * 255.0).clamp(0.0, 255.0) as u8, (ac.b * 255.0).clamp(0.0, 255.0) as u8);
+                let st = fallback::FallbackState {
+                    dark: self.theme.dark,
+                    accent_rgb,
+                    scale: self.scale,
+                    editor: &self.editor,
+                    placeholder,
+                    results: &self.results,
+                    lines: &self.lines,
+                    selected: self.selected,
+                    scroll: self.scroll.v,
+                    panel_h,
+                    status: &status,
+                    caret_on: self.caret_on && self.echo.is_none(),
+                };
+                self.hit = fallback::paint(fh, &st);
+                self.needs_render = false;
+                self.update_region(panel_h);
+            }
+            return;
+        }
         let Some(g) = &self.gfx else { return };
         let Some(fonts) = &self.fonts else { return };
         let _stage = guard::enter(if self.tier != Tier::Lite { Stage::DrawFull } else { Stage::DrawLite });
-        // panel height snapped to whole pixels: the glass cache hits more often
-        let panel_h = ((self.panel.v.max(0.0) * self.scale).round() / self.scale).min(view::m().list_h + 4.0);
         let k = self.glass_consts(g, panel_h);
         g.draw_glass(&k);
 
         // keep the caret visible in a long query
         let area = view::text_area();
         let aw = area.right - area.left - 24.0;
-        let cx = view::caret_x_for(&g.dwrite, fonts, &self.editor.text(), self.editor.utf16_index(self.editor.caret));
+        let cx = if self.editor.is_empty() {
+            0.0
+        } else {
+            view::caret_x_for(&g.dwrite, fonts, &self.editor.text(), self.editor.utf16_index(self.editor.caret))
+        };
         if cx - self.text_scroll > aw {
             self.text_scroll = cx - aw;
         } else if cx < self.text_scroll {
@@ -2885,7 +3511,7 @@ impl App {
         };
         unsafe {
             g.d2d.BeginDraw();
-            let p = Painter::new(&g.d2d, &g.dwrite, fonts, self.theme, self.scale);
+            let p = Painter::new(&g.d2d, &g.d2d_brush, &g.dwrite, fonts, self.theme, self.scale);
             self.hit = view::draw(&p, &frame);
             if let Err(e) = g.d2d.EndDraw(None, None) {
                 self.on_gpu_error(&format!("Direct2D: {e:?}"));
@@ -2902,7 +3528,12 @@ impl App {
                 self.ensure_ticking();
             }
             Err(e) => {
-                if g.device_lost() || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET {
+                if g.device_lost()
+                    || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
+                    || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET
+                    || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG
+                    || e.code() == D2DERR_RECREATE_TARGET
+                {
                     self.on_gpu_error(&format!("present: {e:?}"));
                     return;
                 }
@@ -2912,7 +3543,8 @@ impl App {
     }
 
     /// The GPU was reset or removed (driver update or crash, GPU switched, remote desktop).
-    /// Rebuild everything; if it keeps happening, step the graphics down.
+    /// Rebuild everything; if it keeps happening, step down and ultimately drop into plain-GDI
+    /// Emergency Fallback so Glare stays visible and usable.
     fn on_gpu_error(&mut self, what: &str) {
         self.device_losses += 1;
         log(&format!("graphics device lost ({what}), #{} in this run", self.device_losses));
@@ -2922,10 +3554,24 @@ impl App {
             self.level = guard::level();
             self.tier = Tier::Lite;
         }
-        if self.device_losses <= 6 && self.visible {
-            // reopen at once: new device, new snapshot of what's behind
-            self.finish_hide();
-            self.show();
+        if self.visible {
+            if self.device_losses <= 6 {
+                // reopen at once: new device, new snapshot of what's behind
+                self.finish_hide();
+                self.show();
+            } else {
+                // GPU stack keeps failing: switch to plain-GDI Emergency Fallback instead of disappearing
+                self.enter_fallback();
+                if let Some(fh) = self.fallback_hwnd {
+                    let RECT { left: x, top: y, right, bottom } = self.win;
+                    unsafe {
+                        let _ = SetWindowPos(fh, Some(HWND_TOPMOST), x, y, right - x, bottom - y, SWP_NOACTIVATE);
+                        let _ = ShowWindow(fh, SW_SHOW);
+                        self.take_focus();
+                    }
+                    self.render();
+                }
+            }
         }
     }
 
@@ -2940,9 +3586,12 @@ impl App {
         }
         self.gfx = None;
         self.init_graphics();
+        if self.gfx.is_none() {
+            self.enter_fallback();
+        }
     }
 
-    /// Clicks outside the glass go to the windows underneath.
+    /// Clicks outside the glass (or outside the Bar/Panel in Emergency Fallback) go to the windows underneath.
     fn update_region(&mut self, panel_h: f32) {
         let h = panel_h.round() as i32;
         if h == self.region_h {
@@ -2950,31 +3599,34 @@ impl App {
         }
         self.region_h = h;
         let s = self.scale;
-        let pad = 18.0;
+        let fallback = self.gfx.is_none();
+        let pad = if fallback { 2.0 } else { 18.0 };
         let b = view::bar_rect();
+        let ah = self.active_hwnd();
         unsafe {
             let rgn = CreateRoundRectRgn(
                 ((b.left - pad) * s) as i32,
                 ((b.top - pad) * s) as i32,
                 ((b.right + pad) * s) as i32,
                 ((b.bottom + pad) * s) as i32,
-                ((2.0 * view::m().bar_radius + pad) * s) as i32,
-                ((2.0 * view::m().bar_radius + pad) * s) as i32,
+                ((2.0 * if fallback { view::m().bar_radius.min(18.0) } else { view::m().bar_radius } + pad) * s) as i32,
+                ((2.0 * if fallback { view::m().bar_radius.min(18.0) } else { view::m().bar_radius } + pad) * s) as i32,
             );
             if h > 4 {
                 let p = view::panel_rect(panel_h);
+                let extra = if fallback { 0.0 } else { 8.0 };
                 let r2 = CreateRoundRectRgn(
                     ((p.left - pad) * s) as i32,
                     ((p.top - pad / 2.0) * s) as i32,
                     ((p.right + pad) * s) as i32,
-                    ((p.bottom + pad + 8.0) * s) as i32,
-                    ((2.0 * view::m().panel_radius + 12.0) * s) as i32,
-                    ((2.0 * view::m().panel_radius + 12.0) * s) as i32,
+                    ((p.bottom + pad + extra) * s) as i32,
+                    ((2.0 * if fallback { view::m().panel_radius.min(16.0) } else { view::m().panel_radius } + if fallback { 2.0 } else { 12.0 }) * s) as i32,
+                    ((2.0 * if fallback { view::m().panel_radius.min(16.0) } else { view::m().panel_radius } + if fallback { 2.0 } else { 12.0 }) * s) as i32,
                 );
                 CombineRgn(Some(rgn), Some(rgn), Some(r2), RGN_OR);
                 let _ = DeleteObject(r2.into());
             }
-            SetWindowRgn(self.hwnd, Some(rgn), true); // the system owns rgn now
+            SetWindowRgn(ah, Some(rgn), true); // the system owns rgn now
         }
     }
 
@@ -2997,7 +3649,11 @@ impl App {
         let (ox, oy) = live.origin;
         let behind = RECT { left: self.win.left - ox, top: self.win.top - oy, right: self.win.right - ox, bottom: self.win.bottom - oy };
         let Some(tex) = live.latest(&behind) else { return false };
-        g.copy_backdrop_from(&tex, behind.left.max(0) as u32, behind.top.max(0) as u32);
+        let src_left = behind.left.max(0) as u32;
+        let src_top = behind.top.max(0) as u32;
+        let dst_x = (-behind.left).max(0) as u32;
+        let dst_y = (-behind.top).max(0) as u32;
+        g.copy_backdrop_from(&tex, src_left, src_top, dst_x, dst_y);
         g.blur_backdrop(self.blur_spread());
         true
     }
@@ -3005,6 +3661,7 @@ impl App {
     // ---------------- input ----------------
 
     fn edited(&mut self) {
+        self.cancel_pending_enter();
         self.pending_confirm = None;
         self.status.clear();
         self.caret_on = true;
@@ -3016,10 +3673,18 @@ impl App {
         self.peek = None;
         self.menu = None;
         self.search();
+        if let Some((y, h)) = view::row_y(&self.lines, &self.results, 0) {
+            self.sel_y.set(y);
+            self.sel_h.set(h);
+        } else {
+            self.sel_y.set(0.0);
+            self.sel_h.set(0.0);
+        }
         self.render();
     }
 
     fn move_sel(&mut self, delta: i32) {
+        self.cancel_pending_enter();
         if self.results.is_empty() {
             return;
         }
@@ -3110,6 +3775,34 @@ impl App {
         }
     }
 
+    fn cancel_pending_enter(&mut self) {
+        if self.pending_enter.take().is_some() {
+            URGENT_ENTER.store(false, Ordering::Release);
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_ENTER);
+            }
+        }
+    }
+
+    fn on_enter_timeout(&mut self) {
+        let Some(pe) = self.pending_enter.take() else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_ENTER);
+            }
+            return;
+        };
+        URGENT_ENTER.store(false, Ordering::Release);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_ENTER);
+        }
+        if !self.visible || self.closing.is_some() {
+            return;
+        }
+        if self.results_gen == pe.gen && !self.results.is_empty() {
+            self.execute_now(pe.ctrl, pe.shift);
+        }
+    }
+
     fn execute(&mut self, ctrl: bool, shift: bool) {
         if self.preview {
             return; // the settings preview only shows things
@@ -3122,6 +3815,44 @@ impl App {
             }
             return;
         }
+        // Ctrl+K menu items are already local & current
+        if self.menu.is_some() {
+            self.execute_now(ctrl, shift);
+            return;
+        }
+        if self.editor.is_empty() && self.filter == Filter::None && self.results.is_empty() {
+            return;
+        }
+        let current = self.results_gen == self.gen;
+        let ready = if self.navigated && current {
+            true
+        } else if current {
+            has_strong_match(&self.results) || (self.results_final && self.apps.is_ready())
+        } else {
+            false
+        };
+        if ready {
+            self.cancel_pending_enter();
+            self.execute_now(ctrl, shift);
+            return;
+        }
+        // Committed Enter (Smart Wait): wait silently (no extra status UI) for results matching
+        // the exact query generation (and skip slow-provider debounce if needed).
+        let already_waiting = self.pending_enter.is_some();
+        self.pending_enter = Some(PendingEnter { gen: self.gen, ctrl, shift });
+        URGENT_ENTER.store(true, Ordering::Release);
+        if current && self.results_final && !self.apps.is_ready() {
+            // Cold first-start edge case: fast pass already ran before Start menu apps finished loading
+            let _ = self.req_tx.send(SearchReq { gen: self.gen, raw: self.editor.text(), filter: self.filter, cancel: self.cancel.clone(), urgent: true });
+        }
+        if !already_waiting {
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ENTER, 1500, None);
+            }
+        }
+    }
+
+    fn execute_now(&mut self, ctrl: bool, shift: bool) {
         let Some(r) = self.results.get(self.selected).cloned() else { return };
         if r.confirm && crate::switches::with(|s| s.double_enter) && self.pending_confirm.as_deref() != Some(r.key.as_str()) {
             self.pending_confirm = Some(r.key.clone());
@@ -3300,27 +4031,20 @@ impl App {
             }
             _ => {}
         }
-        if r.learnable {
-            if crate::switches::with(|s| s.learning) {
-                self.store.record_pick(&r.key, &r.title, r.reveal.as_deref().or(r.prewarm.as_deref()), &self.norm);
-            }
-        }
-        if text.trim().chars().count() >= 2 && r.category != Category::Answer {
-            self.store.add_history(text.trim(), "glare", None, 1.0);
-        }
         self.hide();
         // already open → bring its window forward, right as the bar starts closing (decision 62);
         // Shift+Enter (and the Ctrl+K "Open new window" row) always start a new one
+        let mut handled = false;
         if let Action::LaunchApp { parsing, exe } = &r.action {
             if self.cfg.switch_to_open && !ctrl && !shift && r.key != "menu:new" {
                 if let Some(w) = running::find(parsing, exe.as_deref()) {
                     if running::activate(w) {
-                        return;
+                        handled = true;
                     }
                 }
             }
         }
-        if ctrl && !shift {
+        if !handled && ctrl && !shift {
             let target = r.reveal.clone().or_else(|| match &r.action {
                 Action::Open(p) => Some(p.clone()),
                 Action::LaunchApp { exe, .. } => exe.clone(),
@@ -3328,15 +4052,30 @@ impl App {
             });
             if let Some(t) = target {
                 actions::reveal_path(&t);
-                return;
+                handled = true;
             }
         }
-        if let Action::Copy(c) = &r.action {
-            if let Ok(v) = c.parse::<f64>() {
-                crate::search::math::set_ans(v);
+        if !handled {
+            if let Action::Copy(c) = &r.action {
+                if let Ok(v) = c.parse::<f64>() {
+                    crate::search::math::set_ans(v);
+                }
             }
+            actions::execute(&r.action, &actions::Mods { ctrl, admin: ctrl && shift }, &self.cfg);
         }
-        actions::execute(&r.action, &actions::Mods { ctrl, admin: ctrl && shift }, &self.cfg);
+        // Record pick & history after launching so SQLite never sits on the launch critical path
+        let mut learned = false;
+        if r.learnable && crate::switches::with(|s| s.learning) {
+            self.store.record_pick(&r.key, &r.title, r.reveal.as_deref().or(r.prewarm.as_deref()), &self.norm);
+            learned = true;
+        }
+        if text.trim().chars().count() >= 2 && r.category != Category::Answer {
+            self.store.add_history(text.trim(), "glare", None, 1.0);
+            learned = true;
+        }
+        if learned {
+            self.refresh_hot_cache();
+        }
     }
 
     fn start_stream(&mut self, key: &str, chat: bool) -> command::Sink {
@@ -3446,7 +4185,9 @@ impl App {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => {
-                if self.menu.is_some() {
+                if self.pending_enter.is_some() {
+                    self.cancel_pending_enter();
+                } else if self.menu.is_some() {
                     self.close_menu();
                 } else if self.peek.is_some() {
                     self.toggle_peek();
@@ -3653,9 +4394,10 @@ impl App {
                 self.reset_position();
             } else {
                 let mut c = POINT::default();
+                let ah = self.active_hwnd();
                 unsafe {
                     let _ = GetCursorPos(&mut c);
-                    SetCapture(self.hwnd);
+                    SetCapture(ah);
                 }
                 self.drag = Some(Drag { cursor: c, win: self.win });
             }
@@ -3713,7 +4455,7 @@ impl App {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         if !self.tracking_mouse {
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.active_hwnd(), dwHoverTime: 0 };
             unsafe {
                 let _ = TrackMouseEvent(&mut tme);
             }
@@ -3789,7 +4531,7 @@ impl App {
 
     fn tray_menu(&mut self) {
         unsafe {
-            let m = CreatePopupMenu().unwrap();
+            let Ok(m) = CreatePopupMenu() else { return };
             let auto = install::autostart_enabled();
             let _ = AppendMenuW(m, MF_STRING, 1, w!("Open Glare\tAlt+Space"));
             let _ = AppendMenuW(m, MF_STRING, 2, w!("Settings…\tCtrl+,"));
@@ -3805,8 +4547,13 @@ impl App {
             }
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             let st = guard::state();
-            let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 10, &HSTRING::from(format!("Graphics: {}", st.level.label())));
-            if st.level != Level::Full {
+            let gfx_label = if self.gfx.is_none() && self.fallback_hwnd.is_some() {
+                "Emergency fallback (GDI)"
+            } else {
+                st.level.label()
+            };
+            let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 10, &HSTRING::from(format!("Graphics: {gfx_label}")));
+            if st.level != Level::Full || self.fallback_hwnd.is_some() {
                 let _ = AppendMenuW(m, MF_STRING, 11, w!("Try full glass again"));
             }
             let _ = AppendMenuW(m, MF_STRING, 12, w!("Open log file"));
@@ -3837,6 +4584,7 @@ impl App {
                     let l = self.cfg.looks().clone();
                     self.apply_looks(l);
                     self.register_hotkey();
+                    self.refresh_hot_cache();
                     if !self.hotkey_ok {
                         system::notify(self.hwnd, "Glare", &self.hotkey_message());
                     }
@@ -3868,7 +4616,12 @@ impl App {
                     let h = if crate::switches::with(|s| s.import_typed) { import::import_typed_history(&self.store) } else { 0 };
                     util::message_box(&format!("Imported launch history for {n} apps and {h} new searches."), "Glare");
                 }
-                5 => install::set_autostart(!auto),
+                5 => {
+                    install::set_autostart(!auto);
+                    if self.settings.is_some() {
+                        self.settings_render();
+                    }
+                }
                 6 => {
                     for f in self.store.prune_clips(-1, 0) {
                         let _ = std::fs::remove_file(f);
@@ -3881,6 +4634,16 @@ impl App {
             }
         }
     }
+}
+
+/// True when the top result is a genuine local match/answer rather than a low-priority
+/// "Search the web" or implicit "Look with LLM" fallback row.
+fn has_strong_match(results: &[SearchResult]) -> bool {
+    let Some(top) = results.first() else { return false };
+    if top.key.starts_with("web:") || (top.key == "ai:ask" && top.score < 0.5) {
+        return false;
+    }
+    top.final_score >= 0.45 || top.category == Category::Answer || top.category == Category::TopHit
 }
 
 fn spawn_update_check(hwnd: HWND, manual: bool) {
@@ -4026,12 +4789,20 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             a.on_icons();
             LRESULT(0)
         }
+        WM_APP_PEEK => {
+            a.on_peek();
+            LRESULT(0)
+        }
+        WM_APP_HOTCACHE => {
+            a.on_hot_preload();
+            LRESULT(0)
+        }
         WM_APP_FRAME => {
             a.on_frame();
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {
-            clipboard::capture(&a.store);
+            clipboard::capture_async(&a.store);
             LRESULT(0)
         }
         command::WM_APP_OUTPUT => {
@@ -4096,6 +4867,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     a.update_pane();
                 }
                 T_FOCUS => a.check_focus(),
+                T_ENTER => a.on_enter_timeout(),
                 T_CARET => {
                     a.caret_on = !a.caret_on;
                     a.render();
@@ -4125,9 +4897,23 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             LRESULT(0)
         }
+        WM_PAINT => {
+            if a.fallback_hwnd == Some(hwnd) {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+                a.render();
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
         WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                a.hide();
+            if hwnd == a.active_hwnd() && (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                // Grace window: ignore spurious early deactivation right after show()
+                if a.opened_at.elapsed() >= Duration::from_millis(200) {
+                    a.hide();
+                }
             }
             LRESULT(0)
         }
@@ -4135,6 +4921,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         WM_KEYDOWN => {
             // bit 30: the key was already down (auto-repeat while held)
             a.key_repeat = (lp.0 >> 30) & 1 == 1;
+            // Committed Enter: drain any WM_CHAR messages still queued ahead of/alongside Enter
+            // so rapid typing never drops the last character(s) before executing.
+            if wp.0 as u16 == VK_RETURN.0 {
+                let mut ch_msg = MSG::default();
+                while PeekMessageW(&mut ch_msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() {
+                    a.char_input(ch_msg.wParam.0 as u32);
+                }
+            }
             if a.key_down(wp.0 as u16) {
                 LRESULT(0)
             } else {
@@ -4219,7 +5013,30 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             a.hide();
             LRESULT(0)
         }
-        WM_DPICHANGED => LRESULT(0),
+        WM_DPICHANGED => {
+            let dpi = (wp.0 & 0xFFFF) as u32;
+            if dpi >= 48 {
+                a.scale = dpi as f32 / 96.0;
+                if a.visible {
+                    a.resize_visible();
+                    a.render();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            a.motion = super::anim::system_animations_on();
+            let (dark, accent) = system_theme();
+            if dark != a.windows_dark || accent != a.win_accent {
+                a.windows_dark = dark;
+                a.win_accent = accent;
+                a.theme = Theme::for_looks(&a.look, dark, accent);
+                if a.visible {
+                    a.render();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_DISPLAYCHANGE => {
             // monitors or GPU changed: rebuild the graphics on the next open
             VSYNC_EPOCH.fetch_add(1, Ordering::Relaxed);

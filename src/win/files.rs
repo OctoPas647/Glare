@@ -216,15 +216,85 @@ fn browse_path(text: &str) -> Option<Vec<SearchResult>> {
 
 // ------------------------------------------------------------------ Windows "Recent" items
 
-/// Files you opened recently anywhere in Windows (the Recent folder), so they rank first.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct RecentEntry {
+    stem: String,
+    lnk: String,
+    #[serde(skip)]
+    norm: String,
+}
+
+fn prepare_recent(mut list: Vec<RecentEntry>) -> Vec<RecentEntry> {
+    for r in &mut list {
+        r.norm = crate::search::matcher::normalize(&r.stem);
+    }
+    list
+}
+
+fn scan_recent(dir: &str) -> Vec<RecentEntry> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut items: Vec<(std::time::SystemTime, String, String)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let stem = name.strip_suffix(".lnk")?.to_string();
+            let t = e.metadata().ok()?.modified().ok()?;
+            Some((t, stem, e.path().to_string_lossy().to_string()))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items
+        .into_iter()
+        .take(400)
+        .map(|(_, stem, lnk)| RecentEntry { stem, lnk, norm: String::new() })
+        .collect()
+}
+
+/// Files you opened recently anywhere in Windows (the Recent folder), cached in memory and
+/// refreshed in the background (never touching disk on the search hot path).
 pub struct RecentProvider {
     dir: String,
+    entries: parking_lot::RwLock<Arc<Vec<RecentEntry>>>,
+    loaded: parking_lot::RwLock<Option<std::time::Instant>>,
+    loading: AtomicBool,
 }
 
 impl RecentProvider {
     pub fn new() -> Arc<RecentProvider> {
         let dir = format!("{}\\Microsoft\\Windows\\Recent", std::env::var("APPDATA").unwrap_or_default());
-        Arc::new(RecentProvider { dir })
+        let cached = super::index::load_cache::<Vec<RecentEntry>>("recent-cache").map(prepare_recent).unwrap_or_default();
+        let p = Arc::new(RecentProvider {
+            dir,
+            entries: parking_lot::RwLock::new(Arc::new(cached)),
+            loaded: parking_lot::RwLock::new(None),
+            loading: AtomicBool::new(false),
+        });
+        p.refresh_if_stale(std::time::Duration::ZERO);
+        p
+    }
+
+    pub fn refresh_if_stale(self: &Arc<Self>, max_age: std::time::Duration) {
+        if let Some(t) = *self.loaded.read() {
+            if t.elapsed() < max_age {
+                return;
+            }
+        }
+        if self.loading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("glare-recent".into()).spawn(move || {
+            lower_thread_io_priority();
+            let list = scan_recent(&me.dir);
+            super::index::save_cache("recent-cache", &list);
+            let list = prepare_recent(list);
+            *me.entries.write() = Arc::new(list);
+            *me.loaded.write() = Some(std::time::Instant::now());
+            me.loading.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.loading.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -236,27 +306,17 @@ impl Provider for RecentProvider {
         q.text.chars().count() >= 2 && matches!(q.filter, Filter::None | Filter::Files) && q.prefix.is_none()
     }
     fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+        let entries = self.entries.read().clone();
         let mut out = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return out };
-        let mut items: Vec<(std::time::SystemTime, String, String)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let stem = name.strip_suffix(".lnk")?.to_string();
-                let t = e.metadata().ok()?.modified().ok()?;
-                Some((t, stem, e.path().to_string_lossy().to_string()))
-            })
-            .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
-        for (i, (_, stem, lnk)) in items.into_iter().take(400).enumerate() {
-            let s = q.score(&stem);
+        for (i, e) in entries.iter().enumerate() {
+            let s = q.score_pre(&e.stem, &e.norm);
             if s < 0.6 {
                 continue;
             }
             let recency = 0.08 * (1.0 - i as f64 / 400.0);
-            let is_dir = !stem.contains('.');
-            let mut r = file_result(&lnk, &stem, is_dir, s + recency, "Recent");
-            r.key = format!("recent:{}", stem.to_lowercase());
+            let is_dir = !e.stem.contains('.');
+            let mut r = file_result(&e.lnk, &e.stem, is_dir, s + recency, "Recent");
+            r.key = format!("recent:{}", e.stem.to_lowercase());
             r.reveal = None; // resolved at run time
             out.push(r);
             if out.len() >= 6 {

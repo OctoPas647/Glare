@@ -357,8 +357,37 @@ impl Provider for DevicesProvider {
             }
         }
 
+        out
+    }
+}
+
+const POWER_WORDS: &[&str] = &["power plan", "power plans", "power", "power mode", "high performance", "balanced", "power saver", "ultimate performance", "захранване"];
+const BT_WORDS: &[&str] = &["bluetooth devices", "bluetooth", "bt", "paired devices", "connect bluetooth", "блутут"];
+
+/// Heavy device queries (`powercfg.exe` and WinRT Bluetooth enumeration) run on the slow pass
+/// so normal typing never stalls behind subprocess or radio scans.
+pub struct SlowDevicesProvider;
+
+impl Provider for SlowDevicesProvider {
+    fn name(&self) -> &'static str {
+        "devices"
+    }
+    fn slow(&self) -> bool {
+        true
+    }
+    fn accepts(&self, q: &Query) -> bool {
+        if q.filter != Filter::None || q.prefix.is_some() {
+            return false;
+        }
+        let l = q.text.trim().to_lowercase();
+        POWER_WORDS.contains(&l.as_str()) || BT_WORDS.contains(&l.as_str())
+    }
+    fn search(&self, q: &Query, _c: &AtomicBool) -> Vec<SearchResult> {
+        let mut out = Vec::new();
+        let l = q.text.trim().to_lowercase();
+
         // power plans
-        if ["power plan", "power plans", "power", "power mode", "high performance", "balanced", "power saver", "ultimate performance", "захранване"].contains(&l.as_str()) {
+        if POWER_WORDS.contains(&l.as_str()) {
             let ps = plans();
             for (i, p) in ps.iter().enumerate() {
                 let s = if l.starts_with("power") || l == "захранване" { 0.98 } else { 0.97 + 0.02 * Query::parse(&l, Filter::None).score(&p.name) };
@@ -376,7 +405,7 @@ impl Provider for DevicesProvider {
         }
 
         // bluetooth devices
-        if ["bluetooth devices", "bluetooth", "bt", "paired devices", "connect bluetooth", "блутут"].contains(&l.as_str()) {
+        if BT_WORDS.contains(&l.as_str()) {
             for (i, (name, connected)) in bluetooth_devices().into_iter().enumerate() {
                 out.push(
                     SearchResult::new(format!("bt:{name}"), if connected { format!("{name} — connected") } else { name.clone() }, Category::System)

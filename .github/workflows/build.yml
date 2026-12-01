@@ -126,6 +126,7 @@ jobs:
           "mm=$($v.Groups[1].Value).$($v.Groups[2].Value)" >> $env:GITHUB_OUTPUT
 
       - name: Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.mm }}.${{ github.run_number }}

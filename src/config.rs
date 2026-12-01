@@ -42,6 +42,8 @@ pub struct Config {
     pub default_currency: String,
     /// Path fragments to hide from file results
     pub excluded_paths: Vec<String>,
+    /// Extra folders included in the Local File Index (in addition to main user folders)
+    pub index_paths: Vec<String>,
     pub max_file_results: usize,
 
     /// Apps to prewarm at startup (most used)
@@ -100,6 +102,7 @@ impl Default for Config {
                 "\\target\\debug\\".into(),
                 "\\target\\release\\".into(),
             ],
+            index_paths: Vec::new(),
             max_file_results: 12,
             prewarm_top_apps: 8,
             switch_to_open: true,

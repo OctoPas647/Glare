@@ -31,7 +31,7 @@ pub fn set_metrics(x: Metrics) {
 /// Where the typed text's line starts inside the bar (centred for any bar height / text size).
 pub fn text_top() -> f32 {
     let m = m();
-    m.margin + ((m.bar_h - m.bar_text * 1.33) / 2.0).max(1.0)
+    bar_rect().top + ((m.bar_h - m.bar_text * 1.33) / 2.0).max(1.0)
 }
 
 pub fn window_size_dip() -> (f32, f32) {
@@ -39,17 +39,25 @@ pub fn window_size_dip() -> (f32, f32) {
 }
 
 pub fn bar_rect() -> D2D_RECT_F {
-    D2D_RECT_F { left: m().margin, top: m().margin, right: m().margin + m().width, bottom: m().margin + m().bar_h }
+    let m = m();
+    let top = if m.flipped { m.margin + m.list_h + m.gap } else { m.margin };
+    D2D_RECT_F { left: m.margin, top, right: m.margin + m.width, bottom: top + m.bar_h }
 }
 
 pub fn panel_rect(h: f32) -> D2D_RECT_F {
-    let top = m().margin + m().bar_h + m().gap;
-    D2D_RECT_F { left: m().margin, top, right: m().margin + m().width, bottom: top + h }
+    let m = m();
+    if m.flipped {
+        let bottom = m.margin + m.list_h;
+        D2D_RECT_F { left: m.margin, top: bottom - h, right: m.margin + m.width, bottom }
+    } else {
+        let top = m.margin + m.bar_h + m.gap;
+        D2D_RECT_F { left: m.margin, top, right: m.margin + m.width, bottom: top + h }
+    }
 }
 
-/// Where the list content starts (y of content 0).
-pub fn list_top() -> f32 {
-    panel_rect(0.0).top + m().pad
+/// Where the list content starts (y of content 0) for a panel currently at height `panel_h`.
+pub fn list_top(panel_h: f32) -> f32 {
+    panel_rect(panel_h).top + m().pad
 }
 
 pub fn chip_rect(i: usize) -> D2D_RECT_F {
@@ -196,7 +204,9 @@ pub fn font_exists(dw: &IDWriteFactory, name: &str) -> bool {
 pub fn fmt(dw: &IDWriteFactory, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT, ellipsis: bool, wrap: bool) -> IDWriteTextFormat {
     unsafe {
         let f = dw
-            .CreateTextFormat(&HSTRING::from(family), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &HSTRING::from("en-us"))
+            .CreateTextFormat(&HSTRING::from(family), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size.max(6.0), &HSTRING::from("en-us"))
+            .or_else(|_| dw.CreateTextFormat(&HSTRING::from("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size.max(6.0), &HSTRING::from("en-us")))
+            .or_else(|_| dw.CreateTextFormat(&HSTRING::from(""), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size.max(6.0), &HSTRING::from("")))
             .expect("text format");
         let _ = f.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -294,17 +304,36 @@ pub fn line_height(l: &Line, results: &[SearchResult]) -> f32 {
 
 /// y of a result row inside the list content (before scroll), and its height.
 pub fn row_y(lines: &[Line], results: &[SearchResult], idx: usize) -> Option<(f32, f32)> {
-    let mut y = 0.0;
+    row_section_bounds(lines, results, idx).map(|(y, h, _, _)| (y, h))
+}
+
+/// Returns `(row_y, row_h, section_min_y, section_max_y)` for result `idx`, where
+/// `[section_min_y, section_max_y]` is the contiguous run of selectable rows around `idx`
+/// strictly bounded between Section Headers. Used to ensure the selection highlight can never
+/// cross, overshoot onto, or stop on a Section Header.
+pub fn row_section_bounds(lines: &[Line], results: &[SearchResult], idx: usize) -> Option<(f32, f32, f32, f32)> {
+    let mut y = 0.0f32;
+    let mut sec_start = 0.0f32;
+    let mut found: Option<(f32, f32, f32)> = None;
     for l in lines {
         let h = line_height(l, results);
-        if let Line::Row(i) = l {
-            if *i == idx {
-                return Some((y, h));
+        match l {
+            Line::Header(_) => {
+                if let Some((ry, rh, smin)) = found {
+                    return Some((ry, rh, smin, y));
+                }
+                y += h;
+                sec_start = y;
+            }
+            Line::Row(i) => {
+                if *i == idx {
+                    found = Some((y, h, sec_start));
+                }
+                y += h;
             }
         }
-        y += h;
     }
-    None
+    found.map(|(ry, rh, smin)| (ry, rh, smin, y))
 }
 
 pub fn content_height(lines: &[Line], results: &[SearchResult]) -> f32 {
@@ -375,12 +404,11 @@ pub struct Painter<'a> {
     pub fonts: &'a Fonts,
     pub theme: Theme,
     pub scale: f32,
-    brush: ID2D1SolidColorBrush,
+    brush: &'a ID2D1SolidColorBrush,
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(ctx: &'a ID2D1DeviceContext, dw: &'a IDWriteFactory, fonts: &'a Fonts, theme: Theme, scale: f32) -> Painter<'a> {
-        let brush = unsafe { ctx.CreateSolidColorBrush(&theme.text, None).expect("brush") };
+    pub fn new(ctx: &'a ID2D1DeviceContext, brush: &'a ID2D1SolidColorBrush, dw: &'a IDWriteFactory, fonts: &'a Fonts, theme: Theme, scale: f32) -> Painter<'a> {
         Painter { ctx, dw, fonts, theme, scale, brush }
     }
 
@@ -391,7 +419,7 @@ impl<'a> Painter<'a> {
 
     pub fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c) };
-        &self.brush
+        self.brush
     }
 
     pub fn text(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F) {
@@ -768,7 +796,7 @@ fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
     let bottom = if f.status.is_empty() { panel.bottom } else { panel.bottom - m().footer_h };
     let list = D2D_RECT_F { left: panel.left + 8.0, top: panel.top + 2.0, right: panel.right - 8.0, bottom: bottom - 2.0 };
     p.clip(list);
-    let top = list_top() - f.scroll;
+    let top = list_top(f.panel_h) - f.scroll;
     // Classic: a column of category names on the left; rows start right of it
     let classic = m().layout == 2;
     let col = if classic { ((list.right - list.left) * 0.26).clamp(80.0, 130.0) } else { 0.0 };
@@ -777,9 +805,15 @@ fn draw_list(p: &Painter, f: &Frame, panel: D2D_RECT_F, hit: &mut HitMap) {
         p.fill(D2D_RECT_F { left: list.left - 4.0, top: list.top, right: list.left - 3.0, bottom: list.bottom }, th.line);
     }
 
-    // gliding selection highlight
-    if !f.results.is_empty() && f.sel_h > 1.0 {
-        let r = D2D_RECT_F { left: list.left, top: top + f.sel_y + 1.0, right: list.right, bottom: top + f.sel_y + f.sel_h - 1.0 };
+    // gliding selection highlight — strictly clamped inside the selected row's section so it can
+    // never land on, overshoot onto, or overlap a Section Header
+    if let Some((ry, rh, smin, smax)) = row_section_bounds(f.lines, f.results, f.selected) {
+        let (sy, sh) = if f.sel_h > 1.0 && f.sel_y >= smin - 0.5 && f.sel_y + f.sel_h <= smax + 0.5 {
+            (f.sel_y.clamp(smin, (smax - f.sel_h).max(smin)), f.sel_h)
+        } else {
+            (ry, rh)
+        };
+        let r = D2D_RECT_F { left: list.left, top: top + sy + 1.0, right: list.right, bottom: top + sy + sh - 1.0 };
         p.fill_round(r, m().sel_radius, fade(th.accent, ca));
     }
 
@@ -833,21 +867,63 @@ fn draw_row(p: &Painter, f: &Frame, r: &SearchResult, row: D2D_RECT_F, selected:
     draw_icon(p, &r.icon, ir, f.icons, if selected { rgba(1.0, 1.0, 1.0, 0.95 * a) } else { fade(th.text2, a) }, a);
     let tx = ir.right + 12.0;
     let right = row.right - 14.0;
-    let avail = right - tx;
+    let avail = (right - tx).max(1.0);
     if r.category == Category::Answer {
-        let tw = p.width_of(&r.title, &p.fonts.answer).min(avail * 0.62);
-        p.text(&r.title, &p.fonts.answer, D2D_RECT_F { left: tx, top: row.top, right: tx + tw + 2.0, bottom: row.bottom }, tc);
-        if !r.subtitle.is_empty() {
+        if r.subtitle.is_empty() {
+            p.text(&r.title, &p.fonts.answer, D2D_RECT_F { left: tx, top: row.top, right, bottom: row.bottom }, tc);
+        } else if let Some(l) = p.layout(&r.title, &p.fonts.answer, avail, h) {
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            unsafe {
+                let _ = l.GetMetrics(&mut tm);
+            }
+            let tw = tm.widthIncludingTrailingWhitespace.min(avail * 0.62).max(1.0);
+            unsafe {
+                let _ = l.SetMaxWidth(tw + 2.0);
+            }
+            p.draw_layout(&l, tx, row.top, tc);
             p.text(&r.subtitle, &p.fonts.sub_right, D2D_RECT_F { left: tx + tw + 18.0, top: row.top, right, bottom: row.bottom }, sc);
         }
         return;
     }
-    let sub_w = if r.subtitle.is_empty() { 0.0 } else { p.width_of(&r.subtitle, &p.fonts.sub_right) };
-    // the name wins; the grey text takes what's left (at least a little)
-    let tw = p.width_of(&r.title, &p.fonts.title).min(avail - sub_w.min(avail * 0.38) - 16.0).max(avail * 0.45).min(avail);
-    p.text(&r.title, &p.fonts.title, D2D_RECT_F { left: tx, top: row.top, right: tx + tw + 1.0, bottom: row.bottom }, tc);
-    if !r.subtitle.is_empty() && tx + tw + 16.0 < right {
-        p.text(&r.subtitle, &p.fonts.sub_right, D2D_RECT_F { left: tx + tw + 16.0, top: row.top, right, bottom: row.bottom }, sc);
+    if r.subtitle.is_empty() {
+        p.text(&r.title, &p.fonts.title, D2D_RECT_F { left: tx, top: row.top, right, bottom: row.bottom }, tc);
+        return;
+    }
+    // Single DirectWrite layout per text (measure + draw with the same layout, halving per-frame churn)
+    let sub_lay = p.layout(&r.subtitle, &p.fonts.sub_right, avail, h);
+    let sub_w = sub_lay
+        .as_ref()
+        .map(|l| {
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            unsafe {
+                let _ = l.GetMetrics(&mut tm);
+            }
+            tm.widthIncludingTrailingWhitespace
+        })
+        .unwrap_or(0.0);
+    let title_cap = (avail - sub_w.min(avail * 0.38) - 16.0).max(avail * 0.45).min(avail);
+    let tw = if let Some(l) = p.layout(&r.title, &p.fonts.title, avail, h) {
+        let mut tm = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut tm);
+        }
+        let tw = tm.widthIncludingTrailingWhitespace.min(title_cap).max(avail * 0.45).min(avail);
+        unsafe {
+            let _ = l.SetMaxWidth(tw + 1.0);
+        }
+        p.draw_layout(&l, tx, row.top, tc);
+        tw
+    } else {
+        title_cap
+    };
+    if let Some(l) = sub_lay {
+        let sub_left = tx + tw + 16.0;
+        if sub_left < right {
+            unsafe {
+                let _ = l.SetMaxWidth((right - sub_left).max(1.0));
+            }
+            p.draw_layout(&l, sub_left, row.top, sc);
+        }
     }
 }
 

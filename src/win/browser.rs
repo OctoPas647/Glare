@@ -1,22 +1,41 @@
 //! Bookmarks and history from Chrome, Brave, Vivaldi, Opera (+GX) and Firefox. Read from a temporary
 //! copy (browsers keep the files locked), refreshed every 30 minutes in the background, never uploaded.
 
+use super::index::{load_cache, save_cache};
 use crate::search::engine::Provider;
+use crate::search::matcher::normalize;
 use crate::search::result::*;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     title: String,
     url: String,
     visits: u32,
     last: i64,
     bookmark: bool,
-    browser: &'static str,
+    browser: String,
+    #[serde(skip)]
+    title_norm: String,
+    #[serde(skip)]
+    host_str: String,
+    #[serde(skip)]
+    host_norm: String,
+}
+
+fn prepare(mut entries: Vec<Entry>) -> Vec<Entry> {
+    for e in &mut entries {
+        e.title_norm = if e.title.is_empty() { String::new() } else { normalize(&e.title) };
+        let h = host(&e.url).to_string();
+        e.host_norm = normalize(&h);
+        e.host_str = h;
+    }
+    entries
 }
 
 pub struct BrowserProvider {
@@ -27,7 +46,8 @@ pub struct BrowserProvider {
 
 impl BrowserProvider {
     pub fn new() -> Arc<BrowserProvider> {
-        let p = Arc::new(BrowserProvider { entries: RwLock::new(Arc::new(vec![])), loaded: RwLock::new(None), loading: AtomicBool::new(false) });
+        let cached = load_cache::<Vec<Entry>>("browser-cache").map(prepare).unwrap_or_default();
+        let p = Arc::new(BrowserProvider { entries: RwLock::new(Arc::new(cached)), loaded: RwLock::new(None), loading: AtomicBool::new(false) });
         p.refresh_if_stale();
         p
     }
@@ -41,25 +61,31 @@ impl BrowserProvider {
         if self.loaded.read().map(|t| t.elapsed() < every).unwrap_or(false) {
             return;
         }
+        self.refresh_now();
+    }
+
+    pub fn refresh_now(self: &Arc<Self>) {
         if self.loading.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let me = self.clone();
-        std::thread::Builder::new()
-            .name("glare-browsers".into())
-            .spawn(move || {
-                super::util::lower_thread_io_priority();
-                let v = load_all();
-                *me.entries.write() = Arc::new(v);
-                *me.loaded.write() = Some(Instant::now());
-                me.loading.store(false, std::sync::atomic::Ordering::SeqCst);
-            })
-            .ok();
+        let spawned = std::thread::Builder::new().name("glare-browsers".into()).spawn(move || {
+            super::util::lower_thread_io_priority();
+            let v = load_all();
+            save_cache("browser-cache", &v);
+            let v = prepare(v);
+            *me.entries.write() = Arc::new(v);
+            *me.loaded.write() = Some(Instant::now());
+            me.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Blocking load (self-test).
     pub fn load_now(&self) {
-        *self.entries.write() = Arc::new(load_all());
+        *self.entries.write() = Arc::new(prepare(load_all()));
     }
 }
 
@@ -144,7 +170,7 @@ fn chromium_bookmarks(browser: &'static str, file: &Path, out: &mut Vec<Entry>) 
     fn walk(v: &serde_json::Value, browser: &'static str, out: &mut Vec<Entry>) {
         if v["type"] == "url" {
             if let (Some(t), Some(u)) = (v["name"].as_str(), v["url"].as_str()) {
-                out.push(Entry { title: t.to_string(), url: u.to_string(), visits: 0, last: 0, bookmark: true, browser });
+                out.push(Entry { title: t.to_string(), url: u.to_string(), visits: 0, last: 0, bookmark: true, browser: browser.to_string(), title_norm: String::new(), host_str: String::new(), host_norm: String::new() });
             }
         }
         if let Some(children) = v["children"].as_array() {
@@ -168,7 +194,7 @@ fn chromium_history(browser: &'static str, db: &Path, out: &mut Vec<Entry>) {
         for (url, title, visits, t) in rows.flatten() {
             // Chrome time: microseconds since 1601
             let last = t / 1_000_000 - 11_644_473_600;
-            out.push(Entry { title: title.unwrap_or_default(), url, visits: visits as u32, last, bookmark: false, browser });
+            out.push(Entry { title: title.unwrap_or_default(), url, visits: visits as u32, last, bookmark: false, browser: browser.to_string(), title_norm: String::new(), host_str: String::new(), host_norm: String::new() });
         }
     }
 }
@@ -178,14 +204,14 @@ fn firefox(db: &Path, out: &mut Vec<Entry>) {
     if let Ok(mut st) = c.prepare("SELECT p.url, b.title FROM moz_bookmarks b JOIN moz_places p ON p.id=b.fk WHERE b.type=1") {
         if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))) {
             for (url, title) in rows.flatten() {
-                out.push(Entry { title: title.unwrap_or_default(), url, visits: 0, last: 0, bookmark: true, browser: "Firefox" });
+                out.push(Entry { title: title.unwrap_or_default(), url, visits: 0, last: 0, bookmark: true, browser: "Firefox".into(), title_norm: String::new(), host_str: String::new(), host_norm: String::new() });
             }
         }
     }
     if let Ok(mut st) = c.prepare("SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE visit_count>0 AND hidden=0 ORDER BY frecency DESC LIMIT 5000") {
         if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?))) {
             for (url, title, visits, t) in rows.flatten() {
-                out.push(Entry { title: title.unwrap_or_default(), url, visits: visits as u32, last: t.unwrap_or(0) / 1_000_000, bookmark: false, browser: "Firefox" });
+                out.push(Entry { title: title.unwrap_or_default(), url, visits: visits as u32, last: t.unwrap_or(0) / 1_000_000, bookmark: false, browser: "Firefox".into(), title_norm: String::new(), host_str: String::new(), host_norm: String::new() });
             }
         }
     };
@@ -208,10 +234,9 @@ impl Provider for BrowserProvider {
         let entries = self.entries.read().clone();
         let off = crate::switches::with(|s| s.off_browsers.clone());
         let mut hits: Vec<(f64, &Entry)> = Vec::new();
-        for e in entries.iter().filter(|e| !off.contains(e.browser)) {
-            let mut s = if e.title.is_empty() { 0.0 } else { q.score(&e.title) };
-            let h = host(&e.url);
-            let hs = q.score(h) * 0.95;
+        for e in entries.iter().filter(|e| !off.contains(e.browser.as_str())) {
+            let mut s = if e.title.is_empty() { 0.0 } else { q.score_pre(&e.title, &e.title_norm) };
+            let hs = q.score_pre(&e.host_str, &e.host_norm) * 0.95;
             s = s.max(hs);
             if s < 0.6 {
                 continue;
@@ -223,14 +248,14 @@ impl Provider for BrowserProvider {
         hits.into_iter()
             .take(6)
             .map(|(s, e)| {
-                let title = if e.title.is_empty() { host(&e.url).to_string() } else { e.title.clone() };
+                let title = if e.title.is_empty() { e.host_str.clone() } else { e.title.clone() };
                 SearchResult::new(format!("url:{}", e.url), title, Category::Browser)
-                    .sub(format!("{} · {} · {}", if e.bookmark { "Bookmark" } else { "History" }, e.browser, host(&e.url)))
+                    .sub(format!("{} · {} · {}", if e.bookmark { "Bookmark" } else { "History" }, e.browser, e.host_str))
                     .score(s)
                     .icon(Icon::Glyph(if e.bookmark { '\u{E734}' } else { '\u{E774}' }))
                     .action(Action::Run { target: e.url.clone(), args: None })
                     .copy(e.url.clone())
-                    .completion(host(&e.url).to_string())
+                    .completion(e.host_str.clone())
             })
             .collect()
     }
