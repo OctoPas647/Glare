@@ -228,6 +228,9 @@ struct App {
     hwnd: HWND,
     /// Plain-GDI Emergency Fallback window (ADR 0008): created only if GPU + WARP fail
     fallback_hwnd: Option<HWND>,
+    /// Safe Open after a bug while opening the bar: 0 normal, 1 default look, 2 plain Emergency
+    /// Fallback. Back to 0 when a setting changes (the setting may have been what broke it).
+    safe_show: u8,
     cfg: Config,
     store: Arc<Store>,
     engine: Arc<Engine>,
@@ -542,6 +545,7 @@ pub fn run() {
     let mut a = Box::new(App {
         hwnd,
         fallback_hwnd: None,
+        safe_show: 0,
         cfg,
         store: store.clone(),
         engine: engine.clone(),
@@ -2647,7 +2651,52 @@ impl App {
         self.render();
     }
 
+    /// Open the bar, whatever goes wrong inside (ADR 0008: summoning always shows a usable screen).
+    /// A bug while opening is contained, reported (notification + crash report) and Glare keeps
+    /// running; the bar then opens with the default look, and if that fails too, as the plain
+    /// Emergency Fallback bar. Before 0.11.x a bug here ended Glare: the startup open was not
+    /// guarded, the restart reopened straight into the same bug, and Glare was gone.
     fn show(&mut self) {
+        if self.safe_show == 0 {
+            if crate::catch::guarded("show", || self.show_inner()).is_some() {
+                return;
+            }
+            log("opening the bar failed: opening it with the default look instead");
+            self.safe_show = 1;
+            self.reset_after_failed_show();
+        }
+        if self.safe_show == 1 {
+            if crate::catch::guarded("show (default look)", || self.show_inner()).is_some() {
+                return;
+            }
+            log("opening the bar failed again: opening the plain Emergency Fallback bar");
+            self.safe_show = 2;
+            self.reset_after_failed_show();
+        }
+        self.live = None;
+        self.gfx = None;
+        if crate::catch::guarded("show (fallback)", || self.show_inner()).is_none() {
+            log("could not open even the plain Emergency Fallback bar");
+            self.reset_after_failed_show();
+        }
+    }
+
+    /// A show that panicked halfway: forget its half-done state so the next try starts clean.
+    fn reset_after_failed_show(&mut self) {
+        self.visible = false;
+        self.closing = None;
+        self.region_h = -1;
+    }
+
+    /// A setting changed: try the normal open again (the old setting may have been the bug).
+    pub(super) fn clear_safe_show(&mut self) {
+        if self.safe_show != 0 {
+            log("settings changed: opening the bar normally again");
+            self.safe_show = 0;
+        }
+    }
+
+    fn show_inner(&mut self) {
         if self.visible && self.closing.is_none() {
             return;
         }
@@ -2672,7 +2721,9 @@ impl App {
                 let mi = mix.monitorInfo;
                 self.work_rect = mi.rcWork;
                 self.monitor_name = util::from_wide_buf(&mix.szDevice);
-                let look = if self.preview {
+                let look = if self.safe_show > 0 {
+                    Looks::default()
+                } else if self.preview {
                     self.cfg.looks().clone()
                 } else {
                     looks::choose(&self.cfg.profiles, &self.cfg.active_profile, &self.cfg.profile_rules, dark, on_battery(), &self.monitor_name).map(|p| p.looks.clone()).unwrap_or_default()
@@ -2688,7 +2739,7 @@ impl App {
                 let (wd, hd) = view::window_size_dip();
                 let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
                 self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
-                if self.device_losses <= 6 {
+                if self.device_losses <= 6 && self.safe_show < 2 {
                     self.ensure_gfx(w as u32, h as u32);
                 } else {
                     self.enter_fallback();
@@ -4619,6 +4670,7 @@ impl App {
                 }
                 3 => {
                     self.cfg = Config::load();
+                    self.clear_safe_show();
                     crate::switches::set(self.cfg.switches.clone());
                     *live::SEARCH_URL.write() = self.cfg.web_search_url.clone();
                     *self.quick_keys.write() = self.cfg.quick_keys.clone();

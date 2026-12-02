@@ -384,6 +384,7 @@ impl App {
     }
 
     fn settings_applied(&mut self, before: &Config) {
+        self.clear_safe_show();
         if before.hotkey != self.cfg.hotkey || before.fallback_hotkey != self.cfg.fallback_hotkey {
             self.register_hotkey();
             if !self.hotkey_ok {

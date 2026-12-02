@@ -100,7 +100,11 @@ channels + `PostMessageW(WM_APP_*)`.
 
 ## 3. Open → type → results → Enter (the hot path)
 
-### Open — `App::show()`
+### Open — `App::show()` → `show_inner()`
+- **Safe Open**: `show()` runs `show_inner()` inside `catch::guarded("show")`. A bug while opening is
+  contained (report + "Something in Glare failed" notification, Glare stays in the tray) and the bar
+  opens anyway: `safe_show` 1 = `Looks::default()`, 2 = plain Emergency Fallback (no gfx). Any
+  setting change (`settings_applied`, tray "Reload settings") → `clear_safe_show()` back to 0.
 - **Look first** (Version D): `pick_monitor()` (Looks → Position → Opens on: mouse / active
   program / main; the settings window's monitor in preview), then `looks::choose(profiles, active,
   rules, dark, on_battery(), monitor name)` → `apply_looks` if it differs. In preview the edited
@@ -428,6 +432,10 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 
 ## Change log
 
+- 2026-12-02 — **Safe Open (non-graphics crashes)**: a bug inside `show` (e.g. the width > 980 panic) used to
+  end Glare: the startup `a.show()` in `run()` was unguarded, the restart reopened (`--show`) into the
+  same bug, the cooldown then stopped restarts, and the crash notification vanished with the process.
+  `show()` is now guarded with two fallbacks (default look → Emergency Fallback), see §2 "Open".
 - 2026-12-02 — **0.11 crash fix (Display Auto-Fit)**: `Looks::fit_for_display` panicked on every show when the
   look's width was > 980 (`clamp(min = width, max = 980)`); the wide floor is now `min(980).max(width)`.
   Test `display_auto_fit_never_panics_for_any_width` sweeps widths × screens × fit on/off.

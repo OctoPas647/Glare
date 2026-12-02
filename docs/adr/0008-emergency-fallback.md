@@ -11,3 +11,8 @@ Glare maintains a minimal, lazily created plain-GDI fallback window (`src/ui/fal
 
 - The fallback window is only created on failure, costing zero memory or handles during normal operation.
 - Visual styling changes in `view.rs` do not automatically mirror in `fallback.rs`, which intentionally stays plain and dependency-free.
+
+## Update (0.11, Safe Open)
+The fallback is also the last step when opening the bar hits a bug in Glare's own code (not the
+GPU): `App::show()` contains the panic, retries with the default look, then opens this window. A
+non-graphics bug can no longer leave Alt+Space doing nothing.
