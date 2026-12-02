@@ -257,6 +257,18 @@ The owner asked for "a new version with the fixes".
 | 140 | **Hot Query Cache**: tracks top frequent local queries/prefixes from `glare.db` and preloads ranked local results, shell icons, and open-window targets into RAM right after startup (refreshed on index/learning changes; toggleable in Behaviour; cleared by Forget; network stays explicit-only per #24) | Q9 |
 | 141 | **Audit performance & stability fixes**: cached `RecentProvider`, pre-normalized provider indexes, cached `wt_available()`, `powercfg`/Bluetooth moved off fast pass, off-UI-thread clipboard capture & Peek/pane I/O, batched SQLite `record_pick`, cached compiled HLSL shaders, hardware-keyed cached `bench_glass`, reused D2D brush, single-layout row drawing, prioritized/cancellable icon worker, negative-edge `apply_live_frame` alignment, `DXGI_ERROR_DEVICE_HUNG` recovery, `WM_SETTINGCHANGE`/`WM_DPICHANGED` handling | Q6, Q7 |
 
+### 0.11 crash fix (2026-12-02)
+
+Owner: "check the current version of glare, it crashes and does not work, fix it". 0.11 registers the Run key on
+every start, so at login both it and LeanStartup start Glare. The second copy pinged the first for 500 ms and,
+if the first was still starting (graphics init, GPU benchmark), **terminated it** inside a graphics stage. The
+breadcrumb left behind made the next start report "Glare crashed last time" and step the graphics level down,
+again on every login, until the bar ran in a lowered level or the Emergency Fallback.
+
+| # | Decision | Source |
+|---|----------|--------|
+| 142 | A second Glare.exe replaces the running one **only when it is really hung**: at least 30 s old and no answer to pings for ~6 s. A `--background` launch (Run key, LeanStartup) never replaces anything. Graphics levels lowered by 0.11's false takeovers are reset to Full once (`GRAPHICS_EPOCH` 2) | owner: "fix it" + Claude |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,

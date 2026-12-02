@@ -54,7 +54,8 @@ No UI framework, no async runtime, no HTTP crate (WinHTTP is used).
 2. `guard::install` — panic hook + unhandled-exception filter + graphics breadcrumbs.
 3. Install/handoff (`win::install`): a new Glare.exe asks the running one to quit
    (`WM_APP_QUIT`), copies itself to `%LOCALAPPDATA%\Programs\Glare`, Start menu shortcut.
-   Single-instance lock; a second start just posts `WM_APP_SHOW`.
+   Single-instance lock; a second start just posts `WM_APP_SHOW`. It replaces the running copy only when that one
+   is really hung (≥ 30 s old, no answer for ~6 s); `--background` launches never replace (decision 142).
 4. `Config::load()` (§7), `Store::open(%LOCALAPPDATA%\Glare\glare.db)`.
 5. Build the `Engine` and add providers (order matters only for ties):
    Apps, Settings, Recent, Files, Quick, Clipboard, Command, AiRow, Live, Browser, then
@@ -426,6 +427,11 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ---
 
 ## Change log
+
+- 2026-12-02 — **0.11 crash fix (instance takeover)**: `run()` no longer kills a busy Glare — a second copy replaces
+  the running one only if it is ≥ 30 s old and unanswered for ~6 s (`instance_responds`, `really_hung`,
+  `process_age_secs`); a `--background` launch never replaces anything. `adapt::GRAPHICS_EPOCH` = 2 resets graphics
+  levels lowered by the false takeovers once. Decision 142.
 
 - 2026-12-02 — **0.11 stability, startup, display auto-fit & speed**: Task Manager–synced Startup Registration
   (`win/install.rs`, `prefs::Kind::SystemToggle`); Section Header highlight fix (`view::row_section_bounds`,

@@ -60,8 +60,10 @@ pub fn is_graphics_stage(stage: &str) -> bool {
 
 /// Bumped when levels stored by older versions can't be trusted. 1: 0.2–0.5.10 crashed on every
 /// first open with a bug in Glare's own snapshot code (not the GPU), and 0.4–0.5.10 stepped the
-/// graphics down for it, so those levels are reset once.
-pub const GRAPHICS_EPOCH: u32 = 1;
+/// graphics down for it, so those levels are reset once. 2: 0.11 killed a still-starting Glare
+/// when a second copy launched (Run key + LeanStartup at login); the killed run's breadcrumb
+/// looked like a driver crash and stepped the graphics down, so those levels are reset once too.
+pub const GRAPHICS_EPOCH: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -235,6 +237,16 @@ mod tests {
         s.record_crash("draw:full", "", true, 11, 5);
         assert!(!s.migrate(12));
         assert_eq!(s.level, Level::Snapshot);
+    }
+
+    #[test]
+    fn levels_from_0_11_reset_once() {
+        // 0.11 on the owner's PC: stepped down by its own instance takeover
+        let mut s = GraphicsState::from_json("{\"level\":\"lite\",\"reason\":\"crash in gfx:init\",\"epoch\":1}");
+        assert!(s.migrate(20));
+        assert_eq!(s.level, Level::Full);
+        assert_eq!(s.epoch, GRAPHICS_EPOCH);
+        assert!(!s.migrate(21));
     }
 
     #[test]

@@ -433,8 +433,12 @@ pub fn run() {
             if let Some(h) = existing {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(h, Some(&mut pid));
-                // Ping with a 500 ms timeout; if the existing instance answers, hand it focus.
-                let alive = SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, None).0 != 0;
+                // If the existing instance answers, hand it focus. Only a copy that is really hung
+                // is replaced: a busy one (still starting: graphics init, GPU benchmark, a slow
+                // login) must never be killed — that left a graphics breadcrumb behind and the
+                // next start stepped the graphics down for a crash that never happened (0.11).
+                // A --background launch (Run key, LeanStartup) never replaces anything.
+                let alive = background || instance_responds(h, pid) || !really_hung(h, pid);
                 if alive {
                     if pid != 0 {
                         let _ = AllowSetForegroundWindow(pid);
@@ -752,6 +756,43 @@ fn wait_for_exit(pid: u32, ms: u32) {
             let _ = WaitForSingleObject(h, ms);
             let _ = CloseHandle(h);
         }
+    }
+}
+
+/// One quick ping (500 ms) of a running Glare's window.
+fn instance_responds(h: HWND, _pid: u32) -> bool {
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, None).0 != 0 }
+}
+
+/// A running Glare counts as hung only when it is at least 30 s old (past its own start-up)
+/// and still hasn't answered after about 6 s of pings. Anything less is just busy.
+fn really_hung(h: HWND, pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() || process_age_secs(pid).map_or(true, |s| s < 30) {
+        return false;
+    }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(6) {
+        if instance_responds(h, pid) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    true
+}
+
+/// Seconds since a process started (None if it can't be read).
+fn process_age_secs(pid: u32) -> Option<u64> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(p);
+        if !ok {
+            return None;
+        }
+        let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        let now = ft(windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime());
+        Some(now.saturating_sub(ft(c)) / 10_000_000)
     }
 }
 
