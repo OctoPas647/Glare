@@ -428,6 +428,9 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 
 ## Change log
 
+- 2026-12-02 — **0.11 crash fix (Display Auto-Fit)**: `Looks::fit_for_display` panicked on every show when the
+  look's width was > 980 (`clamp(min = width, max = 980)`); the wide floor is now `min(980).max(width)`.
+  Test `display_auto_fit_never_panics_for_any_width` sweeps widths × screens × fit on/off.
 - 2026-12-02 — **0.11 crash fix (instance takeover)**: `run()` no longer kills a busy Glare — a second copy replaces
   the running one only if it is ≥ 30 s old and unanswered for ~6 s (`instance_responds`, `really_hung`,
   `process_age_secs`); a `--background` launch never replaces anything. `adapt::GRAPHICS_EPOCH` = 2 resets graphics

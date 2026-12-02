@@ -355,7 +355,9 @@ impl Looks {
                 1.0
             };
             let wide_floor = if self.width >= 700.0 {
-                (work_w * 0.48).clamp(m.width, 980.0)
+                // Floor = 48% of the screen (capped at 980), but never below the user's own width.
+                // NOT `.clamp(m.width, 980.0)`: that panics when the width is set above 980.
+                (work_w * 0.48).min(980.0).max(m.width)
             } else {
                 m.width
             };
@@ -724,5 +726,22 @@ mod tests {
         assert_eq!(m.width, 720.0);
         assert!(!m.flipped);
         assert!(m.list_h <= 260.0 - 10.0 - m.gap);
+    }
+
+    #[test]
+    fn display_auto_fit_never_panics_for_any_width() {
+        // 0.11 crashed on every show with width 1048 (clamp min 1048 > max 980).
+        let wide = Looks { width: 1048.0, ..Looks::default() };
+        let m = wide.fit_for_display(1536.0, 816.0, 816.0, 0.0, false);
+        assert!(m.width >= 1048.0 && m.width <= 1536.0 - 24.0);
+        for w in [360.0, 699.0, 700.0, 979.0, 980.0, 981.0, 1048.0, 1400.0, 1600.0, 5000.0] {
+            for (sw, sh) in [(600.0, 1200.0), (1092.0, 582.0), (1536.0, 816.0), (1920.0, 1040.0), (3840.0, 2100.0)] {
+                for fit in [true, false] {
+                    let l = Looks { width: w, fit_to_screen: fit, ..Looks::default() };
+                    let m = l.fit_for_display(sw, sh, sh * 0.7, sh * 0.3, true);
+                    assert!(m.width >= 320.0 && m.width <= 1600.0);
+                }
+            }
+        }
     }
 }
