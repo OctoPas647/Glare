@@ -77,6 +77,9 @@ pub struct Opts {
 static OPTS: OnceLock<Opts> = OnceLock::new();
 static STATE: Mutex<Option<GraphicsState>> = Mutex::new(None);
 static STAGE: AtomicU8 = AtomicU8::new(0);
+/// a stage running on a background thread (graphics built off the UI thread, Quiet Start);
+/// kept apart from `STAGE` so the UI thread's stages can't overwrite or resurrect it
+static OFF_STAGE: AtomicU8 = AtomicU8::new(0);
 static VERIFIED: [AtomicBool; STAGES] = [const { AtomicBool::new(false) }; STAGES];
 /// live capture is running (its frames arrive on a Windows worker thread)
 static LIVE: AtomicBool = AtomicBool::new(false);
@@ -201,6 +204,10 @@ fn current_stage() -> String {
     let s = Stage::from_u8(STAGE.load(Ordering::Acquire));
     if s != Stage::Idle {
         return s.name().into();
+    }
+    let off = Stage::from_u8(OFF_STAGE.load(Ordering::Acquire));
+    if off != Stage::Idle {
+        return off.name().into();
     }
     if LIVE.load(Ordering::Acquire) {
         return "live:active".into();
@@ -384,6 +391,36 @@ impl Drop for StageGuard {
     }
 }
 
+/// Like `enter`, for a stage that runs on a background thread (the graphics built during Quiet
+/// Start) while the UI thread keeps working with its own stages.
+#[must_use]
+pub struct OffThreadStage {
+    stage: Stage,
+    wrote: bool,
+}
+
+pub fn enter_off_thread(stage: Stage) -> OffThreadStage {
+    OFF_STAGE.store(stage as u8, Ordering::Release);
+    let wrote = !VERIFIED[stage as usize].load(Ordering::Acquire);
+    if wrote {
+        let _ = std::fs::create_dir_all(config::data_dir());
+        let _ = std::fs::write(stage_path(), stage.name());
+    }
+    OffThreadStage { stage, wrote }
+}
+
+impl Drop for OffThreadStage {
+    fn drop(&mut self) {
+        OFF_STAGE.store(0, Ordering::Release);
+        if self.wrote {
+            VERIFIED[self.stage as usize].store(true, Ordering::Release);
+            if STAGE.load(Ordering::Acquire) == Stage::Idle as u8 {
+                let _ = std::fs::remove_file(stage_path());
+            }
+        }
+    }
+}
+
 /// Live capture started / stopped. Its frames are produced on a Windows worker thread, so a
 /// crash there counts as a live-capture crash even when the UI thread is idle.
 pub fn live_running(on: bool) {
@@ -403,6 +440,7 @@ pub fn live_running(on: bool) {
 /// Normal exit or Windows shutting down: nothing to report next time.
 pub fn clean_exit() {
     STAGE.store(0, Ordering::Release);
+    OFF_STAGE.store(0, Ordering::Release);
     LIVE.store(false, Ordering::Release);
     let _ = std::fs::remove_file(stage_path());
     let _ = std::fs::remove_file(live_path());

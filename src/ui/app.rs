@@ -40,6 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "settings.rs"]
 mod settings_win;
+#[path = "quiet.rs"]
+mod quiet;
 
 const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_RESULTS: u32 = WM_APP + 3;
@@ -52,7 +54,6 @@ const WM_APP_HOTCACHE: u32 = WM_APP + 12;
 const T_ANIM: usize = 1;
 const T_CARET: usize = 2;
 const T_TRIM: usize = 3;
-const T_STARTUP: usize = 4;
 const T_REMIND: usize = 5;
 const T_AI: usize = 6;
 const T_UPDATE: usize = 7;
@@ -256,7 +257,6 @@ struct App {
     drag: Option<Drag>,
     /// mouse in window pixels, for "light follows the cursor" (None = not over the window)
     light: Option<(f32, f32)>,
-    last_mouse: (f32, f32),
     settings: Option<Box<settings_win::SettingsWin>>,
     /// Quick Keys, shared with the Quick provider (the settings editor changes them live)
     quick_keys: Arc<parking_lot::RwLock<std::collections::BTreeMap<String, String>>>,
@@ -367,6 +367,8 @@ struct App {
     prev_foreground: isize,
     update: Option<update::Update>,
     browser: Arc<browser::BrowserProvider>,
+    /// a manual start opens the bar once the background-built glass arrives (or after `T_GFXWAIT`)
+    show_when_ready: bool,
 }
 
 static mut APP: *mut App = std::ptr::null_mut();
@@ -398,7 +400,11 @@ pub fn run() {
         let out = a.strip_prefix("--selftest=").map(str::to_string).unwrap_or_else(|| format!("{}\\glare-selftest.txt", std::env::var("TEMP").unwrap_or(".".into())));
         std::process::exit(self_test(&out));
     }
-    let background = args.iter().any(|a| a == "--background");
+    let mut steps = quiet::Steps::new();
+    // `--startup` = the sign-in launch (Run key); `--background` = tray only (Start menu shortcut,
+    // older Run entries, startup scripts). Neither opens the bar.
+    let startup = args.iter().any(|a| a == install::STARTUP_ARG);
+    let background = startup || args.iter().any(|a| a == "--background");
     let show_now = args.iter().any(|a| a == "--show");
     // restarted after a crash: the old process still holds the single-instance lock for a moment
     let recovered = args.iter().find_map(|a| a.strip_prefix("--recovered=")).and_then(|p| p.parse::<u32>().ok());
@@ -424,7 +430,22 @@ pub fn run() {
     // single instance: tell a responsive running copy to show itself, or replace a hung one
     unsafe {
         let mut mutex = CreateMutexW(None, true, w!("Local\\Glare.Singleton"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        if exists && background {
+            // A second sign-in/tray launch (two startup entries, the Start menu shortcut): one
+            // look for the running Glare, no waiting and no ping, then exit at once (decision
+            // 145). The running one opens the bar unless it started less than a minute ago.
+            if let Some(h) = find_glare_window() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(1), LPARAM(0));
+            }
+            return;
+        }
+        if exists {
             let mut existing = None;
             for _ in 0..20 {
                 if let Some(h) = find_glare_window() {
@@ -440,15 +461,13 @@ pub fn run() {
                 // is replaced: a busy one (still starting: graphics init, GPU benchmark, a slow
                 // login) must never be killed — that left a graphics breadcrumb behind and the
                 // next start stepped the graphics down for a crash that never happened (0.11).
-                // A --background launch (Run key, LeanStartup) never replaces anything.
-                let alive = background || instance_responds(h, pid) || !really_hung(h, pid);
+                // (A --startup/--background launch never gets here: it never replaces anything.)
+                let alive = instance_responds(h, pid) || !really_hung(h, pid);
                 if alive {
                     if pid != 0 {
                         let _ = AllowSetForegroundWindow(pid);
                     }
-                    // wParam 1: a --background launch (startup task, Start menu shortcut). The running
-                    // one ignores it right after its own start (two startup entries), else shows.
-                    let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(background as usize), LPARAM(0));
+                    let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(0), LPARAM(0));
                     return;
                 }
                 // Unresponsive / hung instance: terminate and take over cleanly so Glare always launches.
@@ -470,6 +489,9 @@ pub fn run() {
         }
         std::mem::forget(mutex);
     }
+    steps.mark("lock");
+    // Quiet Start (decisions 143–154): only what Alt+Space needs now; the rest on the warm-up thread
+    let quiet = !testing && !show_now && recovered.is_none() && quiet::is_quiet_launch(startup, background);
 
     let graphics_note = guard::init();
     let cfg = Config::load();
@@ -479,10 +501,13 @@ pub fn run() {
     let offset = local_utc_offset();
     let store = Arc::new(Store::open(&config::data_dir().join("glare.db"), offset).unwrap_or_else(|_| Store::in_memory()));
 
-    let apps = AppsProvider::new();
-    let settings_prov = settings::SettingsProvider::new();
-    let recent = files::RecentProvider::new();
-    let local_index = LocalIndexProvider::new(cfg.max_file_results);
+    steps.mark("config");
+
+    // providers start empty: Boot Snapshots load on the first open or in the warm-up (decision 153)
+    let apps = AppsProvider::deferred();
+    let settings_prov = settings::SettingsProvider::deferred();
+    let recent = files::RecentProvider::deferred();
+    let local_index = LocalIndexProvider::deferred(cfg.max_file_results);
     let mut engine = Engine::new(store.clone());
     engine.add(apps.clone());
     engine.add(settings_prov.clone());
@@ -495,18 +520,17 @@ pub fn run() {
     engine.add(Arc::new(CommandProvider));
     engine.add(Arc::new(AiRowProvider));
     engine.add(Arc::new(live::LiveProvider::new(cfg.default_city.clone(), cfg.default_currency.clone())));
-    let browser = browser::BrowserProvider::new();
+    let browser = browser::BrowserProvider::deferred();
     engine.add(browser.clone());
-    let (programs_prov, terminal_prov) = add_windows_providers(&mut engine, &apps, &cfg);
+    let (programs_prov, terminal_prov) = add_windows_providers(&mut engine, &apps, &cfg, true);
     engine.add(Arc::new(crate::prefs::GlareSettingsProvider));
     engine.add(Arc::new(live::WebSuggestProvider));
+    // the helper threads start with the first search (decision 154)
     engine.use_threads(qos::search_helpers(), Some(search_thread_init));
     let engine = Arc::new(engine);
     let hot_cache = HotCache::new();
     *crate::search::extra::AI_LABEL.write() = ai::provider_label(&cfg);
-
-    prewarm::start();
-    capture::request_borderless();
+    steps.mark("providers");
 
     let Some(hwnd) = create_window() else {
         log("failed to create Glare window");
@@ -516,7 +540,6 @@ pub fn run() {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
     guard::set_window(hwnd);
-    crash::collect_system_info_later();
     running::start(hwnd);
     spawn_vsync(hwnd);
     log(&qos::describe());
@@ -540,7 +563,6 @@ pub fn run() {
     let theme = Theme::for_looks(&look, windows_dark, win_accent);
     let (out_tx, out_rx) = unbounded::<command::Out>();
     clipboard::start_listening(hwnd);
-    clipboard::prune(&store);
     let motion = super::anim::system_animations_on();
     let mut a = Box::new(App {
         hwnd,
@@ -567,7 +589,6 @@ pub fn run() {
         preview: false,
         drag: None,
         light: None,
-        last_mouse: (0.0, 0.0),
         settings: None,
         anim: look_anim,
         quick_keys: quick_keys.clone(),
@@ -658,63 +679,49 @@ pub fn run() {
         prev_foreground: 0,
         update: None,
         browser,
+        show_when_ready: false,
     });
     unsafe { APP = &mut *a };
 
     let a = app().unwrap();
+    steps.mark("window");
     add_tray_icon(hwnd);
     a.register_hotkey();
-    // graphics are created once, up front, and reused: memory stays flat while you use Glare.
-    // Guarded so any graphics init failure drops smoothly into plain-GDI Emergency Fallback (ADR 0008).
-    let _ = crate::catch::guarded("gfx:init", || a.init_graphics());
-    if a.gfx.is_none() {
-        a.enter_fallback();
+    steps.mark("tray+hotkey");
+    // Graphics are created once and reused (flat memory), but never on this thread at start: the
+    // driver can take half a minute while Windows signs in, and a window that doesn't answer
+    // stalls other programs (decision 143). A manual start builds them right away on their own
+    // thread; a sign-in start leaves them to the warm-up. Failure → Emergency Fallback (ADR 0008).
+    if !quiet {
+        a.request_gfx();
     }
-
-    // Warm the Hot Query Cache right away from Boot Snapshots so frequent queries hit RAM immediately
-    spawn_hot_warm(engine.clone(), store.clone(), hot_cache.clone(), hwnd);
-
-    // Single startup refresh pass on EcoQoS: refresh apps + import Windows history, and build the
-    // Local File Index once (no continuous watcher/crawler).
-    let hwnd_val = hwnd.0 as isize;
-    let st = store.clone();
-    let ap = apps.clone();
-    let eng_a = engine.clone();
-    let hc_a = hot_cache.clone();
-    apps.refresh_if_stale(Duration::ZERO, move || {
-        tools::set_known_exes(ap.apps().iter().filter_map(|a| a.exe.clone()).collect());
-        let (ua, typed) = crate::switches::with(|s| (s.import_userassist, s.import_typed));
-        if ua && st.meta("imported_userassist").is_none() {
-            let n = import::import_userassist(&st, &ap.apps());
-            st.set_meta("imported_userassist", &n.to_string());
-        }
-        if typed {
-            import::import_typed_history(&st);
-        }
-        st.maintenance();
-        spawn_hot_warm(eng_a, st, hc_a, HWND(hwnd_val as _));
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd_val as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
-        }
-    });
-    let eng_i = engine.clone();
-    let st_i = store.clone();
-    let hc_i = hot_cache.clone();
-    local_index.build_once(a.cfg.excluded_paths.clone(), a.cfg.index_paths.clone(), move |n| {
-        log(&format!("local file index ready: {n} items"));
-        spawn_hot_warm(eng_i, st_i, hc_i, HWND(hwnd_val as _));
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd_val as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
-        }
+    let gfx_for_warmup = if quiet { Some(a.gfx_params()) } else { None };
+    quiet::spawn_warmup(quiet::Warm {
+        quiet,
+        started: steps.started(),
+        gfx: gfx_for_warmup,
+        hwnd: hwnd.0 as isize,
+        engine: engine.clone(),
+        store: store.clone(),
+        hot_cache: hot_cache.clone(),
+        apps: apps.clone(),
+        settings_prov: a.settings_prov.clone(),
+        recent: a.recent.clone(),
+        browser: a.browser.clone(),
+        programs_prov: a.programs_prov.clone(),
+        terminal_prov: a.terminal_prov.clone(),
+        local_index: local_index.clone(),
+        excluded: a.cfg.excluded_paths.clone(),
+        index_paths: a.cfg.index_paths.clone(),
+        prewarm_top: a.cfg.prewarm_top_apps,
     });
     unsafe {
-        SetTimer(Some(hwnd), T_STARTUP, 45_000, None);
         SetTimer(Some(hwnd), T_REMIND, 5_000, None);
         SetTimer(Some(hwnd), T_AI, 60_000, None);
-        SetTimer(Some(hwnd), T_UPDATE, 90_000, None);
     }
 
     log(&format!("started {} | graphics: {} | hotkey {}: {}", update::version(), a.level.label(), a.cfg.hotkey, if a.hotkey_ok { "ok" } else { "taken" }));
+    log(&format!("startup ({}): {}", if quiet { "Quiet Start, warm-up waits for the PC to settle" } else { "normal" }, steps.line()));
     if let Some(report) = guard::take_unseen_report() {
         let st = guard::state();
         let level = if st.level == Level::Full { String::new() } else { format!(" Graphics now: {}.", st.level.label()) };
@@ -724,7 +731,15 @@ pub fn run() {
         system::notify(hwnd, "Glare", &n);
     }
     if show_now || (!background && recovered.is_none()) {
-        a.show();
+        if a.gfx.is_none() && quiet::gfx_pending() {
+            // the glass is being built: open with it as soon as it's ready, or plain after 2 s
+            a.show_when_ready = true;
+            unsafe {
+                SetTimer(Some(hwnd), quiet::T_GFXWAIT, 2_000, None);
+            }
+        } else {
+            a.show();
+        }
     }
     if showtest {
         SHOWTEST.store(true, Ordering::Relaxed);
@@ -994,7 +1009,7 @@ fn self_test(out: &str) -> i32 {
     engine.add(Arc::new(CommandProvider));
     engine.add(Arc::new(AiRowProvider));
     engine.add(Arc::new(live::LiveProvider::new("Sofia".into(), "EUR".into())));
-    add_windows_providers(&mut engine, &apps, &Config::default());
+    add_windows_providers(&mut engine, &apps, &Config::default(), false);
     let br = browser::BrowserProvider::new();
     br.load_now();
     let _ = writeln!(r, "[INFO] browsers: {} bookmarks/history entries", br.count());
@@ -1220,10 +1235,11 @@ fn self_test(out: &str) -> i32 {
 
 /// Version B: Everything, WizTree/drives, programs (uninstall), services & processes, devices,
 /// system info, Terminal/WSL/startup/env/emoji.
-fn add_windows_providers(engine: &mut Engine, apps: &Arc<AppsProvider>, cfg: &Config) -> (Arc<programs::ProgramsProvider>, Arc<terminal::TerminalProvider>) {
+/// `deferred`: Quiet Start (no Boot Snapshot read, no refresh thread until the warm-up).
+fn add_windows_providers(engine: &mut Engine, apps: &Arc<AppsProvider>, cfg: &Config, deferred: bool) -> (Arc<programs::ProgramsProvider>, Arc<terminal::TerminalProvider>) {
     engine.add(everything::EverythingProvider::new(cfg.excluded_paths.clone(), cfg.max_file_results));
     engine.add(tools::shared());
-    let programs_prov = programs::ProgramsProvider::new(apps.clone());
+    let programs_prov = if deferred { programs::ProgramsProvider::deferred(apps.clone()) } else { programs::ProgramsProvider::new(apps.clone()) };
     engine.add(programs_prov.clone());
     engine.add(Arc::new(services::ServicesProvider));
     engine.add(Arc::new(services::CpuProvider));
@@ -1231,7 +1247,7 @@ fn add_windows_providers(engine: &mut Engine, apps: &Arc<AppsProvider>, cfg: &Co
     engine.add(Arc::new(devices::SlowDevicesProvider));
     engine.add(Arc::new(sysinfo::SysInfoProvider));
     engine.add(Arc::new(sysinfo::WifiProvider));
-    let terminal_prov = terminal::TerminalProvider::new();
+    let terminal_prov = if deferred { terminal::TerminalProvider::deferred() } else { terminal::TerminalProvider::new() };
     engine.add(terminal_prov.clone());
     (programs_prov, terminal_prov)
 }
@@ -1393,30 +1409,48 @@ fn spawn_hot_warm(engine: Arc<Engine>, store: Arc<Store>, hot_cache: Arc<HotCach
     let spawned = std::thread::Builder::new().name("glare-hotcache".into()).spawn(move || {
         util::com_init_mta();
         qos::background();
-        loop {
-            HOT_WARM_AGAIN.store(false, Ordering::Release);
-            let _ = crate::catch::guarded("hotcache", || {
-                let queries = store.top_queries(hotcache::MAX_HOT_QUERIES);
-                let preload = hot_cache.warm(&engine, &store, &queries);
-                for r in preload.iter().take(12) {
-                    if let Action::LaunchApp { parsing, exe: None } = &r.action {
-                        running::prefetch(parsing);
-                    }
-                }
-                *HOT_PRELOAD.lock() = preload;
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_HOTCACHE, WPARAM(0), LPARAM(0));
-                }
-            });
-            if !HOT_WARM_AGAIN.swap(false, Ordering::AcqRel) {
-                break;
-            }
-        }
-        HOT_WARMING.store(false, Ordering::Release);
+        hot_warm_held(&engine, &store, &hot_cache, hv);
     });
     if spawned.is_err() {
         HOT_WARMING.store(false, Ordering::Release);
     }
+}
+
+/// Warm the Hot Query Cache on the calling thread (the warm-up thread, decision 152).
+fn hot_warm_now(engine: &Engine, store: &Store, hot_cache: &HotCache, hv: isize) {
+    if !crate::switches::with(|s| s.hot_cache) {
+        hot_cache.invalidate();
+        return;
+    }
+    if HOT_WARMING.swap(true, Ordering::AcqRel) {
+        HOT_WARM_AGAIN.store(true, Ordering::Release);
+        return;
+    }
+    hot_warm_held(engine, store, hot_cache, hv);
+}
+
+/// The warming loop; the caller holds `HOT_WARMING`, released here.
+fn hot_warm_held(engine: &Engine, store: &Store, hot_cache: &HotCache, hv: isize) {
+    loop {
+        HOT_WARM_AGAIN.store(false, Ordering::Release);
+        let _ = crate::catch::guarded("hotcache", || {
+            let queries = store.top_queries(hotcache::MAX_HOT_QUERIES);
+            let preload = hot_cache.warm(engine, store, &queries);
+            for r in preload.iter().take(12) {
+                if let Action::LaunchApp { parsing, exe: None } = &r.action {
+                    running::prefetch(parsing);
+                }
+            }
+            *HOT_PRELOAD.lock() = preload;
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_HOTCACHE, WPARAM(0), LPARAM(0));
+            }
+        });
+        if !HOT_WARM_AGAIN.swap(false, Ordering::AcqRel) {
+            break;
+        }
+    }
+    HOT_WARMING.store(false, Ordering::Release);
 }
 
 fn spawn_search_worker(
@@ -1970,6 +2004,11 @@ impl App {
         log(&format!("showtest: step {step}"));
         match step {
             0 => {
+                if self.gfx.is_none() && quiet::gfx_pending() {
+                    // the glass is still being built off the UI thread: try again next tick
+                    SHOWTEST_STEP.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
                 if !self.visible {
                     self.show();
                 }
@@ -2201,6 +2240,7 @@ impl App {
                     self.icon_pending.clear();
                     self.gfx = Some(g);
                     self.exit_fallback();
+                    quiet::gfx_made_here();
                 }
                 Err(e) => {
                     log(&format!("graphics init failed: {e:?}; falling back to plain GDI"));
@@ -2702,8 +2742,13 @@ impl App {
         }
         let reopening = self.closing.take().is_some();
         let _stage = guard::enter(Stage::Show);
-        self.browser.refresh_if_stale();
-        self.recent.refresh_if_stale(Duration::from_secs(120));
+        if quiet::warmed() {
+            self.browser.refresh_if_stale();
+            self.recent.refresh_if_stale(Duration::from_secs(120));
+        } else {
+            // opened before the warm-up: the Boot Snapshots now (a few ms), refreshes later (decision 153)
+            self.load_snapshots();
+        }
         unsafe {
             let fg = GetForegroundWindow();
             if fg != self.hwnd && Some(fg) != self.fallback_hwnd {
@@ -2740,7 +2785,17 @@ impl App {
                 let (w, h) = ((wd * self.scale).round() as i32, (hd * self.scale).round() as i32);
                 self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
                 if self.device_losses <= 6 && self.safe_show < 2 {
-                    self.ensure_gfx(w as u32, h as u32);
+                    if self.gfx.is_none() {
+                        self.adopt_built_gfx();
+                    }
+                    if self.gfx.is_none() && quiet::gfx_pending() {
+                        // the glass isn't built yet (Quiet Start): open plain now, never wait for
+                        // the driver here; the next open has the glass (decision 150)
+                        self.request_gfx();
+                        self.enter_fallback();
+                    } else {
+                        self.ensure_gfx(w as u32, h as u32);
+                    }
                 } else {
                     self.enter_fallback();
                 }
@@ -2822,12 +2877,14 @@ impl App {
             SetTimer(Some(self.hwnd), T_CARET, 530, None);
             self.start_anim();
         }
-        let apps = self.apps.clone();
-        let hv = self.hwnd.0 as isize;
-        let every = Duration::from_secs(crate::switches::with(|s| s.apps_refresh_min.max(1)) as u64 * 60);
-        apps.refresh_if_stale(every, move || unsafe {
-            let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
-        });
+        if quiet::warmed() {
+            let apps = self.apps.clone();
+            let hv = self.hwnd.0 as isize;
+            let every = Duration::from_secs(crate::switches::with(|s| s.apps_refresh_min.max(1)) as u64 * 60);
+            apps.refresh_if_stale(every, move || unsafe {
+                let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+            });
+        }
         if !reopening {
             self.search();
         }
@@ -4501,16 +4558,12 @@ impl App {
             return;
         }
         if let Some((_, i)) = self.hit.rows.iter().find(|(r, _)| pt(r)).cloned() {
-            if self.selected == i || double {
-                self.selected = i;
-                self.execute(false, false);
-            } else {
-                self.selected = i;
-                self.navigated = true;
-                self.update_echo();
-                self.retarget(false);
-                self.render();
-            }
+            // one click opens the row, exactly like arrows to it + Enter (decision 149);
+            // the second click of a double-click lands while closing and is swallowed
+            let _ = double;
+            self.selected = i;
+            self.navigated = true;
+            self.execute(false, false);
             return;
         }
         let ta = view::text_area();
@@ -4561,8 +4614,6 @@ impl App {
             self.drag_to(c);
             return;
         }
-        let moved = (x - self.last_mouse.0).abs() + (y - self.last_mouse.1).abs() > 0.5;
-        self.last_mouse = (x, y);
         let b = view::bar_rect();
         let in_bar = x >= b.left - 4.0 && x <= b.right + 4.0 && y >= b.top - 4.0 && y <= b.bottom + 4.0;
         if in_bar != self.mouse_in_bar {
@@ -4582,17 +4633,8 @@ impl App {
             self.hover = h;
             redraw = true;
         }
-        // Looks → Mouse → Hover moves the selection: only real mouse movement, so a resting
-        // mouse never fights the arrow keys
-        if self.look.hover_selects && moved && self.menu.is_none() {
-            if let Some(i) = h.filter(|i| *i != self.selected) {
-                self.selected = i;
-                self.navigated = true;
-                self.update_echo();
-                self.retarget(false);
-                redraw = true;
-            }
-        }
+        // the mouse only draws the Hover Highlight: it never moves the Selection and never
+        // scrolls the List (decision 147)
         if redraw {
             self.render();
         }
@@ -4616,7 +4658,6 @@ impl App {
     fn wheel(&mut self, delta: i16) {
         let max = (view::content_height(&self.lines, &self.results) - self.view_height()).max(0.0);
         let t = (self.scroll.target - delta as f32 / 120.0 * view::m().row_h * 1.5).clamp(0.0, max);
-        self.last_mouse = (f32::NAN, f32::NAN); // the List moved under the mouse: no hover-select until it moves
         self.scroll.to(t);
         self.start_anim();
     }
@@ -4925,6 +4966,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             PostQuitMessage(0);
             LRESULT(0)
         }
+        quiet::WM_APP_GFX => {
+            a.on_gfx_built();
+            LRESULT(0)
+        }
+        quiet::WM_APP_WARMED => {
+            a.on_warmed();
+            LRESULT(0)
+        }
         WM_APP_RELOAD => {
             tools::set_known_exes(a.apps.apps().iter().filter_map(|x| x.exe.clone()).collect());
             if a.visible {
@@ -4978,12 +5027,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let _ = SetTimer(Some(hwnd), T_UPDATE, hours * 3600 * 1000, None);
                     spawn_update_check(hwnd, false);
                 }
-                T_STARTUP => {
-                    let _ = KillTimer(Some(hwnd), T_STARTUP);
-                    for l in a.store.top_launched(a.cfg.prewarm_top_apps, "app:") {
-                        if let Some(p) = l.path {
-                            prewarm::request(&p);
-                        }
+                quiet::T_GFXWAIT => {
+                    let _ = KillTimer(Some(hwnd), quiet::T_GFXWAIT);
+                    if std::mem::take(&mut a.show_when_ready) {
+                        a.show(); // still no glass: open plain now (decision 150)
                     }
                 }
                 _ => {}

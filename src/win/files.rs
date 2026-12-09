@@ -257,20 +257,56 @@ pub struct RecentProvider {
     entries: parking_lot::RwLock<Arc<Vec<RecentEntry>>>,
     loaded: parking_lot::RwLock<Option<std::time::Instant>>,
     loading: AtomicBool,
+    snap: AtomicBool,
 }
 
 impl RecentProvider {
     pub fn new() -> Arc<RecentProvider> {
-        let dir = format!("{}\\Microsoft\\Windows\\Recent", std::env::var("APPDATA").unwrap_or_default());
-        let cached = super::index::load_cache::<Vec<RecentEntry>>("recent-cache").map(prepare_recent).unwrap_or_default();
-        let p = Arc::new(RecentProvider {
-            dir,
-            entries: parking_lot::RwLock::new(Arc::new(cached)),
-            loaded: parking_lot::RwLock::new(None),
-            loading: AtomicBool::new(false),
-        });
+        let p = Self::deferred();
+        p.load_snapshot();
         p.refresh_if_stale(std::time::Duration::ZERO);
         p
+    }
+
+    /// Quiet Start: nothing read from disk until `load_snapshot` / the warm-up.
+    pub fn deferred() -> Arc<RecentProvider> {
+        let dir = format!("{}\\Microsoft\\Windows\\Recent", std::env::var("APPDATA").unwrap_or_default());
+        Arc::new(RecentProvider {
+            dir,
+            entries: parking_lot::RwLock::new(Arc::new(Vec::new())),
+            loaded: parking_lot::RwLock::new(None),
+            loading: AtomicBool::new(false),
+            snap: AtomicBool::new(false),
+        })
+    }
+
+    /// Load the Boot Snapshot once.
+    pub fn load_snapshot(&self) {
+        if self.snap.swap(true, Ordering::SeqCst) || self.loaded.read().is_some() {
+            return;
+        }
+        let cached = super::index::load_cache::<Vec<RecentEntry>>("recent-cache").map(prepare_recent).unwrap_or_default();
+        if self.loaded.read().is_none() {
+            *self.entries.write() = Arc::new(cached);
+        }
+    }
+
+    /// Rescan now on the calling thread (the warm-up thread).
+    pub fn refresh_blocking(&self) {
+        if self.loading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.refresh_body();
+    }
+
+    fn refresh_body(&self) {
+        let list = scan_recent(&self.dir);
+        super::index::save_cache("recent-cache", &list);
+        let list = prepare_recent(list);
+        *self.entries.write() = Arc::new(list);
+        *self.loaded.write() = Some(std::time::Instant::now());
+        self.snap.store(true, Ordering::SeqCst);
+        self.loading.store(false, Ordering::SeqCst);
     }
 
     pub fn refresh_if_stale(self: &Arc<Self>, max_age: std::time::Duration) {
@@ -285,12 +321,7 @@ impl RecentProvider {
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("glare-recent".into()).spawn(move || {
             lower_thread_io_priority();
-            let list = scan_recent(&me.dir);
-            super::index::save_cache("recent-cache", &list);
-            let list = prepare_recent(list);
-            *me.entries.write() = Arc::new(list);
-            *me.loaded.write() = Some(std::time::Instant::now());
-            me.loading.store(false, Ordering::SeqCst);
+            me.refresh_body();
         });
         if spawned.is_err() {
             self.loading.store(false, Ordering::SeqCst);

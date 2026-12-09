@@ -53,16 +53,13 @@ pub fn remember_main_thread() {
     }
 }
 
-/// Gather GPU/driver/monitor/system details once, on a background thread, so a crash report
-/// never has to talk to the GPU driver while the process is falling over.
-pub fn collect_system_info_later() {
-    std::thread::Builder::new()
-        .name("glare-sysinfo".into())
-        .spawn(|| {
-            crate::win::util::com_init_mta();
-            let _ = SYSINFO.set(system_info());
-        })
-        .ok();
+/// Gather GPU/driver/monitor/system details once, ahead of time, so a crash report never has to
+/// talk to the GPU driver while the process is falling over. Runs on the warm-up thread
+/// (decision 152).
+pub fn collect_system_info_now() {
+    if SYSINFO.get().is_none() {
+        let _ = SYSINFO.set(system_info());
+    }
 }
 
 fn system_info() -> String {

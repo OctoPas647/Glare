@@ -39,18 +39,57 @@ fn prepare_settings(mut list: Vec<SettingEntry>) -> Vec<SettingEntry> {
 pub struct SettingsProvider {
     entries: RwLock<Arc<Vec<SettingEntry>>>,
     loading: AtomicBool,
+    snap: AtomicBool,
 }
 
 impl SettingsProvider {
     pub fn new() -> Arc<SettingsProvider> {
-        let build = windows_build();
-        let initial = super::index::load_cache::<IndexCache>("settings-all")
-            .filter(|c| c.build == build && !c.entries.is_empty())
-            .map(|c| prepare_settings(c.entries))
-            .unwrap_or_else(|| prepare_settings(builtin()));
-        let p = Arc::new(SettingsProvider { entries: RwLock::new(Arc::new(initial)), loading: AtomicBool::new(false) });
+        let p = Self::deferred();
+        p.load_snapshot();
         p.refresh_async();
         p
+    }
+
+    /// Quiet Start: the built-in list only (no disk) until `load_snapshot` / the warm-up.
+    pub fn deferred() -> Arc<SettingsProvider> {
+        Arc::new(SettingsProvider { entries: RwLock::new(Arc::new(prepare_settings(builtin()))), loading: AtomicBool::new(false), snap: AtomicBool::new(false) })
+    }
+
+    /// Load the Boot Snapshot once.
+    pub fn load_snapshot(&self) {
+        use std::sync::atomic::Ordering;
+        if self.snap.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let build = windows_build();
+        if let Some(c) = super::index::load_cache::<IndexCache>("settings-all").filter(|c| c.build == build && !c.entries.is_empty()) {
+            let list = prepare_settings(c.entries);
+            if !self.loading.load(Ordering::SeqCst) {
+                *self.entries.write() = Arc::new(list);
+            }
+        }
+    }
+
+    /// Rebuild now on the calling thread (the warm-up thread).
+    pub fn refresh_blocking(&self) {
+        if self.loading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.refresh_body();
+    }
+
+    fn refresh_body(&self) {
+        let mut all = builtin();
+        all.extend(cached_or_scan_settings_index());
+        all.extend(control_panel_items());
+        // de-duplicate by title+target
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|e| seen.insert(format!("{}|{}", e.title.to_lowercase(), e.target.to_lowercase())));
+        super::index::save_cache("settings-all", &IndexCache { build: windows_build(), entries: all.clone() });
+        let all = prepare_settings(all);
+        *self.entries.write() = Arc::new(all);
+        self.snap.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.loading.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn refresh_async(self: &Arc<Self>) {
@@ -61,16 +100,7 @@ impl SettingsProvider {
         let spawned = std::thread::Builder::new().name("glare-settings".into()).spawn(move || {
             com_init_sta();
             lower_thread_io_priority();
-            let mut all = builtin();
-            all.extend(cached_or_scan_settings_index());
-            all.extend(control_panel_items());
-            // de-duplicate by title+target
-            let mut seen = std::collections::HashSet::new();
-            all.retain(|e| seen.insert(format!("{}|{}", e.title.to_lowercase(), e.target.to_lowercase())));
-            super::index::save_cache("settings-all", &IndexCache { build: windows_build(), entries: all.clone() });
-            let all = prepare_settings(all);
-            *me.entries.write() = Arc::new(all);
-            me.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+            me.refresh_body();
         });
         if spawned.is_err() {
             self.loading.store(false, std::sync::atomic::Ordering::SeqCst);

@@ -80,6 +80,9 @@ fn create_start_menu_shortcut(exe: &std::path::Path) -> windows::core::Result<()
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const ENTRY_NAME: &str = "Glare";
+/// The sign-in launch (Run key): `--startup` = Quiet Start (decision 144). Older entries said
+/// `--background`; `ensure_startup_registered` rewrites them (Task Manager's on/off is kept).
+pub const STARTUP_ARG: &str = "--startup";
 
 fn startup_exe() -> std::path::PathBuf {
     let installed = installed_exe();
@@ -169,7 +172,7 @@ fn write_run_entry(exe: &std::path::Path) {
         {
             return;
         }
-        let v = wide(&format!("\"{}\" --background", exe.to_string_lossy()));
+        let v = wide(&format!("\"{}\" {STARTUP_ARG}", exe.to_string_lossy()));
         let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
         let _ = RegSetValueExW(hk, &HSTRING::from(ENTRY_NAME), None, REG_SZ, Some(bytes));
         let _ = RegCloseKey(hk);
@@ -227,7 +230,7 @@ pub fn set_autostart(on: bool) {
 /// disable (`StartupApproved\Run`).
 pub fn ensure_startup_registered() {
     let target = startup_exe();
-    let expected = format!("\"{}\" --background", target.to_string_lossy());
+    let expected = format!("\"{}\" {STARTUP_ARG}", target.to_string_lossy());
     match read_run_entry() {
         None => {
             write_run_entry(&target);

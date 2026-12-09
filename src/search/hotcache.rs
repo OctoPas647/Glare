@@ -72,7 +72,9 @@ impl HotCache {
             if q.is_empty() || !is_cacheable(&q) {
                 continue;
             }
-            let fast = engine.search_fast(&q, &cancel);
+            // one thread, the caller's (background) one: warming never wakes the high-priority
+            // search helpers (decision 154); results are identical to the parallel pass
+            let fast = engine.search(&q, false, &cancel);
             let results = engine.rank(&q, fast);
             let entry = build_entry(&q, raw, results, engine.has_slow(&q), store);
             for r in entry.results.iter().take(3) {

@@ -1,7 +1,8 @@
 # Glare — code map (what is where, and how it works)
 
 **Read this first before changing Glare.** It describes the code as it is on `main` (0.11 =
-stability, startup, display auto-fit & speed, 2026-12-02; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+stability, startup, display auto-fit & speed, 2026-12-02, plus the Quiet Start & hover change of
+2026-12-09 on branch `quiet-start`; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -50,29 +51,46 @@ No UI framework, no async runtime, no HTTP crate (WinHTTP is used).
 ## 2. Process lifecycle — `src/ui/app.rs::run()` (line ~255)
 
 1. Per-monitor DPI v2, COM STA, `qos::ui()` on the UI thread, parse args (`--selftest=`, `--showtest`, `--crashtest`,
-   `--background`, `--recovered=<pid>`).
+   `--startup` (the Run key: sign-in launch), `--background` (tray only: Start menu shortcut, older Run entries),
+   `--show`, `--recovered=<pid>`). `quiet::Steps` starts timing the start (decision 146).
 2. `guard::install` — panic hook + unhandled-exception filter + graphics breadcrumbs.
 3. Install/handoff (`win::install`): a new Glare.exe asks the running one to quit
-   (`WM_APP_QUIT`), copies itself to `%LOCALAPPDATA%\Programs\Glare`, Start menu shortcut.
-   Single-instance lock; a second start just posts `WM_APP_SHOW`. It replaces the running copy only when that one
-   is really hung (≥ 30 s old, no answer for ~6 s); `--background` launches never replace (decision 142).
-4. `Config::load()` (§7), `Store::open(%LOCALAPPDATA%\Glare\glare.db)`.
-5. Build the `Engine` and add providers (order matters only for ties):
+   (`WM_APP_QUIT`), copies itself to `%LOCALAPPDATA%\Programs\Glare`, Start menu shortcut; `ensure_startup_registered`
+   rewrites an old `--background` Run entry to `--startup` (Task Manager's on/off kept).
+   Single-instance lock. A second `--startup`/`--background` copy does one `find_glare_window`, posts `WM_APP_SHOW`
+   (wParam 1: ignored in the running copy's first minute) and exits at once — no waiting, no ping (decision 145).
+   Any other second start posts `WM_APP_SHOW`; it replaces the running copy only when that one is really hung
+   (≥ 30 s old, no answer for ~6 s, decision 142).
+4. **Quiet Start?** `quiet::is_quiet_launch`: `--startup`, or `--background` less than 3 min after Windows started
+   (never in tests, `--show` or a crash restart). Decisions 143–154.
+5. `Config::load()` (§7), `Store::open(%LOCALAPPDATA%\Glare\glare.db)`.
+6. Build the `Engine` and add providers (order matters only for ties):
    Apps, Settings, Recent, Files, Quick, Clipboard, Command, AiRow, Live, Browser, then
-   `add_windows_providers` (Everything, programs/uninstall, services, devices, sysinfo, terminal, tools),
-   then `engine.use_threads(qos::search_helpers(), search_thread_init)` (helper pool, §3).
-6. `prewarm::start()` (one low-I/O-priority thread).
+   `add_windows_providers(.., deferred = true)` (Everything, programs/uninstall, services, devices, sysinfo, terminal, tools).
+   The snapshot providers are made with `deferred()`: empty, no disk read, no refresh thread (decision 153).
+   `engine.use_threads(qos::search_helpers(), search_thread_init)` only records the count: the helper threads start on
+   the first `search_fast` (decision 154, §3).
 7. `create_window()` — `WS_POPUP`, `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
    (no taskbar button, drawn only through DirectComposition).
-8. Workers: `running::start` (`glare-windows`, open-window snapshots), `spawn_vsync`
-   (`glare-vsync`, animation pacing), `spawn_search_worker` (thread `glare-search`, + helpers
-   `glare-search-1..3`), `spawn_icon_worker` (`glare-icons`), clipboard listener, PowerShell runner.
-   `log(qos::describe())` writes the CPU layout to glare.log.
-9. `init_graphics()` → `Gfx::new` once at start (flat memory, ADR 0003) → `pick_tier()`.
-10. Tray icon, hotkey (`register_hotkey`, fallback `Ctrl+Alt+Space` + retry timer `T_HOTKEY`),
-    imports on a thread (UserAssist, typed history), reminder/update timers.
-11. Message loop. `wndproc` → `catch::guarded("window", handle_message)` so one bad message can't
-    kill the app.
+8. Workers (all idle until asked): `running::start` (`glare-windows`, open-window snapshots), `spawn_vsync`
+   (`glare-vsync`, animation pacing), `spawn_search_worker` (thread `glare-search`), `spawn_icon_worker`
+   (`glare-icons`), `glare-peek`, clipboard listener, PowerShell runner. `log(qos::describe())` writes the CPU layout.
+9. Tray icon, hotkey (`register_hotkey`, fallback `Ctrl+Alt+Space` + retry timer `T_HOTKEY`), reminder/AI timers.
+10. **Graphics are never created on the UI thread at start** (the 2026-12-09 log showed the driver blocking it for
+    28 s at sign-in, decision 143). Normal start: `request_gfx()` builds them on `glare-gfx`; a bar that should open
+    at once waits for them (`show_when_ready`, `T_GFXWAIT` 2 s, then plain). Quiet Start: the warm-up builds them.
+    Either way `quiet::build_and_post` → `WM_APP_GFX` → `on_gfx_built` / `adopt_built_gfx` (fonts, `measure_pc`,
+    tier). Failure → Emergency Fallback (ADR 0008).
+11. `quiet::spawn_warmup` — **one** thread `glare-warmup` (COM STA, `lower_thread_io_priority` = EcoQoS + background
+    CPU/disk/memory priority). Quiet Start first waits in `wait_until_settled` (≥ 60 s since start, then 5 s in a row
+    under 25 % CPU via `GetSystemTimes`, 5 min at the latest). Then one task at a time, each timed: Boot Snapshots →
+    graphics (+ `capture::request_borderless`) → apps (`refresh_blocking`, known exes, UserAssist/typed imports,
+    `store.maintenance`) → settings → programs → terminal → recent → browsers → Local File Index (`build_blocking`) →
+    system info for crash reports + clipboard prune → Hot Cache (`hot_warm_now`, once) → prewarm top apps
+    (`prewarm::warm_now`). Then `WARMED`, `WM_APP_RELOAD`, `WM_APP_WARMED` (→ `on_warmed`: update check now, then
+    `T_UPDATE` on its schedule) and one `warm-up after N s: …` line in glare.log.
+12. `startup (…): lock · config · providers · window · tray+hotkey · total` line in glare.log, then the message loop.
+    `wndproc` → `catch::guarded("window", handle_message)` so one bad message can't kill the app.
 
 Global state: one `App` struct behind `static mut APP` (UI thread only). Workers talk to it only by
 channels + `PostMessageW(WM_APP_*)`.
@@ -85,7 +103,9 @@ channels + `PostMessageW(WM_APP_*)`.
 | `WM_APP_RESULTS` | search worker posted results |
 | `WM_APP_ICON` | icon worker posted pixels (or skipped stale generation) |
 | `WM_APP_PEEK` (WM_APP+11) | off-UI-thread `glare-peek` worker finished building Peek / preview pane metadata |
-| `WM_APP_HOTCACHE` (WM_APP+12) | `glare-hotcache` finished warming frequent queries; UI queues low-priority icon preloads |
+| `WM_APP_HOTCACHE` (WM_APP+12) | `glare-hotcache` / the warm-up finished warming frequent queries; UI queues low-priority icon preloads |
+| `quiet::WM_APP_GFX` (WM_APP+13) | graphics built off the UI thread are waiting in `GFX_SLOT`: adopt now, or at the next open while the plain bar is on screen |
+| `quiet::WM_APP_WARMED` (WM_APP+14) | the warm-up finished: update check + `T_UPDATE` schedule |
 | `WM_APP_TRAY`, `WM_APP_RELOAD`, `WM_APP_UPDATE`, `WM_APP_REPORT`, `WM_APP_QUIT` | tray, app/index list reloaded, update found, crash report ready, quit |
 | `WM_APP_TICK` (WM_APP+10) | one animation frame, posted by `glare-vsync` once per monitor refresh (coalesced by `TICK_QUEUED`) |
 | `T_ANIM` | 8 ms animation tick only when the vsync thread couldn't start; otherwise a 50 ms safety net that ticks only if no frame came for 40 ms |
@@ -94,7 +114,8 @@ channels + `PostMessageW(WM_APP_*)`.
 | `T_TRIM` | 1.5 s after hide: drop big thumbnails only |
 | `T_FOCUS` (250 ms) | only while the bar is open *without* keyboard focus (`take_focus` failed): `check_focus` hides it when the foreground window changes, or after 8 s unless the mouse is on it |
 | `T_ENTER` (1500 ms) | Committed Enter (Smart Wait) timeout: executes whatever current result is available if slow providers haven't finished |
-| `T_STARTUP`, `T_REMIND`, `T_AI`, `T_UPDATE`, `T_HOTKEY`, `T_SHOWTEST` | startup work, reminders, AI idle stop, update check, hotkey retry, CI show test |
+| `quiet::T_GFXWAIT` (2 s) | a normal start that should open the bar gave up waiting for the glass: open plain |
+| `T_REMIND`, `T_AI`, `T_UPDATE`, `T_HOTKEY`, `T_SHOWTEST` | reminders, AI idle stop, update check (set by `on_warmed`), hotkey retry, CI show test (step 0 waits while the glass is being built) |
 
 ---
 
@@ -111,6 +132,11 @@ channels + `PostMessageW(WM_APP_*)`.
   profile is used. `bar_position()` = top-left corner (preview), the dragged spot for this monitor
   (`cfg.positions`), or centred at `look.top`.
 - Remembers the foreground window (`prev_foreground`, for clipboard paste-back).
+- **Before the warm-up** (`!quiet::warmed()`): no browser/recent/app refreshes on open; `load_snapshots()` reads the
+  Boot Snapshots once on a short-lived `glare-snapshots` thread, then posts `WM_APP_RELOAD` (decision 153).
+- **Graphics**: `adopt_built_gfx()` first (graphics built off the UI thread); still none and `quiet::gfx_pending()` →
+  `request_gfx()` + `enter_fallback()`: this open is the plain Emergency Fallback bar, the next has the glass
+  (decision 150). After that, `ensure_gfx` as before (resize; synchronous rebuild after a device loss).
 - **Position**: monitor under the mouse (`MonitorFromPoint(GetCursorPos)`), DPI of that monitor,
   horizontally centred in its work area, top at **20 % of the work-area height** minus `MARGIN`.
   Window is always the *full* size (`view::window_size_dip()` = 792 × 572 DIP); what you see is
@@ -142,7 +168,7 @@ scroll spring.
   filter Ctrl+1–4).
   1. **fast pass**: `engine.search_fast(q)` — the accepting non-slow providers are dealt
      round-robin over the worker + its helper pool (`search/pool.rs`, persistent threads, 0–3 of
-     them by `qos::search_helpers()`), results put back in provider order (identical ranking to one
+     them by `qos::search_helpers()`, started by the first `search_fast`, decision 154), results put back in provider order (identical ranking to one
      thread; unit test `parallel_fast_pass_matches_one_thread`) → `engine.rank` → post.
   2. **slow pass** (index, Everything, network): waits 110 ms of no typing (debounce), then
      `engine.search(q, slow=true)` — slow providers **in parallel with `std::thread::scope`** when the
@@ -281,9 +307,11 @@ repeats/s.) Mouse wheel: `wheel()`.
 
 ### Hover, dragging (Looks → Mouse / Position)
 `mouse_move` / `mouse_leave` with `TrackMouseEvent`. `look.buttons` = hover / always / never drives
-the `chips` spring. `row_hover` → `Frame.row_hover`. `hover_selects` moves the selection only when
-the mouse really moved (`last_mouse`; the wheel resets it). `light_follows` stores `light` (px) and
-redraws. Dragging: `in_drag_zone` = the bar's empty edges (left of / right of `text_area`, not a
+the `chips` spring. `row_hover` → `Frame.row_hover` = the **Hover Highlight** only: the mouse never
+moves the Selection and never scrolls the List (decision 147; the old `hover_selects` setting is gone,
+an old settings.json value is ignored). **One click on a row opens it** (`mouse_down` → `selected = i`,
+`navigated`, `execute`, decision 149); the second click of a double-click lands while closing and is
+swallowed. `light_follows` stores `light` (px) and redraws. Dragging: `in_drag_zone` = the bar's empty edges (left of / right of `text_area`, not a
 chip); `mouse_down` → `Drag` + `SetCapture`, `drag_to` (snap to centre lines / default height,
 `clamp_to` keeps the bar on screen, regrabs the snapshot without live glass), `WM_LBUTTONUP` →
 `end_drag` saves `cfg.positions[monitor]` (share of the work area) and restarts live capture on a new
@@ -360,7 +388,7 @@ Tray → "Settings file" still opens the JSON; "Reload settings" reloads and app
 | ~~`theme`, `glass_tint`, `refraction`, `blur`, `show_borders`, `live_backdrop`, `performance`~~ | — | read once into the Default profile (`migrate`), never written |
 | `web_search_url`, `default_city`, `default_currency` | Google / Sofia / EUR | Web, Live |
 | `excluded_paths`, `max_file_results` | AppData, node_modules, .git, … / 12 | Files |
-| `prewarm_top_apps` | 8 | prewarm at start |
+| `prewarm_top_apps` | 8 | prewarm, last task of the warm-up (`quiet.rs`) |
 | `switch_to_open` | true | `execute_result` (Enter switches to an open app) |
 | `ai_endpoint`, `ai_server_exe`, `ai_model_path`, `ai_idle_minutes`, `ai_tab_completion`, `ai_provider`, `openrouter_model` | local llama.cpp, 10 min, off | `ai.rs` |
 | `quick_keys` | yt, gh, maps, tr | Quick |
@@ -390,7 +418,8 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ## 8. Crash safety (don't break it)
 
 - Every graphics step runs inside `guard::enter(Stage::…)`; a crash there steps the level down
-  (only if it happened outside Glare's own code). New drawing code must run inside a stage.
+  (only if it happened outside Glare's own code). New drawing code must run inside a stage. Graphics built on
+  another thread use `guard::enter_off_thread` (its own `OFF_STAGE`, so the UI thread's stages can't overwrite it).
 - Every provider runs in `catch::guarded` via `Engine::run`. New providers get this for free.
 - `Snap::free` must not assign `*self = …` (that recursion was the 0.5.11 bug).
 - CI's self-test, show test and crash test must keep passing or the release becomes a pre-release.
@@ -424,6 +453,7 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 | what Enter does for an app | `execute_result` (switch, `win/running.rs`), `win/actions.rs::execute` (launch) |
 | search threading | `spawn_search_worker`, `Engine::search_fast` / `search`, `search/pool.rs` |
 | thread QoS / P-cores | `win/qos.rs` (`ui`, `interactive`, `background`, `search_helpers`) |
+| what runs at start / at sign-in, the warm-up order, graphics off the UI thread | `src/ui/quiet.rs` (`spawn_warmup`, `warm_up`, `wait_until_settled`, `request_gfx`, `adopt_built_gfx`), `run()` |
 | animation frame pacing | `spawn_vsync`, `start_anim` / `stop_anim`, `WM_APP_TICK` |
 | a new setting | `config.rs` (field + default), then read it where it's used |
 | a new provider | implement `Provider` in `search/` (pure) or `win/` (Windows), `engine.add` in `run()` |
@@ -431,6 +461,19 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ---
 
 ## Change log
+
+- 2026-12-09 — **Quiet Start & Hover Highlight** (branch `quiet-start`, no version bump; decisions 143–154). The
+  2026-12-09 glare.log showed the UI thread stuck 28 s in graphics init at sign-in while its window existed.
+  New `src/ui/quiet.rs`: graphics built off the UI thread (`request_gfx` / `build_and_post` / `adopt_built_gfx`,
+  `WM_APP_GFX`, `guard::enter_off_thread`); early open = plain fallback bar; `--startup` Run entry (`install::STARTUP_ARG`,
+  old `--background` entries rewritten) = Quiet Start; one `glare-warmup` thread (EcoQoS, waits for ≥ 60 s + 5 s idle
+  CPU, 5 min max) runs snapshots → graphics → apps/imports → settings → programs → terminal → recent → browsers →
+  Local File Index → sysinfo/clipboard prune → Hot Cache (once, single-threaded `engine.search`) → prewarm, then the
+  update check; providers get `deferred()` / `load_snapshot()` / `refresh_blocking()` (`build_blocking` for the
+  index); lazy search helper pool (`Engine::pool()` `OnceLock`); a second `--startup`/`--background` copy exits at
+  once; `startup (…)` and `warm-up after …` timing lines in glare.log. Removed `T_STARTUP`, the 90 s update timer,
+  `crash::collect_system_info_later` (now `collect_system_info_now`). Mouse: `hover_selects` removed, hover only
+  highlights, one click opens. GLOSSARY: Selection, Hover Highlight, Quiet Start.
 
 - 2026-12-02 — **Safe Open (non-graphics crashes)**: a bug inside `show` (e.g. the width > 980 panic) used to
   end Glare: the startup `a.show()` in `run()` was unguarded, the restart reopened (`--show`) into the

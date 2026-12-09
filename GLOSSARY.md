@@ -36,8 +36,16 @@ _Avoid_: Layout preset, theme slot
 A built-in **Look** template, including classic macOS Spotlight layouts, that can be loaded into a **Profile**.
 _Avoid_: Default profile, built-in theme
 
+**Selection**:
+The one result in the **List** that Enter acts on, moved only by the keyboard or a click.
+_Avoid_: Highlight, focus, current row
+
+**Hover Highlight**:
+The lighter fill under the mouse pointer on a row of the **List**; it is never the **Selection** and never moves it.
+_Avoid_: Hover selection, mouse focus
+
 **Selection Echo**:
-The display inside the **Bar** showing the highlighted result's name and kind while navigating the **List**, while preserving the user's typed text underneath.
+The display inside the **Bar** showing the **Selection**'s name and kind while navigating the **List**, while preserving the user's typed text underneath.
 _Avoid_: Autocomplete preview, bar mirror
 
 **Inline Answer**:
@@ -115,6 +123,10 @@ _Avoid_: Safe mode, crash UI
 **Startup Registration**:
 Glare's sign-in launch entry synchronized with Windows Task Manager so enabling or disabling it in either place stays consistent.
 _Avoid_: Autostart, boot hook
+
+**Quiet Start**:
+How Glare starts at sign-in: only the tray icon, hotkey and an answering window at first, with the heavier preparation held back until the PC has settled.
+_Avoid_: Lazy boot, delayed start
 
 **Crash Report**:
 A diagnostic summary generated on a fatal crash or contained failure identifying the failing location, module, hardware, and recent activity.

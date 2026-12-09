@@ -45,18 +45,58 @@ pub struct AppsProvider {
     loaded: RwLock<Option<Instant>>,
     ready: AtomicBool,
     loading: AtomicBool,
+    snap: AtomicBool,
 }
 
 impl AppsProvider {
     pub fn new() -> Arc<AppsProvider> {
-        let cached = load_cache::<Vec<AppEntry>>("apps-cache").map(prepare).unwrap_or_default();
-        let has_cached = !cached.is_empty();
+        let p = Self::deferred();
+        p.load_snapshot();
+        p
+    }
+
+    /// Quiet Start: nothing read from disk until `load_snapshot` (first open or warm-up).
+    pub fn deferred() -> Arc<AppsProvider> {
         Arc::new(AppsProvider {
-            apps: RwLock::new(Arc::new(cached)),
+            apps: RwLock::new(Arc::new(Vec::new())),
             loaded: RwLock::new(None),
-            ready: AtomicBool::new(has_cached),
+            ready: AtomicBool::new(false),
             loading: AtomicBool::new(false),
+            snap: AtomicBool::new(false),
         })
+    }
+
+    /// Load the Boot Snapshot once (skipped when a live enumeration already finished).
+    pub fn load_snapshot(&self) {
+        if self.snap.swap(true, Ordering::SeqCst) || self.loaded.read().is_some() {
+            return;
+        }
+        let cached = load_cache::<Vec<AppEntry>>("apps-cache").map(prepare).unwrap_or_default();
+        if !cached.is_empty() && self.loaded.read().is_none() {
+            *self.apps.write() = Arc::new(cached);
+            self.ready.store(true, Ordering::Release);
+        }
+    }
+
+    /// Enumerate now on the calling thread (the warm-up thread). False if one is already running.
+    pub fn refresh_blocking(&self) -> bool {
+        if self.loading.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.refresh_body();
+        true
+    }
+
+    fn refresh_body(&self) {
+        if let Some(list) = enumerate() {
+            save_cache("apps-cache", &list);
+            let list = prepare(list);
+            *self.apps.write() = Arc::new(list);
+            *self.loaded.write() = Some(Instant::now());
+        }
+        self.snap.store(true, Ordering::SeqCst);
+        self.ready.store(true, Ordering::Release);
+        self.loading.store(false, Ordering::SeqCst);
     }
 
     pub fn apps(&self) -> Arc<Vec<AppEntry>> {
@@ -82,14 +122,7 @@ impl AppsProvider {
         let spawned = std::thread::Builder::new().name("glare-apps".into()).spawn(move || {
             com_init_sta();
             super::qos::background();
-            if let Some(list) = enumerate() {
-                save_cache("apps-cache", &list);
-                let list = prepare(list);
-                *me.apps.write() = Arc::new(list);
-                *me.loaded.write() = Some(Instant::now());
-            }
-            me.ready.store(true, Ordering::Release);
-            me.loading.store(false, Ordering::SeqCst);
+            me.refresh_body();
             on_done();
         });
         if spawned.is_err() {

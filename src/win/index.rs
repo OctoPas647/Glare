@@ -88,22 +88,51 @@ pub struct LocalIndexProvider {
     max: usize,
     low_ram: bool,
     building: AtomicBool,
+    snap: AtomicBool,
 }
 
 impl LocalIndexProvider {
     pub fn new(max: usize) -> Arc<LocalIndexProvider> {
-        let low_ram = low_ram_pc();
-        let initial = if !low_ram && crate::switches::with(|s| s.local_index) {
-            load_cache::<Vec<IndexedFile>>("files-index").unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Arc::new(LocalIndexProvider {
-            entries: RwLock::new(Arc::new(initial)),
-            max,
-            low_ram,
-            building: AtomicBool::new(false),
-        })
+        let p = Self::deferred(max);
+        p.load_snapshot();
+        p
+    }
+
+    /// Quiet Start: nothing read from disk until `load_snapshot` / the warm-up.
+    pub fn deferred(max: usize) -> Arc<LocalIndexProvider> {
+        Arc::new(LocalIndexProvider { entries: RwLock::new(Arc::new(Vec::new())), max, low_ram: low_ram_pc(), building: AtomicBool::new(false), snap: AtomicBool::new(false) })
+    }
+
+    /// Load the Boot Snapshot once.
+    pub fn load_snapshot(&self) {
+        if self.snap.swap(true, Ordering::SeqCst) || self.low_ram || !crate::switches::with(|s| s.local_index) {
+            return;
+        }
+        let list = load_cache::<Vec<IndexedFile>>("files-index").unwrap_or_default();
+        if !self.building.load(Ordering::SeqCst) && self.entries.read().is_empty() {
+            *self.entries.write() = Arc::new(list);
+        }
+    }
+
+    /// Crawl now on the calling thread (the warm-up thread). Returns the item count, or None
+    /// when the index is off, the PC is low on RAM or a build is already running.
+    pub fn build_blocking(&self, excluded: Vec<String>, extra_paths: Vec<String>) -> Option<usize> {
+        if self.low_ram || !crate::switches::with(|s| s.local_index) {
+            self.clear();
+            return None;
+        }
+        if self.building.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let roots = default_roots(&extra_paths);
+        let ex: Vec<String> = excluded.into_iter().map(|s| s.to_lowercase()).collect();
+        let list = crawl_roots(&roots, &ex);
+        let n = list.len();
+        save_cache("files-index", &list);
+        *self.entries.write() = Arc::new(list);
+        self.snap.store(true, Ordering::SeqCst);
+        self.building.store(false, Ordering::SeqCst);
+        Some(n)
     }
 
     pub fn count(&self) -> usize {

@@ -269,6 +269,27 @@ again on every login, until the bar ran in a lowered level or the Emergency Fall
 |---|----------|--------|
 | 142 | A second Glare.exe replaces the running one **only when it is really hung**: at least 30 s old and no answer to pings for ~6 s. A `--background` launch (Run key, LeanStartup) never replaces anything. Graphics levels lowered by 0.11's false takeovers are reset to Full once (`GRAPHICS_EPOCH` 2) | owner: "fix it" + Claude |
 
+### 0.12 Quiet Start & hover grilling (2026-12-09)
+
+Owner: "booting into Win11 takes up to 30 s because of Glare; most Windows PCs have a few slow cores" and "hovering a
+result should only highlight it — right now it scrolls onto it and opens it". glare.log of 2026-12-09 showed 28 s
+between the CPU line and `tier Full`: the UI thread was blocked in graphics init while its window already existed.
+
+| # | Decision | Source |
+|---|----------|--------|
+| 143 | Startup goal: Glare's window **never blocks** (message loop running within ~0.1 s of start, whatever the driver does) **and** Task Manager shows **Low** startup impact | Q1 |
+| 144 | **Quiet Start** for `--background` launches: lock, settings, tray, hotkey, window, message loop only; graphics and all warm-up wait until boot settles (≥ 60 s after sign-in and the CPU mostly idle), then run **one task at a time on one low-priority thread**; searches meanwhile use the Boot Snapshots | Q2 |
+| 145 | A second `--startup`/`--background` Glare exits at once (one window lookup, no waiting, no ping; it still posts the "show" the Start menu shortcut relies on). The Run key now says `--startup` (= Quiet Start; old `--background` entries are rewritten, Task Manager's on/off kept); a `--background` launch < 3 min after Windows started also Quiet Starts. The owner removes Glare from LeanStartup (the Run key covers it) | Q3 + Claude (Start menu shortcut uses `--background`) |
+| 146 | glare.log gets one startup-timing line (ms per step) every start | Q4 |
+| 147 | **Hover never moves the Selection** and never scrolls the List; the "Hover moves the selection" setting is removed (reverses #82/#87/#98 for that item) | Q5 |
+| 148 | Terms: **Selection**, **Hover Highlight**, **Quiet Start** (GLOSSARY.md) | Q7 |
+| 149 | **One click on a row opens it** (= arrows to it + Enter); hovering alone never does anything | Q6, Q8 |
+| 150 | Alt+Space during Quiet Start: opens **instantly as the plain Emergency Fallback** while graphics set up on a background thread; that open stays plain, the next one has glass; the UI thread never waits on the driver | Q9 |
+| 151 | Quiet Start only for `--background`; a manual start, update or crash restart sets up graphics at once (off the UI thread) and starts the warm-up immediately (still one task at a time) | Q10 |
+| 152 | Boot has settled = **≥ 60 s since sign-in and CPU mostly idle for ~5 s**, or 5 min at the latest. Warm-up order: graphics → apps + Windows history import → settings/programs/terminal → recent/browsers → Local File Index → Hot Cache (once) → prewarm top apps → update check | Q11 |
+| 153 | Boot Snapshots load on the **first Alt+Space or at warm-up**, whichever comes first (near-zero disk in the first minute) | Q12 |
+| 154 | Search helper threads are created on the **first search**; the warm-up never uses them | Q13 |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,

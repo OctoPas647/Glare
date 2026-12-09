@@ -27,8 +27,10 @@ pub struct Engine {
     providers: Vec<Arc<dyn Provider>>,
     /// panics per provider in this run (see `crate::catch`)
     failures: Arc<Mutex<HashMap<&'static str, u32>>>,
-    /// helpers for the fast pass (decision 65); None = one thread
-    pool: Option<super::pool::Pool>,
+    /// helpers for the fast pass (decision 65); created on the first search, not at start
+    /// (decision 154); None inside = one thread
+    pool: std::sync::OnceLock<Option<super::pool::Pool>>,
+    helpers: usize,
     /// runs first on every thread that searches (COM + QoS, set by the Windows layer)
     thread_init: Option<fn()>,
 }
@@ -53,7 +55,7 @@ fn run_guarded(failures: &Mutex<HashMap<&'static str, u32>>, p: &Arc<dyn Provide
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Engine {
-        let mut e = Engine { store: store.clone(), providers: Vec::new(), failures: Arc::new(Mutex::new(HashMap::new())), pool: None, thread_init: None };
+        let mut e = Engine { store: store.clone(), providers: Vec::new(), failures: Arc::new(Mutex::new(HashMap::new())), pool: std::sync::OnceLock::new(), helpers: 0, thread_init: None };
         e.add(Arc::new(MathProvider { utc_offset: store.utc_offset() }));
         e.add(Arc::new(HistoryProvider { store }));
         e.add(Arc::new(WebProvider));
@@ -66,13 +68,20 @@ impl Engine {
 
     /// Let the fast pass use `helpers` extra threads (0 = keep it on one thread). `init` runs first
     /// on each helper and on every slow-pass thread.
+    /// The threads themselves start on the first `search_fast` (decision 154).
     pub fn use_threads(&mut self, helpers: usize, init: Option<fn()>) {
         self.thread_init = init;
-        self.pool = super::pool::Pool::new(helpers, init);
+        self.helpers = helpers;
+        self.pool = std::sync::OnceLock::new();
     }
 
+    fn pool(&self) -> Option<&super::pool::Pool> {
+        self.pool.get_or_init(|| super::pool::Pool::new(self.helpers, self.thread_init)).as_ref()
+    }
+
+    /// How many helpers the fast pass uses (starts them if they haven't started yet).
     pub fn helper_threads(&self) -> usize {
-        self.pool.as_ref().map(|p| p.threads()).unwrap_or(0)
+        self.pool().map(|p| p.threads()).unwrap_or(0)
     }
 
     fn run(&self, p: &Arc<dyn Provider>, q: &Query, cancel: &AtomicBool) -> Vec<SearchResult> {
@@ -149,7 +158,7 @@ impl Engine {
     /// round-robin and their results put back in provider order, so ranking is identical to the
     /// one-thread pass.
     pub fn search_fast(&self, q: &Query, cancel: &Arc<AtomicBool>) -> Vec<SearchResult> {
-        let Some(pool) = &self.pool else { return self.search(q, false, cancel) };
+        let Some(pool) = self.pool() else { return self.search(q, false, cancel) };
         if super::extra::is_secret_query(&q.text) {
             return self.search(q, false, cancel);
         }

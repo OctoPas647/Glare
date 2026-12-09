@@ -129,19 +129,49 @@ pub struct ProgramsProvider {
     cache: RwLock<Option<(Instant, Arc<Vec<Program>>)>>,
     boot: RwLock<Arc<Vec<Program>>>,
     loading: AtomicBool,
+    snap: AtomicBool,
 }
 
 impl ProgramsProvider {
     pub fn new(apps: Arc<AppsProvider>) -> Arc<ProgramsProvider> {
-        let cached = load_cache::<Vec<Program>>("programs-cache").map(prepare_programs).unwrap_or_default();
-        let p = Arc::new(ProgramsProvider {
-            apps,
-            cache: RwLock::new(None),
-            boot: RwLock::new(Arc::new(cached)),
-            loading: AtomicBool::new(false),
-        });
+        let p = Self::deferred(apps);
+        p.load_snapshot();
         p.refresh_async();
         p
+    }
+
+    /// Quiet Start: nothing read from disk until `load_snapshot` / the warm-up.
+    pub fn deferred(apps: Arc<AppsProvider>) -> Arc<ProgramsProvider> {
+        Arc::new(ProgramsProvider { apps, cache: RwLock::new(None), boot: RwLock::new(Arc::new(Vec::new())), loading: AtomicBool::new(false), snap: AtomicBool::new(false) })
+    }
+
+    /// Load the Boot Snapshot once.
+    pub fn load_snapshot(&self) {
+        if self.snap.swap(true, Ordering::SeqCst) || self.cache.read().is_some() {
+            return;
+        }
+        let cached = load_cache::<Vec<Program>>("programs-cache").map(prepare_programs).unwrap_or_default();
+        if self.cache.read().is_none() {
+            *self.boot.write() = Arc::new(cached);
+        }
+    }
+
+    /// Rescan now on the calling thread (the warm-up thread).
+    pub fn refresh_blocking(&self) {
+        if self.loading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.refresh_body();
+    }
+
+    fn refresh_body(&self) {
+        let raw = installed(&self.apps);
+        save_cache("programs-cache", &raw);
+        let l = Arc::new(prepare_programs(raw));
+        *self.boot.write() = l.clone();
+        *self.cache.write() = Some((Instant::now(), l));
+        self.snap.store(true, Ordering::SeqCst);
+        self.loading.store(false, Ordering::SeqCst);
     }
 
     pub fn refresh_async(self: &Arc<Self>) {
@@ -151,12 +181,7 @@ impl ProgramsProvider {
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("glare-programs".into()).spawn(move || {
             lower_thread_io_priority();
-            let raw = installed(&me.apps);
-            save_cache("programs-cache", &raw);
-            let l = Arc::new(prepare_programs(raw));
-            *me.boot.write() = l.clone();
-            *me.cache.write() = Some((Instant::now(), l));
-            me.loading.store(false, Ordering::SeqCst);
+            me.refresh_body();
         });
         if spawned.is_err() {
             self.loading.store(false, Ordering::SeqCst);

@@ -240,18 +240,49 @@ pub struct TerminalProvider {
     cache: RwLock<Option<(Instant, Vec<String>, Vec<String>)>>,
     boot: RwLock<(Vec<String>, Vec<String>)>,
     loading: AtomicBool,
+    snap: AtomicBool,
 }
 
 impl TerminalProvider {
     pub fn new() -> std::sync::Arc<TerminalProvider> {
-        let cached = super::index::load_cache::<(Vec<String>, Vec<String>)>("terminal-cache").unwrap_or_default();
-        let p = std::sync::Arc::new(TerminalProvider {
-            cache: RwLock::new(None),
-            boot: RwLock::new(cached),
-            loading: AtomicBool::new(false),
-        });
+        let p = Self::deferred();
+        p.load_snapshot();
         p.refresh_async();
         p
+    }
+
+    /// Quiet Start: nothing read from disk until `load_snapshot` / the warm-up.
+    pub fn deferred() -> std::sync::Arc<TerminalProvider> {
+        std::sync::Arc::new(TerminalProvider { cache: RwLock::new(None), boot: RwLock::new((Vec::new(), Vec::new())), loading: AtomicBool::new(false), snap: AtomicBool::new(false) })
+    }
+
+    /// Load the Boot Snapshot once.
+    pub fn load_snapshot(&self) {
+        use std::sync::atomic::Ordering;
+        if self.snap.swap(true, Ordering::SeqCst) || self.cache.read().is_some() {
+            return;
+        }
+        let cached = super::index::load_cache::<(Vec<String>, Vec<String>)>("terminal-cache").unwrap_or_default();
+        if self.cache.read().is_none() {
+            *self.boot.write() = cached;
+        }
+    }
+
+    /// Rescan now on the calling thread (the warm-up thread).
+    pub fn refresh_blocking(&self) {
+        if self.loading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.refresh_body();
+    }
+
+    fn refresh_body(&self) {
+        let (a, b) = (terminal_profiles(), wsl_distros());
+        super::index::save_cache("terminal-cache", &(a.clone(), b.clone()));
+        *self.boot.write() = (a.clone(), b.clone());
+        *self.cache.write() = Some((Instant::now(), a, b));
+        self.snap.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.loading.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn refresh_async(self: &std::sync::Arc<Self>) {
@@ -261,11 +292,7 @@ impl TerminalProvider {
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("glare-terminal".into()).spawn(move || {
             lower_thread_io_priority();
-            let (a, b) = (terminal_profiles(), wsl_distros());
-            super::index::save_cache("terminal-cache", &(a.clone(), b.clone()));
-            *me.boot.write() = (a.clone(), b.clone());
-            *me.cache.write() = Some((Instant::now(), a, b));
-            me.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+            me.refresh_body();
         });
         if spawned.is_err() {
             self.loading.store(false, std::sync::atomic::Ordering::SeqCst);

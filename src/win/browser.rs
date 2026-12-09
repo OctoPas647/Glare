@@ -42,14 +42,49 @@ pub struct BrowserProvider {
     entries: RwLock<Arc<Vec<Entry>>>,
     loaded: RwLock<Option<Instant>>,
     loading: AtomicBool,
+    snap: AtomicBool,
 }
 
 impl BrowserProvider {
     pub fn new() -> Arc<BrowserProvider> {
-        let cached = load_cache::<Vec<Entry>>("browser-cache").map(prepare).unwrap_or_default();
-        let p = Arc::new(BrowserProvider { entries: RwLock::new(Arc::new(cached)), loaded: RwLock::new(None), loading: AtomicBool::new(false) });
+        let p = Self::deferred();
+        p.load_snapshot();
         p.refresh_if_stale();
         p
+    }
+
+    /// Quiet Start: nothing read from disk until `load_snapshot` / the warm-up.
+    pub fn deferred() -> Arc<BrowserProvider> {
+        Arc::new(BrowserProvider { entries: RwLock::new(Arc::new(Vec::new())), loaded: RwLock::new(None), loading: AtomicBool::new(false), snap: AtomicBool::new(false) })
+    }
+
+    /// Load the Boot Snapshot once.
+    pub fn load_snapshot(&self) {
+        if self.snap.swap(true, std::sync::atomic::Ordering::SeqCst) || self.loaded.read().is_some() {
+            return;
+        }
+        let cached = load_cache::<Vec<Entry>>("browser-cache").map(prepare).unwrap_or_default();
+        if self.loaded.read().is_none() {
+            *self.entries.write() = Arc::new(cached);
+        }
+    }
+
+    /// Reload now on the calling thread (the warm-up thread).
+    pub fn refresh_blocking(&self) {
+        if self.loading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.refresh_body();
+    }
+
+    fn refresh_body(&self) {
+        let v = load_all();
+        save_cache("browser-cache", &v);
+        let v = prepare(v);
+        *self.entries.write() = Arc::new(v);
+        *self.loaded.write() = Some(Instant::now());
+        self.snap.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.loading.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn count(&self) -> usize {
@@ -71,12 +106,7 @@ impl BrowserProvider {
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("glare-browsers".into()).spawn(move || {
             super::util::lower_thread_io_priority();
-            let v = load_all();
-            save_cache("browser-cache", &v);
-            let v = prepare(v);
-            *me.entries.write() = Arc::new(v);
-            *me.loaded.write() = Some(Instant::now());
-            me.loading.store(false, std::sync::atomic::Ordering::SeqCst);
+            me.refresh_body();
         });
         if spawned.is_err() {
             self.loading.store(false, std::sync::atomic::Ordering::SeqCst);

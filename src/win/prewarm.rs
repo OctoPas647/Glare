@@ -32,21 +32,34 @@ pub fn start() {
         .ok();
 }
 
-/// Queue an exe for prewarming (ignored if warmed in the last 15 minutes).
-pub fn request(exe: &str) {
+/// Prewarm on the calling thread (the warm-up thread, decision 152); same switch + cooldown.
+pub fn warm_now(exe: &str) {
+    if claim(exe) {
+        warm(exe);
+    }
+}
+
+/// True when `exe` may be warmed now (switch on, not warmed in the last 15 minutes).
+fn claim(exe: &str) -> bool {
     if !crate::switches::with(|s| s.prewarm) {
-        return;
+        return false;
     }
     let key = exe.to_lowercase();
     let done = DONE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let mut d = done.lock();
-        if let Some(t) = d.get(&key) {
-            if t.elapsed() < COOLDOWN {
-                return;
-            }
+    let mut d = done.lock();
+    if let Some(t) = d.get(&key) {
+        if t.elapsed() < COOLDOWN {
+            return false;
         }
-        d.insert(key, Instant::now());
+    }
+    d.insert(key, Instant::now());
+    true
+}
+
+/// Queue an exe for prewarming (ignored if warmed in the last 15 minutes).
+pub fn request(exe: &str) {
+    if !claim(exe) {
+        return;
     }
     if let Some(tx) = TX.get() {
         let _ = tx.send(exe.to_string());

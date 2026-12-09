@@ -344,7 +344,6 @@ fn build() -> Vec<Item> {
     v.extend([
         lchoice!("buttons", "Mouse", "Category buttons", "The four buttons in the bar (Ctrl+1–4 always work)", "buttons chips hover category", buttons, BUTTONS),
         ltoggle!("row_hover", "Mouse", "Row hover highlight", "A lighter fill under the mouse", "hover highlight mouse", row_hover),
-        ltoggle!("hover_selects", "Mouse", "Hover moves the selection", "Moving the mouse over a row selects it, so Enter opens what you point at", "hover select mouse", hover_selects),
         ltoggle!("light_follows", "Mouse", "Light follows the cursor", "The rim light shifts towards the mouse", "light specular mouse cursor", light_follows),
         ltoggle!("grab_cursor", "Mouse", "Grab cursor on the edges", "A move cursor on the bar's empty edges, where you can drag it", "cursor drag move", grab_cursor),
         lchoice!("monitor", "Position", "Opens on", "Which monitor the bar appears on", "monitor screen display multi position", monitor, MONITOR),

@@ -170,8 +170,8 @@ pub struct Looks {
     // ---- mouse ----
     /// category buttons: "hover" | "always" | "never"
     pub buttons: String,
+    /// the Hover Highlight; the mouse never moves the Selection (decision 147)
     pub row_hover: bool,
-    pub hover_selects: bool,
     pub light_follows: bool,
     pub grab_cursor: bool,
     // ---- position ----
@@ -228,7 +228,6 @@ impl Default for Looks {
             anim: Animations::default(),
             buttons: "hover".into(),
             row_hover: true,
-            hover_selects: true,
             light_follows: true,
             grab_cursor: true,
             monitor: "mouse".into(),
