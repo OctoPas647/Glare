@@ -115,6 +115,7 @@ channels + `PostMessageW(WM_APP_*)`.
 | `T_FOCUS` (250 ms) | only while the bar is open *without* keyboard focus (`take_focus` failed): `check_focus` hides it when the foreground window changes, or after 8 s unless the mouse is on it |
 | `T_ENTER` (1500 ms) | Committed Enter (Smart Wait) timeout: executes whatever current result is available if slow providers haven't finished |
 | `quiet::T_GFXWAIT` (2 s) | a normal start that should open the bar gave up waiting for the glass: open plain |
+| `updating::T_AUTOUPDATE` (20 s) | an update waits for Glare to be idle, then installs |
 | `T_REMIND`, `T_AI`, `T_UPDATE`, `T_HOTKEY`, `T_SHOWTEST` | reminders, AI idle stop, update check (set by `on_warmed`), hotkey retry, CI show test (step 0 waits while the glass is being built) |
 
 ---
@@ -353,7 +354,9 @@ Executors/helpers: `actions.rs` (runs an `Action`), `ops.rs` (`Action::Do` off-t
 paste-back via `SetForegroundWindow(prev)`), `command.rs` (fresh PowerShell per command, streamed),
 `ai.rs` (llama.cpp on demand / OpenRouter), `creds.rs` (Credential Manager), `http.rs` (WinHTTP),
 `icons.rs` (exact-pixel shell icons/thumbnails), `prewarm.rs`, `import.rs` (UserAssist, typed history),
-`layouts.rs`, `install.rs`, `update.rs` (GitHub Releases), `util.rs` (wide strings, shell_open, …),
+`layouts.rs`, `install.rs`, `update.rs` (GitHub Releases: `check`/`latest`, `install` = streamed download checked
+against GitHub's size + MZ/PE header, then the rename swap `Glare.exe` → `Glare.old.exe`, `Glare.new.exe` → `Glare.exe`;
+`rollback`, `remove_old`, `test_download` for the self-test), `util.rs` (wide strings, shell_open, …),
 `qos.rs` (CPU topology from `GetSystemCpuSetInformation`, thread QoS), `running.rs` (open windows,
 switch-to-app).
 
@@ -433,6 +436,15 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
   `--crashtest` → package `Glare.exe` + `glare.pdb` + `selftest.txt` → GitHub Release
   `v<major.minor>.<run>` (pre-release if any test failed, so auto-update skips it).
 - Version shown = `Cargo.toml` major.minor + CI run number (`update::version()`).
+- **Updating** (`src/ui/updating.rs`, decisions 155–157): `WM_APP_UPDATE` → `on_update_found` (logs; with
+  `switches.auto_update` on (default) arms `T_AUTOUPDATE` (20 s) → `auto_update_tick` installs once the bar has been
+  closed ≥ 60 s (`last_closed`) and no command / AI answer / settings window is running; off, or "Check for updates"
+  clicked → the notice + `Balloon::Update`). `install_update(manual)` (tray item 7, notice click, bar row, or the
+  timer) runs `update::install` on `glare-update`, starts the new exe with `--updated=<pid>`, posts `WM_APP_QUIT`;
+  a failure logs `update failed: …`, notifies the reason and rolls back. The new process: `wait_for_old(pid)` (15 s,
+  then ends it) before the lock, starts like a tray launch (not Quiet Start), `finish_update` notifies "Glare updated"
+  and deletes `Glare.old.exe` (the warm-up also clears a leftover). No PowerShell. The CI self-test downloads the
+  newest release the same way (`update download` line).
 
 ## 10. Where to change things (quick index)
 
@@ -461,6 +473,13 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ---
 
 ## Change log
+
+- 2026-12-09 — **Updates that actually install** (branch `quiet-start`; decisions 155–157). The old updater
+  downloaded into RAM (a dropped connection still counted), then a hidden PowerShell script waited 20 s, and if the
+  copy failed it deleted the download and restarted the old version silently; the "click to install" balloon click
+  often never arrives on Windows 11. Now: `update::install` (streamed + checked download, rename swap, rollback),
+  `src/ui/updating.rs` (automatic install when idle, `--updated=<pid>` hand-over, "Glare updated" notice, log lines),
+  switch `auto_update` (Behaviour → Updates), self-test `update download`. Removed `http::download`.
 
 - 2026-12-09 — **Quiet Start & Hover Highlight** (branch `quiet-start`, no version bump; decisions 143–154). The
   2026-12-09 glare.log showed the UI thread stuck 28 s in graphics init at sign-in while its window existed.

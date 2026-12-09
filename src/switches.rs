@@ -84,6 +84,8 @@ pub struct Switches {
     pub clip_days: u32,
     pub clip_max: u32,
     pub update_hours: u32,
+    /// install a found update by itself once Glare is idle (decision 156)
+    pub auto_update: bool,
     pub browser_refresh_min: u32,
     pub apps_refresh_min: u32,
 }
@@ -119,6 +121,7 @@ impl Default for Switches {
             clip_days: 30,
             clip_max: 1000,
             update_hours: 24,
+            auto_update: true,
             browser_refresh_min: 30,
             apps_refresh_min: 10,
         }

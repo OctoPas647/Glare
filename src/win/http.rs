@@ -131,10 +131,3 @@ pub fn get_json(url: &str, timeout_ms: i32) -> Option<serde_json::Value> {
     serde_json::from_slice(&r.body).ok()
 }
 
-pub fn download(url: &str, to: &std::path::Path) -> Result<(), String> {
-    let r = get(url, 60_000)?;
-    if r.status != 200 || r.body.len() < 100_000 {
-        return Err(format!("download failed (HTTP {})", r.status));
-    }
-    std::fs::write(to, r.body).map_err(|e| e.to_string())
-}

@@ -580,6 +580,7 @@ fn build() -> Vec<Item> {
         snum!("section_results", "Results per section", "Scales how many rows each section shows (5 = as designed)", "results section count rows", section_results, 1.0, 20.0, 1.0, ""),
         snum!("clip_days", "Clipboard history keeps", "Unpinned items older than this are dropped", "clipboard days age", clip_days, 1.0, 365.0, 1.0, "days"),
         snum!("clip_max", "Clipboard history size", "At most this many items", "clipboard size max items", clip_max, 50.0, 10000.0, 50.0, ""),
+        stoggle!("auto_update", "Updates", "Install updates automatically", "When a new version is out, Glare installs it once the bar has been closed for a minute, then tells you", "update automatic install auto", auto_update),
         snum!("update_hours", "Update check every", "How often Glare looks for a new version", "update check interval", update_hours, 1.0, 168.0, 1.0, "h"),
         snum!("browser_refresh_min", "Re-read browsers every", "Bookmarks and history refresh", "browser refresh interval", browser_refresh_min, 5.0, 240.0, 5.0, "min"),
         snum!("apps_refresh_min", "Re-read the app list every", "Checked when the bar opens", "apps refresh interval", apps_refresh_min, 1.0, 120.0, 1.0, "min"),

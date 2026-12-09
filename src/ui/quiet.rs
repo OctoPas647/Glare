@@ -328,6 +328,9 @@ fn warm_up(w: &Warm, waited: Duration) {
     t.run("sysinfo", || {
         crash::collect_system_info_now();
         clipboard::prune(&w.store);
+        if update::old_exe().exists() {
+            update::remove_old(); // left over from an update that didn't finish its cleanup
+        }
     });
     t.run("hotcache", || hot_warm_now(&w.engine, &w.store, &w.hot_cache, hv));
     t.run("prewarm", || {

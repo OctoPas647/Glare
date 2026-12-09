@@ -42,6 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod settings_win;
 #[path = "quiet.rs"]
 mod quiet;
+#[path = "updating.rs"]
+mod updating;
 
 const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_RESULTS: u32 = WM_APP + 3;
@@ -369,6 +371,8 @@ struct App {
     browser: Arc<browser::BrowserProvider>,
     /// a manual start opens the bar once the background-built glass arrives (or after `T_GFXWAIT`)
     show_when_ready: bool,
+    /// when the bar last finished closing (an automatic update waits for a minute of this)
+    last_closed: Instant,
 }
 
 static mut APP: *mut App = std::ptr::null_mut();
@@ -404,7 +408,12 @@ pub fn run() {
     // `--startup` = the sign-in launch (Run key); `--background` = tray only (Start menu shortcut,
     // older Run entries, startup scripts). Neither opens the bar.
     let startup = args.iter().any(|a| a == install::STARTUP_ARG);
-    let background = startup || args.iter().any(|a| a == "--background");
+    // started by the updater: the old version (this pid) is quitting (decision 155)
+    let updated = args.iter().find_map(|a| a.strip_prefix("--updated=")).and_then(|p| p.parse::<u32>().ok());
+    if let Some(pid) = updated {
+        updating::wait_for_old(pid);
+    }
+    let background = startup || updated.is_some() || args.iter().any(|a| a == "--background");
     let show_now = args.iter().any(|a| a == "--show");
     // restarted after a crash: the old process still holds the single-instance lock for a moment
     let recovered = args.iter().find_map(|a| a.strip_prefix("--recovered=")).and_then(|p| p.parse::<u32>().ok());
@@ -418,7 +427,7 @@ pub fn run() {
     // copy never finds the lock still held by this process.
     if install::needs_install() && !showtest {
         quit_running_glare();
-        let pass: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with("--recovered")).collect();
+        let pass: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with("--recovered") && !a.starts_with("--updated")).collect();
         if install::install_and_launch(&pass.join(" ")) {
             return;
         }
@@ -491,7 +500,7 @@ pub fn run() {
     }
     steps.mark("lock");
     // Quiet Start (decisions 143–154): only what Alt+Space needs now; the rest on the warm-up thread
-    let quiet = !testing && !show_now && recovered.is_none() && quiet::is_quiet_launch(startup, background);
+    let quiet = !testing && !show_now && recovered.is_none() && updated.is_none() && quiet::is_quiet_launch(startup, background);
 
     let graphics_note = guard::init();
     let cfg = Config::load();
@@ -680,6 +689,7 @@ pub fn run() {
         update: None,
         browser,
         show_when_ready: false,
+        last_closed: Instant::now(),
     });
     unsafe { APP = &mut *a };
 
@@ -721,6 +731,9 @@ pub fn run() {
     }
 
     log(&format!("started {} | graphics: {} | hotkey {}: {}", update::version(), a.level.label(), a.cfg.hotkey, if a.hotkey_ok { "ok" } else { "taken" }));
+    if updated.is_some() {
+        updating::finish_update(hwnd);
+    }
     log(&format!("startup ({}): {}", if quiet { "Quiet Start, warm-up waits for the PC to settle" } else { "normal" }, steps.line()));
     if let Some(report) = guard::take_unseen_report() {
         let st = guard::state();
@@ -1192,6 +1205,8 @@ fn self_test(out: &str) -> i32 {
     );
     let _ = writeln!(r, "[INFO] local AI at default endpoint: {}", if ai::is_up(&Config::default()) { "up" } else { "not running (expected here)" });
     let _ = writeln!(r, "[INFO] update check: {:?} (this build {})", update::check().map(|u| u.name), update::version());
+    let dl = update::test_download();
+    check("update download (streamed, size + exe header)", dl.is_ok(), dl.unwrap_or_else(|e| e), &mut r);
     let _ = writeln!(r, "[INFO] notes file: {}", system::notes_path());
 
     // flat memory: 50 rounds of searching + drawing must not grow the working set
@@ -2988,6 +3003,7 @@ impl App {
     fn finish_hide(&mut self) {
         self.closing = None;
         self.visible = false;
+        self.last_closed = Instant::now();
         self.cancel_pending_enter();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -4175,7 +4191,7 @@ impl App {
                 return;
             }
             Action::InstallUpdate => {
-                self.install_update();
+                self.install_update(true);
                 return;
             }
             _ => {}
@@ -4314,19 +4330,6 @@ impl App {
                 self.store.delete_reminder(id);
             }
         }
-    }
-
-    fn install_update(&mut self) {
-        let Some(u) = self.update.clone() else { return };
-        self.hide();
-        system::notify(self.hwnd, "Updating Glare", &format!("Downloading {}…", u.name));
-        let hv = self.hwnd.0 as isize;
-        std::thread::spawn(move || match update::install(&u) {
-            Ok(()) => unsafe {
-                let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_QUIT, WPARAM(0), LPARAM(0));
-            },
-            Err(e) => system::notify(HWND(hv as _), "Update failed", &e),
-        });
     }
 
     fn key_down(&mut self, vk: u16) -> bool {
@@ -4761,7 +4764,7 @@ impl App {
                         let _ = std::fs::remove_file(f);
                     }
                 }
-                7 => self.install_update(),
+                7 => self.install_update(true),
                 8 => spawn_update_check(self.hwnd, true),
                 9 => PostQuitMessage(0),
                 _ => {}
@@ -4946,11 +4949,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         WM_APP_UPDATE => {
             let found = UPDATE_FOUND.lock().take();
             match found {
-                Some(u) => {
-                    system::notify(hwnd, "Glare update available", &format!("{} — click to install, or use the tray menu.", u.name));
-                    a.update = Some(u);
-                    a.balloon = Balloon::Update;
-                }
+                Some(u) => a.on_update_found(u, wp.0 == 1),
                 None if wp.0 == 1 => system::notify(hwnd, "Glare", &format!("You're on the newest version ({}).", update::version())),
                 None => {}
             }
@@ -4985,7 +4984,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             match (lp.0 & 0xFFFF) as u32 {
                 WM_LBUTTONUP => a.show(),
                 NIN_BALLOONUSERCLICK => match std::mem::replace(&mut a.balloon, Balloon::None) {
-                    Balloon::Update if a.update.is_some() => a.install_update(),
+                    Balloon::Update if a.update.is_some() => a.install_update(true),
                     Balloon::Open(p) => {
                         util::shell_open(&p.to_string_lossy(), None, None);
                     }
@@ -5027,6 +5026,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let _ = SetTimer(Some(hwnd), T_UPDATE, hours * 3600 * 1000, None);
                     spawn_update_check(hwnd, false);
                 }
+                updating::T_AUTOUPDATE => a.auto_update_tick(),
                 quiet::T_GFXWAIT => {
                     let _ = KillTimer(Some(hwnd), quiet::T_GFXWAIT);
                     if std::mem::take(&mut a.show_when_ready) {

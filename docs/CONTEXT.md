@@ -290,6 +290,18 @@ between the CPU line and `tier Full`: the UI thread was blocked in graphics init
 | 153 | Boot Snapshots load on the **first Alt+Space or at warm-up**, whichever comes first (near-zero disk in the first minute) | Q12 |
 | 154 | Search helper threads are created on the **first search**; the warm-up never uses them | Q13 |
 
+### 0.12 Updating grilling (2026-12-09)
+
+Owner: "it just says there is a new version but it does not update". The old updater: download into RAM (a dropped
+connection still counted), hidden PowerShell waits 20 s then copies, and on failure deletes the download and restarts
+the old exe silently; the balloon click often doesn't arrive on Windows 11.
+
+| # | Decision | Source |
+|---|----------|--------|
+| 155 | **No script**: download to `Glare.new.exe`, check it (GitHub's exact size + exe header), swap by renaming (`Glare.exe` → `Glare.old.exe`, new → `Glare.exe`; names go back on any error), start the new one with `--updated=<pid>`; it waits for the old one, deletes `Glare.old.exe`, says "Glare updated". Every step logged; a failure notifies the reason | Q1 |
+| 156 | **Automatic install** (switch "Install updates automatically", on by default): once the bar has been closed ≥ 1 min and nothing of the owner's runs in Glare; the tray item stays as the manual way (supersedes "notify + one click", #26) | Q2 |
+| 157 | Same branch as Quiet Start, no version bump; the installed build has the old updater, so the fixed build is installed by hand once | Q3 |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
