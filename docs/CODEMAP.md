@@ -1,8 +1,7 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is on `main` (0.11 =
-stability, startup, display auto-fit & speed, 2026-12-02, plus the Quiet Start & hover change of
-2026-12-09 on branch `quiet-start`; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.12 =
+Quiet Start, Hover Highlight, updates that install, 2026-12-09; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -474,14 +473,14 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 
 ## Change log
 
-- 2026-12-09 — **Updates that actually install** (branch `quiet-start`; decisions 155–157). The old updater
+- 2026-12-09 — **Updates that actually install** (0.12; decisions 155–157). The old updater
   downloaded into RAM (a dropped connection still counted), then a hidden PowerShell script waited 20 s, and if the
   copy failed it deleted the download and restarted the old version silently; the "click to install" balloon click
   often never arrives on Windows 11. Now: `update::install` (streamed + checked download, rename swap, rollback),
   `src/ui/updating.rs` (automatic install when idle, `--updated=<pid>` hand-over, "Glare updated" notice, log lines),
   switch `auto_update` (Behaviour → Updates), self-test `update download`. Removed `http::download`.
 
-- 2026-12-09 — **Quiet Start & Hover Highlight** (branch `quiet-start`, no version bump; decisions 143–154). The
+- 2026-12-09 — **Quiet Start & Hover Highlight** (0.12; decisions 143–154). The
   2026-12-09 glare.log showed the UI thread stuck 28 s in graphics init at sign-in while its window existed.
   New `src/ui/quiet.rs`: graphics built off the UI thread (`request_gfx` / `build_and_post` / `adopt_built_gfx`,
   `WM_APP_GFX`, `guard::enter_off_thread`); early open = plain fallback bar; `--startup` Run entry (`install::STARTUP_ARG`,
