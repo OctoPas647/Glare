@@ -15,6 +15,7 @@ pub mod import;
 pub mod index;
 pub mod install;
 pub mod layouts;
+pub mod link;
 pub mod live;
 pub mod ops;
 pub mod prewarm;

@@ -357,7 +357,9 @@ paste-back via `SetForegroundWindow(prev)`), `command.rs` (fresh PowerShell per 
 against GitHub's size + MZ/PE header, then the rename swap `Glare.exe` → `Glare.old.exe`, `Glare.new.exe` → `Glare.exe`;
 `rollback`, `remove_old`, `test_download` for the self-test), `util.rs` (wide strings, shell_open, …),
 `qos.rs` (CPU topology from `GetSystemCpuSetInformation`, thread QoS), `running.rs` (open windows,
-switch-to-app).
+switch-to-app), `link.rs` (Local App Link: `WM_COPYDATA` with `dwData = 'GLAI'` → `ai.ensure` /
+`ai.status`, so a local app such as IELTS Studio can have Glare start llama-server; `allow` lets the message past
+UIPI; hooked in `handle_message`).
 
 ---
 
@@ -472,6 +474,11 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ---
 
 ## Change log
+
+- 2026-12-12 — **Local App Link** (0.12.1; decisions 158–160). `win/link.rs` answers `WM_COPYDATA`
+  (`dwData` 'GLAI'): `ai.ensure` starts llama-server in the background via `ai::ensure_up_with` (new: `ensure_up`
+  minus the bar), `ai.status` says whether it came up. `link::allow` adds the UIPI filter after `create_window`.
+  Used by IELTS Studio so it needs no API key on this PC.
 
 - 2026-12-09 — **Updates that actually install** (0.12; decisions 155–157). The old updater
   downloaded into RAM (a dropped connection still counted), then a hidden PowerShell script waited 20 s, and if the

@@ -302,6 +302,17 @@ the old exe silently; the balloon click often doesn't arrive on Windows 11.
 | 156 | **Automatic install** (switch "Install updates automatically", on by default): once the bar has been closed ≥ 1 min and nothing of the owner's runs in Glare; the tray item stays as the manual way (supersedes "notify + one click", #26) | Q2 |
 | 157 | Same branch as Quiet Start, no version bump; the installed build has the old updater, so the fixed build is installed by hand once | Q3 |
 
+### 0.12.1 Local App Link (2026-12-12, asked while grilling IELTS Studio)
+
+Owner wants his IELTS Studio (a local web app on the same PC) to use Glare's AI setup instead of asking for an API key,
+and to let Glare start the local model for it.
+
+| # | Decision | Source |
+|---|----------|--------|
+| 158 | **Local App Link**: another program on the same PC can ask Glare to start its local AI with a `WM_COPYDATA` window message (`ai.ensure`, `ai.status`). No port, no network; same model choice and idle stop as `ai:`. Glare on OpenRouter answers "AI is off" and the caller uses OpenRouter itself | IELTS Studio grilling |
+| 159 | Opening IELTS Studio from the bar needs no Glare code: IELTS Studio installs a Start-menu shortcut, which Glare's app index already finds | IELTS Studio grilling |
+| 160 | Pushed straight to main as 0.12.1 (owner's choice), separate from the open 0.13 branch | IELTS Studio grilling |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
