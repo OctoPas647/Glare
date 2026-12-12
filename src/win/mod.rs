@@ -1,5 +1,6 @@
 //! Windows integration: providers, shell actions, icons, imports, clipboard, system, AI, updates.
 pub mod actions;
+pub mod appicon;
 pub mod ai;
 pub mod apps;
 pub mod browser;

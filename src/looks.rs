@@ -163,8 +163,6 @@ pub struct Looks {
     // ---- smoothness ----
     /// "auto" | "full" | "balanced" | "lite"
     pub smoothness: String,
-    /// refract a live capture while open (Full and Balanced)
-    pub live_backdrop: bool,
     // ---- motion ----
     pub anim: Animations,
     // ---- mouse ----
@@ -224,7 +222,6 @@ impl Default for Looks {
             accent: None,
             glow: None,
             smoothness: "auto".into(),
-            live_backdrop: true,
             anim: Animations::default(),
             buttons: "hover".into(),
             row_hover: true,

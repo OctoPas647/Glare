@@ -235,7 +235,9 @@ pub fn notify(hwnd: HWND, title: &str, text: &str) {
         hWnd: hwnd,
         uID: 1,
         uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_INFO | NIIF_LARGE_ICON,
+        // the Glare logo, big and at the taskbar's scale (decision 158), not the generic info icon
+        dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
+        hBalloonIcon: super::appicon::big(super::appicon::taskbar_dpi()),
         ..Default::default()
     };
     let t: Vec<u16> = title.encode_utf16().take(63).collect();

@@ -87,6 +87,10 @@ doing, your GPU + driver version, monitors and the end of the log. Click the not
 use tray → **Open last crash report** / **Copy last crash report**. A bug in one part (a search provider,
 the icon loader) is caught: it gets a report and Glare keeps running.
 
+**Screenshots**: the bar shows up in Win+Shift+S, PrtSc, ShareX, Greenshot, Lightshot and OBS captures, and stays
+open while a screenshot tool has focus, so rectangle, window and video snips catch it. The settings window has live
+glass; press Win+Shift+S or PrtSc while it is focused and it shows up in that snip too.
+
 If another launcher (Flow Launcher, PowerToys Run…) holds Alt+Space, Glare tells you which one, listens
 on **Ctrl+Alt+Space** meanwhile (`fallback_hotkey`), and takes Alt+Space by itself as soon as it's free.
 

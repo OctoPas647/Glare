@@ -256,6 +256,15 @@ fn pid_of(h: HWND) -> u32 {
     pid
 }
 
+/// Lower-case exe path of the process that owns a window ("" when it can't be read).
+pub fn exe_of_window(h: HWND) -> String {
+    let pid = pid_of(h);
+    if pid == 0 {
+        return String::new();
+    }
+    process_info(pid).0
+}
+
 /// (lower-case exe path, lower-case AUMID if the process is packaged)
 fn process_info(pid: u32) -> (String, Option<String>) {
     unsafe {
