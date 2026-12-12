@@ -302,6 +302,24 @@ the old exe silently; the balloon click often doesn't arrive on Windows 11.
 | 156 | **Automatic install** (switch "Install updates automatically", on by default): once the bar has been closed ≥ 1 min and nothing of the owner's runs in Glare; the tray item stays as the manual way (supersedes "notify + one click", #26) | Q2 |
 | 157 | Same branch as Quiet Start, no version bump; the installed build has the old updater, so the fixed build is installed by hand once | Q3 |
 
+### 0.13 Sharp logo & screenshots grilling (2026-12-12)
+
+Owner: "update the logos of the app and the settings so that everything is a vector … so they scale correctly on a 4K
+monitor, I don't want to see pixels" and "make the app able to be snapshotted with Win+Shift+S". Facts found first:
+`glare.ico` had 16–256 px PNG frames but every caller used `LoadIconW` (always the 32 px frame, stretched by
+Windows); the settings window's own icons are Segoe Fluent Icons glyphs (already vector); the bar and the settings
+window called `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so their live glass never captured itself, and the
+bar closed the moment the Snipping Tool overlay took focus.
+
+| # | Decision | Source |
+|---|----------|--------|
+| 158 | **Vector master logo**: `assets/glare.svg` (faithful redraw: squircle, rainbow-ring lens, handle, highlight) + `assets/glare-small.svg` (thicker ring/handle, no highlight) for ≤ 24 px. Direct2D-safe SVG (ring = 72 arc segments, highlight/shadows = radial gradients, no filters, size from `viewBox` only). `tools/icongen` renders a committed `glare.ico` with every small/big icon size for 100–400 % (16 … 112, 128, 256); no build dependency, CI unchanged. **Every place asks for its exact size** (`win/appicon.rs`): tray (taskbar's DPI, refreshed on DPI/display/setting changes and `TaskbarCreated`), settings window small + big icon per monitor DPI, window classes, notifications (the Glare logo, big), fallback window; the .exe / Start menu take the new ICO | Q1–Q3 (round 1) |
+| 159 | **About page header**: the logo drawn as a true vector by Direct2D's SVG renderer (`ID2D1DeviceContext5::DrawSvgDocument`, no new crate) + "Glare" + version | Q4 (round 1) |
+| 160 | **The bar is always in screen captures** (Win+Shift+S, PrtSc, ShareX, OBS, timed snips). Its glass is a frozen snapshot that keeps refraction: grabbed while it is hidden (open) or briefly hidden from captures (one grab on resize/reopen; the whole drag). No refresh while open. The Looks "Live glass" setting and the bar's live capture are **removed** (Windows' own DWM blur was offered and turned down: no refraction) | Q5 (round 1), Q1 (round 2), Q1–Q2 (round 3) |
+| 161 | **The bar stays open while a screenshot tool has focus** — Snipping Tool (Win+Shift+S, PrtSc, Win+Shift+R), ShareX, Greenshot, Lightshot — so it is in rectangle, window and video snips; afterwards the normal rules apply (focus back on the bar → as usual; anything else in front → it closes) | Q6 (round 1), Q4 (round 2) |
+| 162 | **The settings window gets live glass** with the bar's old optimizations from the start: Windows.Graphics.Capture of its monitor, dirty regions (frames that don't touch it cost nothing), 30 fps cap, copy + blur + redraw on the next vblank of `glare-vsync`, nothing while minimised or fully covered by the window in front, snapshot glass on Lite / Snapshot / Software levels and low-end PCs. It is hidden from captures **except while snipping**: Win+Shift or PrtSc with the window focused freezes its glass and shows it to captures until the snip is over | Q7 (round 1: "make me a live glass, work on optimizations straight away"), Q2–Q3 (round 2) |
+| 163 | Shipped as **0.13 on its own branch + PR** (not pushed to main); CI builds and runs the show test, the owner checks a real Win+Shift+S | Q8 (round 1) |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,
@@ -309,6 +327,10 @@ reset, accent + glow colour (HSV + swatches), blur, refraction, frost/tint, rim 
 dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outlines, "everything changes live".
 
 ## Versions after the first three builds
+
+- **0.13 — sharp logo & screenshots** — vector master logo + generated ICO with every DPI size, exact-size icons in
+  tray/taskbar/Alt+Tab/notifications, vector logo on About; the bar is in screenshots (frozen refracting glass) and
+  stays open for screenshot tools; the settings window gets optimized live glass, shown to captures while snipping.
 
 - **0.11 — stability, startup, display auto-fit & speed** — Task Manager–synced Startup Registration (Settings + tray),
   Section Header highlight fix, silent Committed Enter (Smart Wait), plain-GDI Emergency Fallback (ADR 0008) & hung-instance

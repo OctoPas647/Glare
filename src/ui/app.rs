@@ -1,13 +1,14 @@
 //! The Glare process: single instance, tray icon, Alt+Space, the glass window and its event loop,
 //! plus the background workers (search, icons). Rendering happens only when something changed.
 
-use super::capture::{self, Live, WM_APP_FRAME};
+use super::capture::{self, Live};
 use super::editor::Editor;
 use super::anim::{ease_out, Spring};
 use super::fallback;
 use super::gfx::{GlassConsts, Gfx};
 use super::crash;
 use super::guard::{self, Stage};
+use super::snip;
 use crate::adapt::Level;
 use super::view::{self, Fonts, Frame, HitMap, Line, Painter, Theme};
 use crate::config::{self, Config};
@@ -19,7 +20,7 @@ use crate::search::result::*;
 use crate::search::store::Store;
 use crate::search::extra::{AiRowProvider, ClipboardProvider, CommandProvider};
 use crate::search::quick::QuickProvider;
-use crate::win::{actions, ai, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, index::{self, LocalIndexProvider}, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
+use crate::win::{actions, ai, appicon, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, index::{self, LocalIndexProvider}, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -63,8 +64,8 @@ const T_UPDATE: usize = 7;
 const T_HOTKEY: usize = 8;
 /// `--showtest`: drives the real app through open → search → close → reopen (CI)
 const T_SHOWTEST: usize = 9;
-/// start live capture once the first frame is on screen and no input is waiting (decision 69)
-const T_LIVE: usize = 10;
+/// while a screenshot tool has focus: is it still there, or did the user move on (decision 161)
+const T_SNIP: usize = 10;
 /// List + preview layout: update the pane a moment after the selection settles (holding ↓
 /// shouldn't read every file it passes)
 const T_PANE: usize = 11;
@@ -192,7 +193,7 @@ struct PendingEnter {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tier {
     Full,
-    /// live glass, cheaper blur, one refraction tap (decision 88)
+    /// cheaper blur, one refraction tap (decision 88)
     Balanced,
     Lite,
 }
@@ -327,7 +328,6 @@ struct App {
     status: String,
 
     hit: HitMap,
-    live: Option<Live>,
     snap: capture::Snap,
     win: RECT,
     work_rect: RECT,
@@ -341,10 +341,14 @@ struct App {
     started: Instant,
     /// GPU resets/removals seen in this run
     device_losses: u32,
-    /// live capture failed to start once in this run: don't retry on every open
+    /// live capture (the settings window's glass) failed to start once in this run: don't retry
     live_failed: bool,
-    /// a live-capture frame arrived; the next vblank tick applies it (at most one per refresh)
-    frame_waiting: bool,
+    /// a screenshot key (Win+Shift, PrtSc) was pressed while the bar had focus (decision 161)
+    snip_keys: Option<Instant>,
+    /// the bar stays open because a screenshot tool has focus; `T_SNIP` watches it (decision 161)
+    snipping: Option<Instant>,
+    /// the bar is hidden from screen captures right now (only during a drag)
+    capture_hidden: bool,
     /// something changed that the next tick must draw (cleared by every render)
     needs_render: bool,
     /// opened without keyboard focus: (foreground window at open, since). Watched by `T_FOCUS`
@@ -545,9 +549,9 @@ pub fn run() {
         log("failed to create Glare window");
         return;
     };
-    unsafe {
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    }
+    // 0.13: the bar is NOT excluded from screen captures, so Win+Shift+S, PrtSc, ShareX, OBS …
+    // see it (decision 160). Its glass is a snapshot taken while the window is hidden (open) or
+    // briefly excluded (drag): it never sees itself.
     guard::set_window(hwnd);
     running::start(hwnd);
     spawn_vsync(hwnd);
@@ -656,7 +660,6 @@ pub fn run() {
         quicklook: find_quicklook(),
         status: String::new(),
         hit: HitMap { rows: vec![], chips: vec![] },
-        live: None,
         snap: capture::Snap::new(),
         win: RECT::default(),
         work_rect: RECT::default(),
@@ -668,7 +671,9 @@ pub fn run() {
         started: Instant::now(),
         device_losses: 0,
         live_failed: false,
-        frame_waiting: false,
+        snip_keys: None,
+        snipping: None,
+        capture_hidden: false,
         needs_render: false,
         unfocused: None,
         balloon: Balloon::None,
@@ -1368,7 +1373,8 @@ fn create_window() -> Option<HWND> {
             hInstance: hinst.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).unwrap_or_default(),
+            hIcon: appicon::class_icons().0,
+            hIconSm: appicon::class_icons().1,
             ..Default::default()
         };
         RegisterClassExW(&wc);
@@ -1594,7 +1600,8 @@ fn spawn_vsync(hwnd: HWND) {
         let mut epoch = u32::MAX;
         let mut last = Instant::now();
         loop {
-            if !ANIM_WANTED.load(Ordering::Acquire) {
+            // the bar animating, or a settings-window live frame waiting for its vblank (decision 162)
+            if !ANIM_WANTED.load(Ordering::Acquire) && !settings_win::SETTINGS_FRAME.load(Ordering::Acquire) {
                 std::thread::park();
                 continue;
             }
@@ -1614,7 +1621,8 @@ fn spawn_vsync(hwnd: HWND) {
                 std::thread::sleep(min - el);
             }
             last = Instant::now();
-            if ANIM_WANTED.load(Ordering::Acquire) && !TICK_QUEUED.swap(true, Ordering::AcqRel) {
+            let wanted = ANIM_WANTED.load(Ordering::Acquire) || settings_win::SETTINGS_FRAME.load(Ordering::Acquire);
+            if wanted && !TICK_QUEUED.swap(true, Ordering::AcqRel) {
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hv as _)), WM_APP_TICK, WPARAM(0), LPARAM(0));
                 }
@@ -2400,9 +2408,7 @@ impl App {
             if let Some(g) = &mut self.gfx {
                 g.set_lite(lite);
             }
-            if self.tier == Tier::Lite {
-                self.live = None;
-            }
+            self.settings_sync_live();
         }
         if self.look.buttons == "always" {
             self.chips.set(1.0);
@@ -2416,11 +2422,6 @@ impl App {
                     self.fonts = Some(Fonts::new(&g.dwrite, &self.look.font));
                 }
                 self.lines = view::lines(&self.results);
-            }
-            if self.look.live_backdrop {
-                self.start_live();
-            } else {
-                self.live = None;
             }
             self.region_h = -1;
             self.retarget(false);
@@ -2526,14 +2527,37 @@ impl App {
         }
     }
 
-    /// Snapshot what's behind the window again (after a move or resize, without live glass).
+    /// Snapshot what's behind the window again (open, move, resize). The bar is in screen
+    /// captures since 0.13, so while it is on screen it hides from them for just this grab
+    /// (a drag keeps it hidden for the whole drag instead), and not at all while a screenshot
+    /// tool is open: then the glass keeps what it has and the bar stays in the shot (decision 160).
     fn regrab_backdrop(&mut self) {
+        if self.gfx.is_none() || self.snipping.is_some() {
+            return;
+        }
+        let ah = self.active_hwnd();
+        let temp = !self.capture_hidden && unsafe { IsWindowVisible(ah).as_bool() };
+        if temp {
+            capture::set_excluded(ah, true, true);
+        }
         let RECT { left: x, top: y, right, bottom } = self.win;
         if let Some(g) = &self.gfx {
             if let Some(px) = self.snap.grab(x, y, right - x, bottom - y) {
                 g.upload_backdrop(px, (right - x) as u32, (bottom - y) as u32);
                 g.blur_backdrop(self.blur_spread());
             }
+        }
+        if temp {
+            capture::set_excluded(ah, false, false);
+        }
+    }
+
+    /// Hide the bar from screen captures for a while (a drag regrabs on every move) or show it
+    /// in them again.
+    fn hide_from_capture(&mut self, on: bool) {
+        if self.capture_hidden != on {
+            self.capture_hidden = on;
+            capture::set_excluded(self.active_hwnd(), on, on);
         }
     }
 
@@ -2638,9 +2662,7 @@ impl App {
             self.win = RECT { left: x, top: y, right: x + w, bottom: y + h };
             let _ = SetWindowPos(ah, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
         }
-        if self.live.is_none() {
-            self.regrab_backdrop();
-        }
+        self.regrab_backdrop();
         self.render();
     }
 
@@ -2650,6 +2672,7 @@ impl App {
         if self.drag.take().is_none() {
             return;
         }
+        self.hide_from_capture(false);
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -2679,13 +2702,9 @@ impl App {
                 let (mut dx, mut dy) = (96u32, 96u32);
                 let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
                 self.scale = dx as f32 / 96.0;
-                self.live = None;
             }
             self.resize_visible();
             self.retarget(true);
-            if mon_changed {
-                self.start_live();
-            }
             self.render();
         }
     }
@@ -2728,7 +2747,6 @@ impl App {
             self.safe_show = 2;
             self.reset_after_failed_show();
         }
-        self.live = None;
         self.gfx = None;
         if crate::catch::guarded("show (fallback)", || self.show_inner()).is_none() {
             log("could not open even the plain Emergency Fallback bar");
@@ -2854,12 +2872,10 @@ impl App {
                 self.content.set(1.0);
                 self.mouse_in_bar = false;
                 self.region_h = -1;
-                // Live capture takes a moment to start, so it no longer sits between Alt+Space and
-                // the first frame: the bar appears on the snapshot (which looks the same), and
-                // capture starts from a low-priority timer once no input is waiting (decision 69).
+                // the glass stays the snapshot from this open: no live capture for the bar since
+                // 0.13, so it shows up in screenshots (decision 160)
                 self.mon = mon;
                 self.mon_origin = (mi.rcMonitor.left, mi.rcMonitor.top);
-                SetTimer(Some(self.hwnd), T_LIVE, USER_TIMER_MINIMUM, None);
                 // which windows are open, for Enter → switch to the app (decision 62)
                 running::refresh();
             }
@@ -2946,10 +2962,16 @@ impl App {
             None => true,
             Some(_) if fg == ah => true,
             Some((at_open, since)) => {
-                if fg.0 as isize != at_open || (since.elapsed() > Duration::from_secs(8) && !self.mouse_in_bar) {
-                    self.hide();
+                if fg.0 as isize != at_open && snip::tool_in_front() {
+                    // a screenshot tool, not the user moving on: stay in the shot (decision 161)
+                    self.start_snipping();
+                    true
+                } else {
+                    if fg.0 as isize != at_open || (since.elapsed() > Duration::from_secs(8) && !self.mouse_in_bar) {
+                        self.hide();
+                    }
+                    false
                 }
-                false
             }
         };
         if done || !self.visible || self.closing.is_some() {
@@ -2960,25 +2982,64 @@ impl App {
         }
     }
 
-    /// Live glass (Full tier): start capturing the monitor behind the bar.
-    fn start_live(&mut self) {
-        if !self.visible || self.closing.is_some() || self.live.is_some() {
+    /// The bar lost focus: is that a screenshot starting? A screenshot tool in front, or a
+    /// screenshot key pressed in the bar during the last 3 s (the tool may not be in front yet).
+    fn screenshot_starting(&self) -> bool {
+        snip::tool_in_front() || self.snip_keys.map(|t| t.elapsed() < Duration::from_secs(3)).unwrap_or(false)
+    }
+
+    /// Stay open while a screenshot tool has focus (decision 161). `T_SNIP` checks four times a
+    /// second whether it still has; the glass keeps its snapshot meanwhile.
+    fn start_snipping(&mut self) {
+        if !self.visible || self.closing.is_some() {
             return;
         }
-        if !(self.look.live_backdrop && self.tier != Tier::Lite && self.level.allows_live() && !self.live_failed) {
-            return;
+        if self.snipping.is_none() {
+            self.snipping = Some(Instant::now());
+            log("screenshot tool in front: the bar stays open for it");
         }
-        if let Some(g) = &self.gfx {
-            let _live = guard::enter(Stage::LiveStart);
-            match Live::start(&g.dxgi_device, self.mon, self.mon_origin, self.hwnd) {
-                Ok(l) => self.live = Some(l),
-                Err(e) => {
-                    // frozen glass for the rest of this run instead of retrying every open
-                    self.live_failed = true;
-                    log(&format!("live capture unavailable, using a snapshot: {e:?}"));
-                }
+        unsafe {
+            SetTimer(Some(self.hwnd), T_SNIP, 250, None);
+        }
+    }
+
+    fn end_snipping(&mut self) {
+        self.snip_keys = None;
+        if self.snipping.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_SNIP);
             }
         }
+    }
+
+    /// `T_SNIP`: the tool is still in front → wait. The bar is in front again → normal rules
+    /// (`WM_ACTIVATE` already ended it). Anything else → the user moved on: close, as a click
+    /// elsewhere would have. A key-started snip gets 2 s for its tool to come up.
+    fn check_snipping(&mut self) {
+        let Some(since) = self.snipping else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_SNIP);
+            }
+            return;
+        };
+        if !self.visible || self.closing.is_some() {
+            self.end_snipping();
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg == self.active_hwnd() {
+            self.end_snipping();
+            return;
+        }
+        if snip::tool_in_front() {
+            return;
+        }
+        let keyed = self.snip_keys.is_some();
+        if keyed && since.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.end_snipping();
+        self.hide();
     }
 
     /// Starts the close animation (a quick shrink + fade); the window hides when it ends.
@@ -2988,7 +3049,7 @@ impl App {
             return;
         }
         self.cancel_pending_enter();
-        self.live = None;
+        self.end_snipping();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_CARET);
         }
@@ -3001,6 +3062,8 @@ impl App {
     }
 
     fn finish_hide(&mut self) {
+        self.end_snipping();
+        self.hide_from_capture(false);
         self.closing = None;
         self.visible = false;
         self.last_closed = Instant::now();
@@ -3010,7 +3073,6 @@ impl App {
             if let Some(fh) = self.fallback_hwnd {
                 let _ = ShowWindow(fh, SW_HIDE);
             }
-            let _ = KillTimer(Some(self.hwnd), T_LIVE);
             SetTimer(Some(self.hwnd), T_TRIM, 1500, None);
         }
         self.stop_anim();
@@ -3117,14 +3179,6 @@ impl App {
         if self.closing.is_some() && moving {
             return; // nothing inside changes while closing
         }
-        // a live-capture frame: copy + blur here, once per refresh, not once per captured frame
-        if self.frame_waiting {
-            self.frame_waiting = false;
-            if self.apply_live_frame() {
-                self.needs_render = true;
-            }
-        }
-
         moving |= self.panel.step(dt);
         moving |= self.sel_y.step(dt);
         moving |= self.sel_h.step(dt);
@@ -3169,7 +3223,7 @@ impl App {
             self.render();
         }
         // a frame that couldn't be presented (busy swap chain) asks for one more tick
-        if !moving && !self.needs_render && !self.frame_waiting {
+        if !moving && !self.needs_render {
             self.stop_anim();
         }
     }
@@ -3713,7 +3767,6 @@ impl App {
     fn on_gpu_error(&mut self, what: &str) {
         self.device_losses += 1;
         log(&format!("graphics device lost ({what}), #{} in this run", self.device_losses));
-        self.live = None;
         self.gfx = None;
         if self.device_losses == 3 && guard::step_down("the GPU was lost 3 times in one run").is_some() {
             self.level = guard::level();
@@ -3743,9 +3796,12 @@ impl App {
     /// Apply a new graphics level now (tray → Try full glass again).
     fn apply_level(&mut self) {
         self.level = guard::level();
-        self.live = None;
         self.live_failed = false;
         self.device_losses = 0;
+        if let Some(sw) = &mut self.settings {
+            sw.stop_live();
+        }
+        self.settings_sync_live();
         if self.visible {
             self.finish_hide();
         }
@@ -3793,34 +3849,6 @@ impl App {
             }
             SetWindowRgn(ah, Some(rgn), true); // the system owns rgn now
         }
-    }
-
-    /// WM_APP_FRAME: something on the captured monitor changed. Only note it; the next vblank
-    /// tick applies it, so a busy screen (video, Task Manager, a game) costs at most one redraw per
-    /// refresh, and none when the change is not behind the bar.
-    fn on_frame(&mut self) {
-        if self.live.is_none() {
-            return;
-        }
-        self.frame_waiting = true;
-        self.ensure_ticking();
-    }
-
-    /// Copies + blurs the newest live frame if it changed what's behind the window.
-    /// Returns true when the backdrop changed (the caller redraws).
-    fn apply_live_frame(&mut self) -> bool {
-        let (Some(live), Some(g)) = (&self.live, &self.gfx) else { return false };
-        let _stage = guard::enter(Stage::LiveFrame);
-        let (ox, oy) = live.origin;
-        let behind = RECT { left: self.win.left - ox, top: self.win.top - oy, right: self.win.right - ox, bottom: self.win.bottom - oy };
-        let Some(tex) = live.latest(&behind) else { return false };
-        let src_left = behind.left.max(0) as u32;
-        let src_top = behind.top.max(0) as u32;
-        let dst_x = (-behind.left).max(0) as u32;
-        let dst_y = (-behind.top).max(0) as u32;
-        g.copy_backdrop_from(&tex, src_left, src_top, dst_x, dst_y);
-        g.blur_backdrop(self.blur_spread());
-        true
     }
 
     // ---------------- input ----------------
@@ -4552,6 +4580,7 @@ impl App {
                     SetCapture(ah);
                 }
                 self.drag = Some(Drag { cursor: c, win: self.win });
+                self.hide_from_capture(true);
             }
             return;
         }
@@ -4857,18 +4886,47 @@ fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         uCallbackMessage: WM_APP_TRAY,
         ..Default::default()
     };
-    unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        nid.hIcon = LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).unwrap_or_default();
-    }
+    // exact frame for the taskbar's scale (decision 158), not the stretched 32 px one
+    nid.hIcon = appicon::icon(appicon::tray_px());
     let tip: Vec<u16> = "Glare — Alt+Space".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
 }
 
 fn add_tray_icon(hwnd: HWND) {
+    TRAY_PX.store(appicon::tray_px(), Ordering::Relaxed);
+    taskbar_created_msg();
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd));
+    }
+}
+
+/// Tray icon size last handed to the shell; `refresh_tray_icon` only talks to it when this changes.
+static TRAY_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// "TaskbarCreated": Explorer restarted (or rebuilt the taskbar after a scaling change) — add the
+/// tray icon again, at the new size.
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn taskbar_created_msg() -> u32 {
+    let m = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    let m = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.store(m, Ordering::Relaxed);
+    m
+}
+
+/// Scaling or the taskbar's monitor changed: give the tray the icon frame for the new size.
+fn refresh_tray_icon(hwnd: HWND) {
+    let px = appicon::tray_px();
+    if TRAY_PX.swap(px, Ordering::Relaxed) == px {
+        return;
+    }
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_ICON;
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -4894,6 +4952,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
         (x / scale, y / scale)
     };
+    if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+        add_tray_icon(hwnd);
+        return LRESULT(0);
+    }
     match msg {
         WM_HOTKEY => {
             if a.visible && a.closing.is_none() {
@@ -4917,6 +4979,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         }
         WM_APP_TICK => {
             TICK_QUEUED.store(false, Ordering::Release);
+            if settings_win::SETTINGS_FRAME.swap(false, Ordering::AcqRel) {
+                a.apply_settings_frame();
+            }
             if a.anim_running {
                 a.tick_anim();
             }
@@ -4932,10 +4997,6 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         }
         WM_APP_HOTCACHE => {
             a.on_hot_preload();
-            LRESULT(0)
-        }
-        WM_APP_FRAME => {
-            a.on_frame();
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {
@@ -4999,9 +5060,8 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             match wp.0 {
                 // with vblank pacing this timer is only a safety net
                 T_ANIM if VSYNC.get().is_none() || a.last_tick.elapsed() > Duration::from_millis(40) => a.tick_anim(),
-                T_LIVE => {
-                    let _ = KillTimer(Some(hwnd), T_LIVE);
-                    a.start_live();
+                T_SNIP => {
+                    a.check_snipping();
                 }
                 T_PANE => {
                     let _ = KillTimer(Some(hwnd), T_PANE);
@@ -5052,13 +5112,23 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             if hwnd == a.active_hwnd() && (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 // Grace window: ignore spurious early deactivation right after show()
                 if a.opened_at.elapsed() >= Duration::from_millis(200) {
-                    a.hide();
+                    if a.screenshot_starting() {
+                        // a screenshot tool took focus: stay in the shot (decision 161)
+                        a.start_snipping();
+                    } else {
+                        a.hide();
+                    }
                 }
+            } else if hwnd == a.active_hwnd() && a.snipping.is_some() {
+                a.end_snipping(); // back to the bar after the snip: normal rules again
             }
             LRESULT(0)
         }
         WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEWHEEL if a.closing.is_some() => LRESULT(0),
         WM_KEYDOWN => {
+            if snip::is_snip_key(wp.0 as u16) {
+                a.snip_keys = Some(Instant::now());
+            }
             // bit 30: the key was already down (auto-repeat while held)
             a.key_repeat = (lp.0 >> 30) & 1 == 1;
             // Committed Enter: drain any WM_CHAR messages still queued ahead of/alongside Enter
@@ -5076,6 +5146,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
         }
         WM_KEYUP => {
+            // PrtSc often arrives only as a key-up (the shell takes the key-down as its hotkey)
+            if wp.0 as u16 == VK_SNAPSHOT.0 {
+                a.snip_keys = Some(Instant::now());
+            }
             if a.key_repeat {
                 a.key_repeat = false;
                 let r = a.scroll_response(false);
@@ -5083,7 +5157,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_SYSKEYUP if wp.0 as u16 == VK_SNAPSHOT.0 => {
+            a.snip_keys = Some(Instant::now()); // Alt+PrtSc
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_SYSKEYDOWN => {
+            if wp.0 as u16 == VK_SNAPSHOT.0 {
+                a.snip_keys = Some(Instant::now());
+            }
             if wp.0 as u16 == VK_F4.0 {
                 a.hide();
                 return LRESULT(0);
@@ -5154,6 +5235,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            refresh_tray_icon(hwnd);
             let dpi = (wp.0 & 0xFFFF) as u32;
             if dpi >= 48 {
                 a.scale = dpi as f32 / 96.0;
@@ -5165,6 +5247,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            refresh_tray_icon(hwnd);
             a.motion = super::anim::system_animations_on();
             let (dark, accent) = system_theme();
             if dark != a.windows_dark || accent != a.win_accent {
@@ -5180,7 +5263,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
         WM_DISPLAYCHANGE => {
             // monitors or GPU changed: rebuild the graphics on the next open
             VSYNC_EPOCH.fetch_add(1, Ordering::Relaxed);
-            a.live = None;
+            refresh_tray_icon(hwnd);
+            if let Some(sw) = &mut a.settings {
+                sw.stop_live(); // restarts on the next frame request with the new monitor layout
+            }
             if !a.visible {
                 a.gfx = None;
             }

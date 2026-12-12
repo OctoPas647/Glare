@@ -24,6 +24,18 @@ _Avoid_: Category, category row, group header
 A translucent material that blurs and refracts the content behind the **Bar** and **Panel** with specular edge highlights.
 _Avoid_: Frosted blur, acrylic, transparency
 
+**Frozen Glass**:
+The **Bar**'s **Liquid Glass** made from one picture of what was behind it when it opened (or was dragged), so the Bar itself always shows up in screenshots.
+_Avoid_: Snapshot mode, static blur
+
+**Live Glass**:
+**Liquid Glass** that follows what is behind it while it is on screen; only the settings window has it, which keeps that window out of screenshots except while **Snipping**.
+_Avoid_: Live backdrop, real-time blur
+
+**Snipping**:
+The time a screenshot tool (Snipping Tool, ShareX, Greenshot, Lightshot) has focus after being started over Glare: the **Bar** stays open for it, and the settings window shows itself to captures.
+_Avoid_: Capture mode, screenshot mode
+
 **Look**:
 A complete visual configuration covering dimensions, typography, glass optics, colors, motion, mouse behavior, positioning, and layout era.
 _Avoid_: Theme, skin, style
@@ -109,7 +121,7 @@ Automatic sizing and positioning of the **Bar** and **Panel** to each monitor's 
 _Avoid_: Responsive mode, screen clamp
 
 **Tier**:
-The visual and compute quality level chosen for the host machine's capability, ranging from full live refraction to lightweight frozen backdrop.
+The visual and compute quality level chosen for the host machine's capability, ranging from full refraction with colour fringes to the cheapest glass (the lowest also keeps the settings window's glass still).
 _Avoid_: Performance mode, quality preset
 
 **Graphics Level**:

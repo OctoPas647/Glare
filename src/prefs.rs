@@ -300,12 +300,11 @@ fn build() -> Vec<Item> {
             "smoothness",
             "Smoothness",
             "Smoothness",
-            "Automatic measures the PC once. Full: live glass. Balanced: live glass, cheaper blur. Lite: frozen glass, cheapest",
+            "Automatic measures the PC once. Full: sharpest glass with colour fringes. Balanced: cheaper blur. Lite: cheapest, and the settings window's glass stays still",
             "performance smooth tier lite balanced full fps",
             smoothness,
             SMOOTHNESS
         ),
-        ltoggle!("live_backdrop", "Smoothness", "Live glass", "Keep bending what's behind while Glare is open (Full and Balanced)", "live capture backdrop video", live_backdrop),
         Item {
             id: "anim_on",
             page: Page::Looks,

@@ -1,7 +1,8 @@
 # Glare — code map (what is where, and how it works)
 
-**Read this first before changing Glare.** It describes the code as it is on `main` (0.12 =
-Quiet Start, Hover Highlight, updates that install, 2026-12-09; first written from `b1b8b60`, 0.5.11). Every later change adds a line to the
+**Read this first before changing Glare.** It describes the code as it is on `main` (0.13 =
+sharp logo & screenshots, 2026-12-12; 0.12 = Quiet Start, Hover Highlight, updates that install; first written
+from `b1b8b60`, 0.5.11). Every later change adds a line to the
 change log at the bottom and updates the section it touched, so this file always matches `main`.
 
 Companion documents (grill-with-docs style):
@@ -33,8 +34,10 @@ src/switches.rs       function settings (feature + protective switches, Advanced
 src/prefs.rs          every setting as data (page/section/label/help/get/set), settings search, `settings blur` bar rows
 src/symtab.rs         reads the symbol table appended to Glare.exe (crash reports)
 tools/symtab/         CI tool: glare.pdb → compact symbol table appended to the exe
+tools/icongen/        run by hand: assets/glare.svg (+ glare-small.svg ≤ 24 px) → assets/glare.ico, 19 sizes (decision 158)
 resources/            words_en.txt / words_bg.txt (Tab completion, include_str!'d into the exe)
-assets/               glare.ico, glare.rc, glare.manifest
+assets/               glare.svg (master logo, also drawn on the About page), glare-small.svg, glare.ico (generated,
+                      committed), glare.rc, glare.manifest
 .github/workflows/build.yml   the only build/release pipeline (see §9)
 ```
 
@@ -70,7 +73,8 @@ No UI framework, no async runtime, no HTTP crate (WinHTTP is used).
    `engine.use_threads(qos::search_helpers(), search_thread_init)` only records the count: the helper threads start on
    the first `search_fast` (decision 154, §3).
 7. `create_window()` — `WS_POPUP`, `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
-   (no taskbar button, drawn only through DirectComposition).
+   (no taskbar button, drawn only through DirectComposition). **Not** excluded from screen captures since 0.13
+   (decision 160): Win+Shift+S, PrtSc, ShareX, OBS see the bar.
 8. Workers (all idle until asked): `running::start` (`glare-windows`, open-window snapshots), `spawn_vsync`
    (`glare-vsync`, animation pacing), `spawn_search_worker` (thread `glare-search`), `spawn_icon_worker`
    (`glare-icons`), `glare-peek`, clipboard listener, PowerShell runner. `log(qos::describe())` writes the CPU layout.
@@ -98,7 +102,7 @@ channels + `PostMessageW(WM_APP_*)`.
 | id | meaning |
 |---|---|
 | `WM_APP_SHOW` | open the bar (hotkey, second instance, Start menu) |
-| `WM_APP_FRAME` (capture.rs) | a new live-capture frame arrived: `on_frame` only sets `frame_waiting` + `ensure_ticking`; the next `WM_APP_TICK` applies it (`apply_live_frame`) |
+| `WM_APP_FRAME` (capture.rs) | goes to the **settings window**: a live-capture frame arrived; `settings_frame_arrived` sets `SETTINGS_FRAME` + unparks `glare-vsync`; the next `WM_APP_TICK` applies it (`apply_settings_frame`). The bar has no live capture since 0.13 |
 | `WM_APP_RESULTS` | search worker posted results |
 | `WM_APP_ICON` | icon worker posted pixels (or skipped stale generation) |
 | `WM_APP_PEEK` (WM_APP+11) | off-UI-thread `glare-peek` worker finished building Peek / preview pane metadata |
@@ -106,9 +110,10 @@ channels + `PostMessageW(WM_APP_*)`.
 | `quiet::WM_APP_GFX` (WM_APP+13) | graphics built off the UI thread are waiting in `GFX_SLOT`: adopt now, or at the next open while the plain bar is on screen |
 | `quiet::WM_APP_WARMED` (WM_APP+14) | the warm-up finished: update check + `T_UPDATE` schedule |
 | `WM_APP_TRAY`, `WM_APP_RELOAD`, `WM_APP_UPDATE`, `WM_APP_REPORT`, `WM_APP_QUIT` | tray, app/index list reloaded, update found, crash report ready, quit |
-| `WM_APP_TICK` (WM_APP+10) | one animation frame, posted by `glare-vsync` once per monitor refresh (coalesced by `TICK_QUEUED`) |
+| `WM_APP_TICK` (WM_APP+10) | one animation frame, posted by `glare-vsync` once per monitor refresh (coalesced by `TICK_QUEUED`) while the bar animates or a settings-window frame waits |
 | `T_ANIM` | 8 ms animation tick only when the vsync thread couldn't start; otherwise a 50 ms safety net that ticks only if no frame came for 40 ms |
-| `T_LIVE` (10 ms, low-priority WM_TIMER) | starts live capture after the first frame, once no input is waiting (`start_live`) |
+| `T_SNIP` (250 ms) | only while **Snipping** (a screenshot tool took focus from the bar): `check_snipping` keeps the bar open while the tool is in front, ends on the bar regaining focus, hides when anything else is in front (decision 161) |
+| `TaskbarCreated` (registered) | Explorer rebuilt the taskbar: `add_tray_icon` again, at the new size |
 | `T_CARET` (530 ms) | caret blink |
 | `T_TRIM` | 1.5 s after hide: drop big thumbnails only |
 | `T_FOCUS` (250 ms) | only while the bar is open *without* keyboard focus (`take_focus` failed): `check_focus` hides it when the foreground window changes, or after 8 s unless the mouse is on it |
@@ -142,11 +147,11 @@ channels + `PostMessageW(WM_APP_*)`.
   Window is always the *full* size (`view::window_size_dip()` = 792 × 572 DIP); what you see is
   clipped by `update_region()` (a GDI round-rect region around bar + panel).
 - GDI snapshot of what's behind (`capture::Snap::grab`) → `upload_backdrop` → `blur_backdrop`,
-  before the window is visible.
+  before the window is visible: the bar's **Frozen Glass**, its only glass since 0.13. `regrab_backdrop` (reopen,
+  resize) hides the visible bar from captures for that one grab (`capture::set_excluded` + `DwmFlush`), never
+  while Snipping (decision 160).
 - Resets the editor/results/springs (opens as the bar alone, decision 33).
-- Stores `mon`/`mon_origin` and sets `T_LIVE`; **live capture no longer starts inside `show()`**.
-  `start_live()` runs from that low-priority timer (Full tier + `live_backdrop` + level allows →
-  `capture::Live::start`), so the first frame (on the snapshot, same look) and typing never wait for it.
+- Stores `mon`/`mon_origin`. No live capture for the bar (0.13, decision 160).
 - `running::refresh()` — background snapshot of open windows for switch-to-app.
 - `open_s` spring 0.94 → 1.0 + fade, applied as a **DirectComposition transform** (`gfx.set_visual`)
   so the pop-in costs no redraw.
@@ -155,7 +160,14 @@ channels + `PostMessageW(WM_APP_*)`.
   posting `WM_APP_SHOW`. Then caret timer, `search()` with the empty text.
 
 ### Hide — `hide()` / `finish_hide()`
-Drops live capture, 140 ms shrink + fade (`tick_anim`), then `SW_HIDE`. No working-set trim.
+Ends Snipping, 140 ms shrink + fade (`tick_anim`), then `SW_HIDE`. No working-set trim.
+
+### Screenshots — `src/ui/snip.rs` (decisions 160–162)
+`WM_ACTIVATE` (inactive, after the 200 ms grace) → `screenshot_starting()` = `snip::tool_in_front()` (foreground
+exe is ScreenClippingHost / SnippingTool / ScreenSketch / ShareX / Greenshot / Lightshot, via
+`running::exe_of_window`) or a screenshot key in the bar in the last 3 s (`snip_keys`, set by `snip::is_snip_key`:
+Win+Shift pair, PrtSc down/up, Alt+PrtSc) → `start_snipping` (stay open, `T_SNIP`) instead of `hide()`.
+`check_focus` (unfocused open) does the same. The bar is in captures anyway; Snipping only keeps it open.
 
 ### Typing — `key_down`, `char_input`, `edited()`
 `WM_KEYDOWN` sets `key_repeat` from lParam bit 30 (held key); `WM_KEYUP` clears it and resets the
@@ -284,11 +296,12 @@ everything jumps (`self.motion`).
 redraw request). `tick_anim` applies a waiting live frame, steps the springs and calls `render()` only if
 `needs_render`, a row fade changed, or `inner_state()` (panel, selection, scroll, chips, echo, content springs)
 changed — the pop-in/close transform alone never redraws. It stops when nothing moves and nothing is pending.
-**Live frames** (decision 131): `capture::Live` sets `MinUpdateInterval` 33 ms and dirty-region mode `ReportOnly`
-(24H2+, ignored elsewhere); `Live::latest(&behind)` drains all waiting frames and returns None when none of their
-dirty rectangles touches the window's rectangle (monitor coordinates), so changes elsewhere cost nothing.
-**Pacing** (decision 68): `start_anim` sets `ANIM_WANTED`, stores the bar's centre in `VSYNC_AT` and
-unparks `glare-vsync`, which waits on `IDXGIOutput::WaitForVBlank` of the monitor under the bar
+**Live frames** (decisions 131, 162 — the settings window only since 0.13): `capture::Live` sets `MinUpdateInterval`
+33 ms and dirty-region mode `ReportOnly` (24H2+, ignored elsewhere); `Live::latest(&behind)` drains all waiting frames
+and returns None when none of their dirty rectangles touches the window's rectangle (monitor coordinates), so changes
+elsewhere cost nothing. Each `Live` has its own `pending` flag (one `WM_APP_FRAME` in flight).
+**Pacing** (decision 68): `start_anim` sets `ANIM_WANTED` (or a settings frame sets `settings_win::SETTINGS_FRAME`),
+stores the bar's (settings window's) centre in `VSYNC_AT` and unparks `glare-vsync`, which waits on `IDXGIOutput::WaitForVBlank` of the monitor under the bar
 (outputs re-enumerated when `VSYNC_EPOCH` changes on `WM_DISPLAYCHANGE`), never faster than 3.5 ms
 (8 ms without an output), and posts `WM_APP_TICK`. `stop_anim` clears the flag (thread parks).
 `Spring::retune(response, damping)` changes a spring's speed without a jump.
@@ -313,9 +326,9 @@ an old settings.json value is ignored). **One click on a row opens it** (`mouse_
 `navigated`, `execute`, decision 149); the second click of a double-click lands while closing and is
 swallowed. `light_follows` stores `light` (px) and redraws. Dragging: `in_drag_zone` = the bar's empty edges (left of / right of `text_area`, not a
 chip); `mouse_down` → `Drag` + `SetCapture`, `drag_to` (snap to centre lines / default height,
-`clamp_to` keeps the bar on screen, regrabs the snapshot without live glass), `WM_LBUTTONUP` →
-`end_drag` saves `cfg.positions[monitor]` (share of the work area) and restarts live capture on a new
-monitor; double-click on an edge → `reset_position`. `WM_SETCURSOR` shows `IDC_SIZEALL` there.
+`clamp_to` keeps the bar on screen, regrabs the snapshot each move; the bar is hidden from captures for the whole
+drag: `hide_from_capture(true)` on `mouse_down`), `WM_LBUTTONUP` → `end_drag` saves `cfg.positions[monitor]` (share
+of the work area) and shows the bar to captures again; double-click on an edge → `reset_position`. `WM_SETCURSOR` shows `IDC_SIZEALL` there.
 
 ---
 
@@ -348,7 +361,9 @@ plans, Bluetooth), `sysinfo.rs`, `terminal.rs` (WT profiles, WSL, startup apps, 
 `tools.rs` (finds Everything/WizTree/Geek), `live.rs` (currency, time, weather, define — network only
 on clear requests).
 
-Executors/helpers: `actions.rs` (runs an `Action`), `ops.rs` (`Action::Do` off-thread),
+Executors/helpers: `appicon.rs` (the logo at the exact pixel size for a DPI: `icon(px)`, `small(dpi)`, `big(dpi)`,
+`tray_px()` at the taskbar's DPI, `set_window_icons(hwnd)`; `LoadImageW` frames cached for the process,
+decision 158), `actions.rs` (runs an `Action`), `ops.rs` (`Action::Do` off-thread),
 `system.rs` (lock/sleep/volume/radios/dark mode/notifications/notes), `clipboard.rs` (history +
 paste-back via `SetForegroundWindow(prev)`), `command.rs` (fresh PowerShell per command, streamed),
 `ai.rs` (llama.cpp on demand / OpenRouter), `creds.rs` (Credential Manager), `http.rs` (WinHTTP),
@@ -357,7 +372,7 @@ paste-back via `SetForegroundWindow(prev)`), `command.rs` (fresh PowerShell per 
 against GitHub's size + MZ/PE header, then the rename swap `Glare.exe` → `Glare.old.exe`, `Glare.new.exe` → `Glare.exe`;
 `rollback`, `remove_old`, `test_download` for the self-test), `util.rs` (wide strings, shell_open, …),
 `qos.rs` (CPU topology from `GetSystemCpuSetInformation`, thread QoS), `running.rs` (open windows,
-switch-to-app).
+switch-to-app; `exe_of_window` for screenshot-tool detection).
 
 ---
 
@@ -371,8 +386,18 @@ switch-to-app).
 **The settings window** (`src/ui/settings.rs`, a child module `settings_win` of `ui::app`, so it
 works on `App` directly): opened by Ctrl+, in the bar, tray → Settings…, `settings` / `settings blur`
 in the bar (`prefs::GlareSettingsProvider` → `Action::Do{op:"glare_settings"}`). Own HWND
-(`GlareSettings`, taskbar button, excluded from capture), own `Gfx` (glass over a snapshot,
-regrabbed after a move), own text formats — all dropped on close. Immediate-mode drawing: `paint` →
+(`GlareSettings`, taskbar button, its small + big icon per monitor DPI via `appicon::set_window_icons`), own `Gfx`,
+own text formats — all dropped on close. **Live Glass** (decision 162): `settings_sync_live` starts `Live` on the
+window's monitor when `settings_live_allowed` (hardware device, not minimised, not Snipping, tier ≠ Lite,
+`level.allows_live()`, capture never failed); `WM_SIZE`, `WM_EXITSIZEMOVE` (new monitor), tier/level changes resync it;
+frames go through the vblank (see §4) and are drained but not drawn while `covered` (a window in front covers it).
+The snapshot (`grab_backdrop`) is still the first glass and the one after a move. The window is excluded from
+captures except **Snipping**: `snip::is_snip_key` in `WM_KEYDOWN`/`WM_SYSKEYDOWN` (or PrtSc up) →
+`settings_snip_begin` (live stops, glass frozen, `set_excluded(false)`, `T_SNIPS` 250 ms) → `settings_snip_check`
+ends it when the keys are up and the window is in front again, or after 2 s without a screenshot tool →
+`settings_snip_end` (excluded again, live again). About page: `paint_about_header` draws `assets/glare.svg` with
+`ID2D1DeviceContext5::DrawSvgDocument` (`make_logo`, made on first use; no logo before Windows 10 1703) +
+"Glare" + version (decision 159). Immediate-mode drawing: `paint` →
 sidebar (search, pages, undo/redo) + header + the page's `prefs::items()` (or `prefs::search`) →
 `item()` per kind (slider, toggle, pills, text, hotkey, colour HSV strips + swatches, font list,
 profiles/presets/rules, buttons, info). Hits are rebuilt every frame (`hits`, `hit_at`). Changes:
@@ -456,6 +481,9 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 | the settings window | `src/ui/settings.rs` (`paint`, `item`, `settings_click`, `settings_key`) |
 | a new on/off for a feature | a field in `switches.rs` + one `stoggle!`/`snum!` item in `prefs.rs` + read it with `switches::with` |
 | corner radius, glass look numbers | `App::glass_consts` (app.rs ~1986), `shaders.hlsl` |
+| the logo / app icon | edit `assets/glare.svg` (+ `glare-small.svg`), run `cargo run --release --manifest-path tools/icongen/Cargo.toml`, commit `assets/glare.ico`; sizes per DPI: `win/appicon.rs` |
+| screenshots (what is in captures, staying open for a tool) | `src/ui/snip.rs`, `App::start_snipping` / `check_snipping`, `regrab_backdrop` / `hide_from_capture`; settings: `settings_snip_*` |
+| the settings window's live glass | `settings_sync_live`, `settings_frame_arrived`, `apply_settings_frame` (settings.rs) |
 | where the bar opens / which monitor | `App::show` (app.rs ~1464) |
 | clickable/visible region | `App::update_region` (app.rs ~2115) |
 | animation feel | spring constants in `run()` (~398), `tick_anim` |
@@ -472,6 +500,16 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 ---
 
 ## Change log
+
+- 2026-12-12 — **Sharp logo & screenshots** (0.13; decisions 158–163). New: `assets/glare.svg` + `glare-small.svg`
+  (Direct2D-safe vector logo), `tools/icongen` (→ `glare.ico`, 19 sizes, 16–256), `src/win/appicon.rs` (exact-size
+  icons: window classes, settings window per DPI, tray at the taskbar's DPI + refresh + `TaskbarCreated`,
+  notifications with the logo), About header with the SVG logo (`make_logo`, `paint_about_header`). Bar: no
+  `WDA_EXCLUDEFROMCAPTURE`, no live capture (`start_live`, `T_LIVE`, `on_frame`, `apply_live_frame`, `frame_waiting`,
+  `App.live` and the Looks `live_backdrop` setting removed), `regrab_backdrop` hides it from captures per grab,
+  `hide_from_capture` for drags, `src/ui/snip.rs` + `start_snipping` / `check_snipping` / `T_SNIP`. Settings window:
+  live glass (`settings_sync_live`, `SETTINGS_FRAME` through `glare-vsync`, `covered`), Snipping (`T_SNIPS`).
+  `capture::set_excluded`; `Live` keeps its own `pending` flag (the thread-local is gone).
 
 - 2026-12-09 — **Updates that actually install** (0.12; decisions 155–157). The old updater
   downloaded into RAM (a dropped connection still counted), then a hidden PowerShell script waited 20 s, and if the
