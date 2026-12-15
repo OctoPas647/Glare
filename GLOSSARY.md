@@ -114,6 +114,10 @@ _Avoid_: File crawler, desktop indexer
 The saved copy of the **Local Index** loaded immediately when Glare starts so searching works before the startup refresh pass finishes.
 _Avoid_: Startup cache, cold dump
 
+**Local App Link**:
+The way another program on the same PC asks Glare to start its local AI, without any network connection.
+_Avoid_: API, server, plugin, IPC endpoint
+
 ## Reliability & Lifecycle
 
 **Display Auto-Fit**:

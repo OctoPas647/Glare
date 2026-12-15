@@ -20,7 +20,7 @@ use crate::search::result::*;
 use crate::search::store::Store;
 use crate::search::extra::{AiRowProvider, ClipboardProvider, CommandProvider};
 use crate::search::quick::QuickProvider;
-use crate::win::{actions, ai, appicon, apps::AppsProvider, browser, clipboard, command, devices, environ, everything, files, icons, import, index::{self, LocalIndexProvider}, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
+use crate::win::{actions, ai, appicon, apps::AppsProvider, browser, clipboard, command, devices, environ, everything, files, icons, import, index::{self, LocalIndexProvider}, install, layouts, link, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -553,6 +553,7 @@ pub fn run() {
     // see it (decision 160). Its glass is a snapshot taken while the window is hidden (open) or
     // briefly excluded (drag): it never sees itself.
     guard::set_window(hwnd);
+    link::allow(hwnd);
     running::start(hwnd);
     spawn_vsync(hwnd);
     log(&qos::describe());
@@ -5086,6 +5087,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             PostQuitMessage(0);
             LRESULT(0)
         }
+        WM_COPYDATA => match link::on_copydata(&a.cfg, lp) {
+            Some(r) => r,
+            None => DefWindowProcW(hwnd, msg, wp, lp),
+        },
         quiet::WM_APP_GFX => {
             a.on_gfx_built();
             LRESULT(0)

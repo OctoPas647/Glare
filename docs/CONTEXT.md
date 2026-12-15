@@ -333,6 +333,17 @@ Enter on an app that's already open switches to its old window (decision 62), wh
 | 165 | **Terminals always open a new window** on Enter (PowerShell, Command Prompt, Windows Terminal, WSL, Git Bash, …); every other app still switches to its open window (narrows decision 62) | Q1 |
 | 166 | Goes into the open 0.13 branch, not straight to main | Q2 |
 
+### 0.12.1 Local App Link (2026-12-12, asked while grilling IELTS Studio)
+
+Owner wants his IELTS Studio (a local web app on the same PC) to use Glare's AI setup instead of asking for an API key,
+and to let Glare start the local model for it. (Numbered 158–160 on main until 0.13 was merged with it.)
+
+| # | Decision | Source |
+|---|----------|--------|
+| 167 | **Local App Link**: another program on the same PC can ask Glare to start its local AI with a `WM_COPYDATA` window message (`ai.ensure`, `ai.status`). No port, no network; same model choice and idle stop as `ai:`. Glare on OpenRouter answers "AI is off" and the caller uses OpenRouter itself | IELTS Studio grilling |
+| 168 | Opening IELTS Studio from the bar needs no Glare code: IELTS Studio installs a Start-menu shortcut, which Glare's app index already finds | IELTS Studio grilling |
+| 169 | Pushed straight to main as 0.12.1 (owner's choice), separate from the open 0.13 branch | IELTS Studio grilling |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,

@@ -376,7 +376,9 @@ against GitHub's size + MZ/PE header, then the rename swap `Glare.exe` → `Glar
 switch-to-app, `is_terminal`; `exe_of_window` for screenshot-tool detection), `environ.rs` (Fresh Environment: `refresh()`
 puts Windows' current variables into this process; called by `shell_open`, `open_shell_item`, `command.rs`, the Explorer
 restart and `glare-windows` at its start and on every open. **Anything new that starts a user's program must call it**,
-decision 164).
+decision 164), `link.rs` (Local App Link: `WM_COPYDATA` with `dwData = 'GLAI'` → `ai.ensure` /
+`ai.status`, so a local app such as IELTS Studio can have Glare start llama-server; `allow` lets the message past
+UIPI; hooked in `handle_message`, decision 167).
 
 ---
 
@@ -520,6 +522,10 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
   `hide_from_capture` for drags, `src/ui/snip.rs` + `start_snipping` / `check_snipping` / `T_SNIP`. Settings window:
   live glass (`settings_sync_live`, `SETTINGS_FRAME` through `glare-vsync`, `covered`), Snipping (`T_SNIPS`).
   `capture::set_excluded`; `Live` keeps its own `pending` flag (the thread-local is gone).
+- 2026-12-12 — **Local App Link** (0.12.1; decisions 167–169, first numbered 158–160). `win/link.rs` answers `WM_COPYDATA`
+  (`dwData` 'GLAI'): `ai.ensure` starts llama-server in the background via `ai::ensure_up_with` (new: `ensure_up`
+  minus the bar), `ai.status` says whether it came up. `link::allow` adds the UIPI filter after `create_window`.
+  Used by IELTS Studio so it needs no API key on this PC.
 
 - 2026-12-09 — **Updates that actually install** (0.12; decisions 155–157). The old updater
   downloaded into RAM (a dropped connection still counted), then a hidden PowerShell script waited 20 s, and if the

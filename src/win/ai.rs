@@ -84,6 +84,11 @@ fn locate(cfg: &Config) -> Option<(String, String)> {
 
 /// Make sure a server answers; start llama-server if needed.
 pub fn ensure_up(cfg: &Config, sink: &Sink) -> Result<(), String> {
+    ensure_up_with(cfg, &|s| sink.status(s))
+}
+
+/// Same as `ensure_up`, for callers without a bar to show progress in (see `link.rs`).
+pub fn ensure_up_with(cfg: &Config, status: &dyn Fn(String)) -> Result<(), String> {
     *LAST_USED.lock() = Some(Instant::now());
     if is_up(cfg) {
         return Ok(());
@@ -96,7 +101,7 @@ pub fn ensure_up(cfg: &Config, sink: &Sink) -> Result<(), String> {
     };
     let port = endpoint(cfg).rsplit(':').next().and_then(|p| p.split('/').next()).and_then(|p| p.parse::<u16>().ok()).unwrap_or(9931);
     let name = std::path::Path::new(&model).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    sink.status(format!("Loading {name}…"));
+    status(format!("Loading {name}…"));
     let child = Command::new(&exe)
         .args(["-m", &model, "--host", "127.0.0.1", "--port", &port.to_string(), "-ngl", "99", "-c", "8192"])
         .stdin(Stdio::null())
