@@ -209,7 +209,8 @@ staggered birth time (22 ms apart, max 8); keeps selection on the same key if th
 - **Apps** (decision 62): if `cfg.switch_to_open` and no Ctrl/Shift and the row isn't Ctrl+K's
   `menu:new`: `running::find(parsing, exe)` → `running::activate(hwnd)` right after `hide()` starts
   the close animation. Otherwise `Action::LaunchApp` → `shell_open("shell:AppsFolder\\<parsing>")`
-  (admin: `runas` on the exe). Shift+Enter = always new.
+  (admin: `runas` on the exe). Shift+Enter = always new. `find` returns None for terminals (`is_terminal`), so they
+  always open new (decision 165); `shell_open` calls `environ::refresh` first, so the app gets today's PATH (164).
 - `win/running.rs`: snapshot of Alt+Tab-eligible windows (visible, not cloaked, not tool/owned,
   titled; Glare, desktop and taskbar excluded) in Z-order with exe + AUMIDs (window property,
   packaged process, Store-app CoreWindow child). `prefetch` resolves the exe behind AUMID-only Start
@@ -372,7 +373,10 @@ paste-back via `SetForegroundWindow(prev)`), `command.rs` (fresh PowerShell per 
 against GitHub's size + MZ/PE header, then the rename swap `Glare.exe` → `Glare.old.exe`, `Glare.new.exe` → `Glare.exe`;
 `rollback`, `remove_old`, `test_download` for the self-test), `util.rs` (wide strings, shell_open, …),
 `qos.rs` (CPU topology from `GetSystemCpuSetInformation`, thread QoS), `running.rs` (open windows,
-switch-to-app; `exe_of_window` for screenshot-tool detection).
+switch-to-app, `is_terminal`; `exe_of_window` for screenshot-tool detection), `environ.rs` (Fresh Environment: `refresh()`
+puts Windows' current variables into this process; called by `shell_open`, `open_shell_item`, `command.rs`, the Explorer
+restart and `glare-windows` at its start and on every open. **Anything new that starts a user's program must call it**,
+decision 164).
 
 ---
 
@@ -490,6 +494,8 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 | selection/scroll behaviour | `move_sel`, `retarget`, `ensure_visible`, `view::draw_list` |
 | hover behaviour | `mouse_move`, `mouse_leave`, `chips` spring, `view::draw` chips |
 | what Enter does for an app | `execute_result` (switch, `win/running.rs`), `win/actions.rs::execute` (launch) |
+| which apps count as terminals (always a new window) | `win/running.rs::is_terminal` |
+| the PATH / variables a started app gets | `win/environ.rs` |
 | search threading | `spawn_search_worker`, `Engine::search_fast` / `search`, `search/pool.rs` |
 | thread QoS / P-cores | `win/qos.rs` (`ui`, `interactive`, `background`, `search_helpers`) |
 | what runs at start / at sign-in, the warm-up order, graphics off the UI thread | `src/ui/quiet.rs` (`spawn_warmup`, `warm_up`, `wait_until_settled`, `request_gfx`, `adopt_built_gfx`), `run()` |
@@ -501,6 +507,10 @@ completion sources (21), `kill` double-Enter (55), update check daily (26), etc.
 
 ## Change log
 
+- 2026-12-15 — **Fresh launches** (0.13; decisions 164–166). New `src/win/environ.rs` (`refresh`, pure `changes` with
+  tests) hooked into `util::shell_open` / `open_shell_item`, `command::Runner::run`, `restart_explorer` and the
+  `glare-windows` thread; `running::is_terminal` makes `find` skip terminals. Self-test: `fresh environment`, and on CI
+  only `fresh_path_launch_test` (edits the user's PATH, then opens PowerShell from the app list and asks it).
 - 2026-12-12 — **Sharp logo & screenshots** (0.13; decisions 158–163). New: `assets/glare.svg` + `glare-small.svg`
   (Direct2D-safe vector logo), `tools/icongen` (→ `glare.ico`, 19 sizes, 16–256), `src/win/appicon.rs` (exact-size
   icons: window classes, settings window per DPI, tray at the taskbar's DPI + refresh + `TaskbarCreated`,

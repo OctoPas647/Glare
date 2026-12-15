@@ -22,6 +22,8 @@ pub fn run(op: &str, arg: &str) -> Result<String, String> {
             use std::os::windows::process::CommandExt;
             let _ = std::process::Command::new("taskkill.exe").args(["/F", "/IM", "explorer.exe"]).creation_flags(0x0800_0000).status();
             std::thread::sleep(std::time::Duration::from_millis(600));
+            // the new Explorer hands its environment to everything the Start menu opens
+            environ::refresh();
             let _ = std::process::Command::new("explorer.exe").spawn();
             Ok("Windows Explorer restarted".into())
         }

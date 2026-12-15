@@ -140,6 +140,10 @@ _Avoid_: Autostart, boot hook
 How Glare starts at sign-in: only the tray icon, hotkey and an answering window at first, with the heavier preparation held back until the PC has settled.
 _Avoid_: Lazy boot, delayed start
 
+**Fresh Environment**:
+The PATH and variables Windows would give a new sign-in right now, which every app opened from Glare receives.
+_Avoid_: Refreshed app, reloaded paths
+
 **Crash Report**:
 A diagnostic summary generated on a fatal crash or contained failure identifying the failing location, module, hardware, and recent activity.
 _Avoid_: Error log, dump note

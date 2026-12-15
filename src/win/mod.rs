@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod command;
 pub mod creds;
 pub mod devices;
+pub mod environ;
 pub mod everything;
 pub mod files;
 pub mod http;

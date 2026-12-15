@@ -31,7 +31,7 @@ Typed in the wrong keyboard layout? `ызщешан` still finds Spotify.
 
 | Key | Does |
 |-----|------|
-| Enter | open / run (on an answer: copy it). An app that's already open is **switched to** — its last used window comes to the front, like Alt+Tab |
+| Enter | open / run (on an answer: copy it). An app that's already open is **switched to** — its last used window comes to the front, like Alt+Tab. Terminals (PowerShell, cmd, Windows Terminal, WSL, Git Bash) always open a new window. Everything starts with your current PATH and variables, like from the Start menu |
 | Shift+Enter | open a new window of the app, even if it's already open (`"switch_to_open": false` makes this the default) |
 | Ctrl+Enter | show in Explorer (on an answer: open it in Windows Calculator) |
 | Ctrl+Shift+Enter on an answer | graph it in Desmos (copied, paste with Ctrl+V) |

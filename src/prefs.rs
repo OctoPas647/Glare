@@ -365,7 +365,7 @@ fn build() -> Vec<Item> {
             page: Page::Behaviour,
             section: "Opening apps",
             label: "Switch to an app that's already open",
-            help: "Enter brings its last used window forward; Shift+Enter opens a new one. Off: Enter always opens a new one",
+            help: "Enter brings its last used window forward; Shift+Enter opens a new one. Terminals always open a new one. Off: Enter always opens a new one",
             keywords: "alt tab switch window open new",
             kind: Kind::Toggle { get: |c| c.switch_to_open, set: |c, v| c.switch_to_open = v },
         },

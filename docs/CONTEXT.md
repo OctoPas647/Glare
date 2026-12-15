@@ -320,6 +320,19 @@ bar closed the moment the Snipping Tool overlay took focus.
 | 162 | **The settings window gets live glass** with the bar's old optimizations from the start: Windows.Graphics.Capture of its monitor, dirty regions (frames that don't touch it cost nothing), 30 fps cap, copy + blur + redraw on the next vblank of `glare-vsync`, nothing while minimised or fully covered by the window in front, snapshot glass on Lite / Snapshot / Software levels and low-end PCs. It is hidden from captures **except while snipping**: Win+Shift or PrtSc with the window focused freezes its glass and shows it to captures until the snip is over | Q7 (round 1: "make me a live glass, work on optimizations straight away"), Q2–Q3 (round 2) |
 | 163 | Shipped as **0.13 on its own branch + PR** (not pushed to main); CI builds and runs the show test, the owner checks a real Win+Shift+S | Q8 (round 1) |
 
+### 0.13 Fresh launches (2026-12-15)
+
+Owner: "when I launch PowerShell through Glare after changing the paths, I want a refreshed version with all the paths
+working, the same way I launch it through the Windows 11 menu". Facts found first: a program inherits the environment
+of the one that starts it; Explorer rebuilds its own when a variable changes, Glare kept its copy from sign-in. And
+Enter on an app that's already open switches to its old window (decision 62), which has the old PATH too.
+
+| # | Decision | Source |
+|---|----------|--------|
+| 164 | **Fresh Environment**: right before starting anything, Glare rebuilds its environment from Windows (`CreateEnvironmentBlock`: machine + user + session variables, PATH merged), so every app, `command:` and a restarted Explorer get today's PATH. Also when the bar opens (`env path`). Variables that Windows never gave are left alone | user + decided by Claude |
+| 165 | **Terminals always open a new window** on Enter (PowerShell, Command Prompt, Windows Terminal, WSL, Git Bash, …); every other app still switches to its open window (narrows decision 62) | Q1 |
+| 166 | Goes into the open 0.13 branch, not straight to main | Q2 |
+
 Version E2 (integrations) gets its own grilling round before it is built.
 
 LToTS look settings to carry over (from `ThemeConfig`/LookScreen): theme presets, named look profiles,

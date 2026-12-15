@@ -20,7 +20,7 @@ use crate::search::result::*;
 use crate::search::store::Store;
 use crate::search::extra::{AiRowProvider, ClipboardProvider, CommandProvider};
 use crate::search::quick::QuickProvider;
-use crate::win::{actions, ai, appicon, apps::AppsProvider, browser, clipboard, command, devices, everything, files, icons, import, index::{self, LocalIndexProvider}, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
+use crate::win::{actions, ai, appicon, apps::AppsProvider, browser, clipboard, command, devices, environ, everything, files, icons, import, index::{self, LocalIndexProvider}, install, layouts, live, ops, prewarm, programs, qos, running, services, settings, sysinfo, system, terminal, tools, update, util};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -879,6 +879,54 @@ fn hotkey_owner_guess() -> Option<&'static str> {
     known.iter().find(|(exe, _)| procs.iter().any(|p| p.exe.eq_ignore_ascii_case(exe))).map(|(_, n)| *n)
 }
 
+/// CI only: another program adds a folder to the user's PATH while Glare runs; the PowerShell that
+/// Glare then opens from its app list must find a tool in it (decision 164).
+fn fresh_path_launch_test(engine: &Engine, cancel: &AtomicBool) -> (bool, String) {
+    use std::os::windows::process::CommandExt;
+    let dir = std::env::temp_dir().join(format!("glare-path-{}", std::process::id()));
+    let out = dir.join("found.txt");
+    let d = dir.to_string_lossy().to_string();
+    if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("glarefresh.cmd"), "@echo off\r\n")).is_err() {
+        return (false, "couldn't write the test tool".into());
+    }
+    let ps = |script: &str| {
+        std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000).status().map(|s| s.success()).unwrap_or(false)
+    };
+    // the opened window reports through its profile, then closes
+    let Some(docs) = util::known_folder("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}") else { return (false, "no Documents folder".into()) };
+    let profile = std::path::PathBuf::from(docs).join("WindowsPowerShell").join("profile.ps1");
+    if profile.exists() {
+        return (false, "a PowerShell profile is already there".into());
+    }
+    let _ = std::fs::create_dir_all(profile.parent().unwrap());
+    let script = format!("$c = Get-Command glarefresh -ErrorAction SilentlyContinue\r\n\"found=$($c.Source)\" | Set-Content -LiteralPath '{}'\r\nexit\r\n", out.display());
+    let _ = std::fs::write(&profile, script);
+
+    let set = ps(&format!("[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';{d}', 'User')"));
+    let stale = !environ::path_has(&d);
+    let qq = Query::parse("windows powershell", Filter::None);
+    let app = engine.rank(&qq, engine.search(&qq, false, cancel)).into_iter().map(|x| x.action).find(|a| matches!(a, Action::LaunchApp { parsing, .. } if parsing.to_lowercase().ends_with("\\powershell.exe")));
+    let launched = app.as_ref().map(|a| actions::execute(a, &actions::Mods { ctrl: false, admin: false }, &Config::default())).unwrap_or(false);
+    let t = Instant::now();
+    let mut found = String::new();
+    while launched && t.elapsed() < Duration::from_secs(45) {
+        found = std::fs::read_to_string(&out).unwrap_or_default();
+        if found.contains("found=") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let took = t.elapsed();
+
+    let _ = std::fs::remove_file(&profile);
+    ps(&format!("[Environment]::SetEnvironmentVariable('Path', ([Environment]::GetEnvironmentVariable('Path','User') -replace [regex]::Escape(';{d}'), ''), 'User')"));
+    let _ = environ::refresh();
+    let cleaned = !environ::path_has(&d);
+    let _ = std::fs::remove_dir_all(&dir);
+    let ok = set && stale && launched && found.to_lowercase().contains("glarefresh.cmd") && cleaned;
+    (ok, format!("PATH edited: {set}, Glare's own copy was old: {stale}, launched {app:?}: {launched}, {} after {took:?}, removed again: {cleaned}", found.trim()))
+}
+
 /// `glare.exe --selftest=report.txt`: exercises graphics (shaders, glass, text) and every provider
 /// without showing anything. Used by CI on a GPU-less runner (falls back to WARP).
 fn self_test(out: &str) -> i32 {
@@ -1184,6 +1232,15 @@ fn self_test(out: &str) -> i32 {
     let qq = Query::parse("", Filter::Clipboard);
     let res = engine.search(&qq, false, &cancel);
     check("clipboard list (Ctrl+4)", !res.is_empty(), format!("{} rows", res.len()), &mut r);
+
+    let t = Instant::now();
+    let fresh = environ::refresh();
+    check("fresh environment", fresh, format!("{:?}", t.elapsed()), &mut r);
+    // only on the CI machine: it edits the account's PATH and PowerShell profile
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        let (ok, how) = fresh_path_launch_test(&engine, &cancel);
+        check("PATH changed after start reaches a launched PowerShell", ok, how, &mut r);
+    }
 
     let (tx, rx) = unbounded::<command::Out>();
     let runner = command::Runner::new();
@@ -4226,7 +4283,8 @@ impl App {
         }
         self.hide();
         // already open → bring its window forward, right as the bar starts closing (decision 62);
-        // Shift+Enter (and the Ctrl+K "Open new window" row) always start a new one
+        // Shift+Enter (and the Ctrl+K "Open new window" row) always start a new one, and so do
+        // terminals (decision 165, in `find`)
         let mut handled = false;
         if let Action::LaunchApp { parsing, exe } = &r.action {
             if self.cfg.switch_to_open && !ctrl && !shift && r.key != "menu:new" {
