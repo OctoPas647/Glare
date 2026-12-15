@@ -11,6 +11,7 @@ use super::*;
 use crate::looks::{Hsv, Profile};
 use crate::prefs::{self, ColorWhich, Item, Kind, Page};
 use std::sync::atomic::AtomicIsize;
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -24,6 +25,12 @@ const SIDEBAR: f32 = 214.0;
 const HEADER: f32 = 58.0;
 const T_SAVE: usize = 1;
 const T_BLINK: usize = 2;
+/// while snipping: is the screenshot still going (decision 162)
+const T_SNIPS: usize = 3;
+/// copy + blur once the next vblank comes (the bar's `glare-vsync` thread posts it, decision 162)
+pub(super) static SETTINGS_FRAME: AtomicBool = AtomicBool::new(false);
+/// the snip-only rule gives a screenshot tool this long to come up after the keys
+const SNIP_GRACE: Duration = Duration::from_secs(2);
 const MAX_UNDO: usize = 200;
 
 static HWND_S: AtomicIsize = AtomicIsize::new(0);
@@ -154,6 +161,27 @@ pub struct SettingsWin {
     confirm: Option<&'static str>,
     snap: capture::Snap,
     mouse: (f32, f32),
+    /// live glass (decision 162): the monitor under the window, while it is not minimised
+    live: Option<Live>,
+    /// a screenshot key was pressed with the window focused: glass frozen, window in captures
+    snip: Option<Instant>,
+    minimized: bool,
+    /// the logo on the About page, drawn as a vector by Direct2D (decision 159); made on first use
+    logo: Option<ID2D1SvgDocument>,
+}
+
+/// The master logo (also what `tools/icongen` turns into glare.ico).
+const LOGO_SVG: &str = include_str!("../../assets/glare.svg");
+/// Logo size on the About page, in DIPs.
+const LOGO_DIP: f32 = 64.0;
+
+/// Parse the logo for Direct2D's SVG renderer (Windows 10 1703+; None elsewhere: no logo).
+fn make_logo(ctx: &ID2D1DeviceContext) -> Option<ID2D1SvgDocument> {
+    unsafe {
+        let ctx5: ID2D1DeviceContext5 = ctx.cast().ok()?;
+        let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(LOGO_SVG.as_bytes()))?;
+        ctx5.CreateSvgDocument(&stream, windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F { width: LOGO_DIP, height: LOGO_DIP }).ok()
+    }
 }
 
 fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -283,6 +311,10 @@ impl App {
             confirm: None,
             snap: capture::Snap::new(),
             mouse: (-1.0, -1.0),
+            live: None,
+            snip: None,
+            minimized: false,
+            logo: None,
         });
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -309,6 +341,139 @@ impl App {
             SetTimer(Some(hwnd), T_BLINK, 530, None);
         }
         self.sync_preview();
+        self.settings_sync_live();
+    }
+
+    // ------------------------------------------------------------------ live glass (decision 162)
+
+    /// May the settings window's glass be live right now? Same rule as the bar's old live glass:
+    /// not on Lite / Snapshot / Software graphics levels (low-end PCs), not on a software device,
+    /// not after capture failed once; plus: not while minimised or snipping.
+    fn settings_live_allowed(&self) -> bool {
+        let Some(sw) = &self.settings else { return false };
+        let hw = sw.gfx.as_ref().map(|g| !g.software).unwrap_or(false);
+        hw && !sw.minimized && sw.snip.is_none() && self.tier != Tier::Lite && self.level.allows_live() && !self.live_failed
+    }
+
+    /// Start or stop the live glass to match `settings_live_allowed`.
+    pub(super) fn settings_sync_live(&mut self) {
+        let allowed = self.settings_live_allowed();
+        let Some(sw) = &mut self.settings else { return };
+        if !allowed {
+            sw.stop_live();
+            return;
+        }
+        if sw.live.is_some() {
+            return;
+        }
+        let Some(g) = &sw.gfx else { return };
+        let (mon, origin) = unsafe {
+            let mon = MonitorFromWindow(sw.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            (mon, (mi.rcMonitor.left, mi.rcMonitor.top))
+        };
+        let _live = guard::enter(Stage::LiveStart);
+        match Live::start(&g.dxgi_device, mon, origin, sw.hwnd) {
+            Ok(l) => sw.live = Some(l),
+            Err(e) => {
+                self.live_failed = true;
+                log(&format!("live capture unavailable, the settings window uses a snapshot: {e:?}"));
+            }
+        }
+    }
+
+    /// WM_APP_FRAME on the settings window: only note it; the next vblank applies it, so a busy
+    /// screen costs at most one copy + blur + redraw per refresh (30 a second at most: capture's
+    /// own limit), and none when the change isn't behind the window.
+    fn settings_frame_arrived(&mut self) {
+        let Some(sw) = &self.settings else { return };
+        if sw.live.is_none() {
+            return;
+        }
+        SETTINGS_FRAME.store(true, Ordering::Release);
+        if !self.anim_running {
+            // the vsync thread waits on the monitor under this point
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(sw.hwnd, &mut r);
+            }
+            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            VSYNC_AT.store(((x as i64) << 32) | (y as u32 as i64), Ordering::Relaxed);
+        }
+        if let Some(t) = VSYNC.get() {
+            t.unpark();
+        } else {
+            // no vsync thread on this PC: apply now (capture already limits it to 30 a second)
+            SETTINGS_FRAME.store(false, Ordering::Release);
+            self.apply_settings_frame();
+        }
+    }
+
+    /// A vblank after a frame arrived: copy the part of the monitor behind the window, blur, draw.
+    /// Skipped (frames still drained) while another window covers this one completely.
+    pub(super) fn apply_settings_frame(&mut self) {
+        let Some(sw) = &self.settings else { return };
+        let (Some(live), Some(g)) = (&sw.live, &sw.gfx) else { return };
+        let _stage = guard::enter(Stage::LiveFrame);
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(sw.hwnd, &mut r);
+        }
+        let (ox, oy) = live.origin;
+        let behind = RECT { left: r.left - ox, top: r.top - oy, right: r.right - ox, bottom: r.bottom - oy };
+        let Some(tex) = live.latest(&behind) else { return };
+        if covered(sw.hwnd, &r) {
+            return; // nobody can see the glass: no copy, no blur, no redraw
+        }
+        g.copy_backdrop_from(&tex, behind.left.max(0) as u32, behind.top.max(0) as u32, (-behind.left).max(0) as u32, (-behind.top).max(0) as u32);
+        g.blur_backdrop(30.0 / 14.0);
+        self.settings_render();
+    }
+
+    // ------------------------------------------------------------------ snipping (decision 162)
+
+    /// A screenshot key with the window focused: freeze the glass and show the window to
+    /// captures, until the snip is over (`T_SNIPS`).
+    fn settings_snip_begin(&mut self) {
+        let Some(sw) = &mut self.settings else { return };
+        if sw.snip.is_none() {
+            sw.stop_live(); // the glass keeps its last frame
+            capture::set_excluded(sw.hwnd, false, false);
+            log("screenshot keys in the settings window: shown to captures for this snip");
+        }
+        sw.snip = Some(Instant::now());
+        unsafe {
+            SetTimer(Some(sw.hwnd), T_SNIPS, 250, None);
+        }
+    }
+
+    /// `T_SNIPS`: a screenshot tool in front, or the keys still held → keep going. Back in this
+    /// window with the keys up after the grace time, or somewhere else after it → over.
+    fn settings_snip_check(&mut self) {
+        let Some(sw) = &self.settings else { return };
+        let Some(since) = sw.snip else { return };
+        let held = snip_keys_held();
+        if snip::tool_in_front() || held || since.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != sw.hwnd && since.elapsed() < SNIP_GRACE {
+            return; // the tool may still be on its way
+        }
+        self.settings_snip_end();
+    }
+
+    fn settings_snip_end(&mut self) {
+        let Some(sw) = &mut self.settings else { return };
+        if sw.snip.take().is_none() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(sw.hwnd), T_SNIPS);
+        }
+        capture::set_excluded(sw.hwnd, true, false);
+        self.settings_sync_live();
     }
 
     pub(super) fn close_settings(&mut self) {
@@ -461,7 +626,64 @@ impl App {
     }
 }
 
+/// Win or Shift still down (Win+Shift+S being typed): the snip hasn't started yet.
+fn snip_keys_held() -> bool {
+    unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+/// Is `hwnd` (at screen rect `r`) hidden behind the foreground window, or minimised?
+fn covered(hwnd: HWND, r: &RECT) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == hwnd || IsIconic(fg).as_bool() {
+            return false;
+        }
+        let mut f = RECT::default();
+        if GetWindowRect(fg, &mut f).is_err() {
+            return false;
+        }
+        // only a window in front of this one can cover it
+        let mut z = GetWindow(hwnd, GW_HWNDPREV).ok();
+        let mut in_front = false;
+        while let Some(h) = z {
+            if h == fg {
+                in_front = true;
+                break;
+            }
+            z = GetWindow(h, GW_HWNDPREV).ok();
+        }
+        in_front && f.left <= r.left && f.top <= r.top && f.right >= r.right && f.bottom >= r.bottom
+    }
+}
+
 impl SettingsWin {
+    /// About page header: the vector logo, "Glare", the version. Returns the y below it.
+    fn paint_about_header(&self, p: &Painter, sf: &SFonts, x: f32, y: f32, w: f32) -> f32 {
+        let th = p.theme;
+        if let Some(doc) = &self.logo {
+            unsafe {
+                if let Ok(ctx5) = p.ctx.cast::<ID2D1DeviceContext5>() {
+                    let mut old = windows_numerics::Matrix3x2::default();
+                    p.ctx.GetTransform(&mut old);
+                    p.ctx.SetTransform(&windows_numerics::Matrix3x2::translation(x, y + 4.0));
+                    ctx5.DrawSvgDocument(doc);
+                    p.ctx.SetTransform(&old);
+                }
+            }
+        }
+        let tx = x + LOGO_DIP + 18.0;
+        p.text("Glare", &sf.title, rect(tx, y + 8.0, x + w, y + 40.0), th.text);
+        p.text(&format!("Version {}  ·  liquid-glass launcher for Windows", update::version()), &sf.label, rect(tx, y + 42.0, x + w, y + 66.0), th.text2);
+        y + LOGO_DIP + 24.0
+    }
+
+    pub(super) fn stop_live(&mut self) {
+        self.live = None;
+    }
+
     fn grab_backdrop(&mut self) {
         let Some(g) = &self.gfx else { return };
         let mut r = RECT::default();
@@ -492,6 +714,9 @@ impl SettingsWin {
             quality: [0.0; 4],
         };
         g.draw_glass(&k);
+        if self.page == Page::About && self.logo.is_none() {
+            self.logo = make_logo(&g.d2d);
+        }
         self.hits.clear();
         unsafe {
             g.d2d.BeginDraw();
@@ -576,6 +801,9 @@ impl SettingsWin {
         let items: Vec<&'static Item> = if st.is_empty() { prefs::items().iter().filter(|i| i.page == self.page).collect() } else { prefs::search(&st) };
         if items.is_empty() {
             p.text("No setting matches that.", &sf.label, rect(x, y, x + w, y + 30.0), th.text3);
+        }
+        if self.page == Page::About && st.is_empty() {
+            y = self.paint_about_header(p, sf, x, y, w);
         }
         let mut section = String::new();
         let mut row_hits = Vec::new();
@@ -1185,14 +1413,17 @@ fn create_settings_window() -> HWND {
             hInstance: hinst.into(),
             lpszClassName: CLASS_S,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).unwrap_or_default(),
+            hIcon: crate::win::appicon::class_icons().0,
+            hIconSm: crate::win::appicon::class_icons().1,
             ..Default::default()
         };
         RegisterClassExW(&wc); // fails harmlessly when already registered
         let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW, CLASS_S, w!("Glare Settings"), WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, 0, 0, 100, 100, None, None, Some(hinst.into()), None).unwrap_or_default();
         if !h.is_invalid() {
-            // like the bar: not in screen captures, so its own glass can snapshot what's behind it
-            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            // not in screen captures, so its live glass never sees itself; a screenshot key with
+            // the window focused shows it to captures for that snip (decision 162)
+            capture::set_excluded(h, true, false);
+            crate::win::appicon::set_window_icons(h);
         }
         h
     }
@@ -1226,8 +1457,12 @@ unsafe fn settings_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_EXITSIZEMOVE => {
             if let Some(sw) = &mut a.settings {
-                sw.grab_backdrop();
+                if sw.snip.is_none() {
+                    sw.grab_backdrop();
+                }
+                sw.stop_live(); // capture again from the monitor it is on now
             }
+            a.settings_sync_live();
             a.settings_render();
             // the preview follows the window to another monitor
             if a.preview {
@@ -1270,6 +1505,9 @@ unsafe fn settings_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if snip::is_snip_key(wp.0 as u16) {
+                a.settings_snip_begin();
+            }
             if a.settings_key(wp.0 as u16) {
                 return LRESULT(0);
             }
@@ -1280,6 +1518,27 @@ unsafe fn settings_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_SYSCHAR => LRESULT(0),
+        WM_KEYUP | WM_SYSKEYUP if wp.0 as u16 == VK_SNAPSHOT.0 => {
+            // PrtSc often arrives only as a key-up (the shell takes the key-down as its hotkey)
+            a.settings_snip_begin();
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        capture::WM_APP_FRAME => {
+            a.settings_frame_arrived();
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let min = wp.0 as u32 == SIZE_MINIMIZED;
+            if let Some(sw) = &mut a.settings {
+                sw.minimized = min;
+            }
+            a.settings_sync_live();
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_DPICHANGED => {
+            crate::win::appicon::set_window_icons(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             match wp.0 {
                 T_SAVE => {
@@ -1288,6 +1547,7 @@ unsafe fn settings_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     a.cfg.save();
                 }
+                T_SNIPS => a.settings_snip_check(),
                 T_BLINK => {
                     if let Some(sw) = &mut a.settings {
                         sw.caret_on = !sw.caret_on;

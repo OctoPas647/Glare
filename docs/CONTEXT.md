@@ -302,16 +302,47 @@ the old exe silently; the balloon click often doesn't arrive on Windows 11.
 | 156 | **Automatic install** (switch "Install updates automatically", on by default): once the bar has been closed ≥ 1 min and nothing of the owner's runs in Glare; the tray item stays as the manual way (supersedes "notify + one click", #26) | Q2 |
 | 157 | Same branch as Quiet Start, no version bump; the installed build has the old updater, so the fixed build is installed by hand once | Q3 |
 
-### 0.12.1 Local App Link (2026-12-12, asked while grilling IELTS Studio)
+### 0.13 Sharp logo & screenshots grilling (2026-12-12)
 
-Owner wants his IELTS Studio (a local web app on the same PC) to use Glare's AI setup instead of asking for an API key,
-and to let Glare start the local model for it.
+Owner: "update the logos of the app and the settings so that everything is a vector … so they scale correctly on a 4K
+monitor, I don't want to see pixels" and "make the app able to be snapshotted with Win+Shift+S". Facts found first:
+`glare.ico` had 16–256 px PNG frames but every caller used `LoadIconW` (always the 32 px frame, stretched by
+Windows); the settings window's own icons are Segoe Fluent Icons glyphs (already vector); the bar and the settings
+window called `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so their live glass never captured itself, and the
+bar closed the moment the Snipping Tool overlay took focus.
 
 | # | Decision | Source |
 |---|----------|--------|
-| 158 | **Local App Link**: another program on the same PC can ask Glare to start its local AI with a `WM_COPYDATA` window message (`ai.ensure`, `ai.status`). No port, no network; same model choice and idle stop as `ai:`. Glare on OpenRouter answers "AI is off" and the caller uses OpenRouter itself | IELTS Studio grilling |
-| 159 | Opening IELTS Studio from the bar needs no Glare code: IELTS Studio installs a Start-menu shortcut, which Glare's app index already finds | IELTS Studio grilling |
-| 160 | Pushed straight to main as 0.12.1 (owner's choice), separate from the open 0.13 branch | IELTS Studio grilling |
+| 158 | **Vector master logo**: `assets/glare.svg` (faithful redraw: squircle, rainbow-ring lens, handle, highlight) + `assets/glare-small.svg` (thicker ring/handle, no highlight) for ≤ 24 px. Direct2D-safe SVG (ring = 72 arc segments, highlight/shadows = radial gradients, no filters, size from `viewBox` only). `tools/icongen` renders a committed `glare.ico` with every small/big icon size for 100–400 % (16 … 112, 128, 256); no build dependency, CI unchanged. **Every place asks for its exact size** (`win/appicon.rs`): tray (taskbar's DPI, refreshed on DPI/display/setting changes and `TaskbarCreated`), settings window small + big icon per monitor DPI, window classes, notifications (the Glare logo, big), fallback window; the .exe / Start menu take the new ICO | Q1–Q3 (round 1) |
+| 159 | **About page header**: the logo drawn as a true vector by Direct2D's SVG renderer (`ID2D1DeviceContext5::DrawSvgDocument`, no new crate) + "Glare" + version | Q4 (round 1) |
+| 160 | **The bar is always in screen captures** (Win+Shift+S, PrtSc, ShareX, OBS, timed snips). Its glass is a frozen snapshot that keeps refraction: grabbed while it is hidden (open) or briefly hidden from captures (one grab on resize/reopen; the whole drag). No refresh while open. The Looks "Live glass" setting and the bar's live capture are **removed** (Windows' own DWM blur was offered and turned down: no refraction) | Q5 (round 1), Q1 (round 2), Q1–Q2 (round 3) |
+| 161 | **The bar stays open while a screenshot tool has focus** — Snipping Tool (Win+Shift+S, PrtSc, Win+Shift+R), ShareX, Greenshot, Lightshot — so it is in rectangle, window and video snips; afterwards the normal rules apply (focus back on the bar → as usual; anything else in front → it closes) | Q6 (round 1), Q4 (round 2) |
+| 162 | **The settings window gets live glass** with the bar's old optimizations from the start: Windows.Graphics.Capture of its monitor, dirty regions (frames that don't touch it cost nothing), 30 fps cap, copy + blur + redraw on the next vblank of `glare-vsync`, nothing while minimised or fully covered by the window in front, snapshot glass on Lite / Snapshot / Software levels and low-end PCs. It is hidden from captures **except while snipping**: Win+Shift or PrtSc with the window focused freezes its glass and shows it to captures until the snip is over | Q7 (round 1: "make me a live glass, work on optimizations straight away"), Q2–Q3 (round 2) |
+| 163 | Shipped as **0.13 on its own branch + PR** (not pushed to main); CI builds and runs the show test, the owner checks a real Win+Shift+S | Q8 (round 1) |
+
+### 0.13 Fresh launches (2026-12-15)
+
+Owner: "when I launch PowerShell through Glare after changing the paths, I want a refreshed version with all the paths
+working, the same way I launch it through the Windows 11 menu". Facts found first: a program inherits the environment
+of the one that starts it; Explorer rebuilds its own when a variable changes, Glare kept its copy from sign-in. And
+Enter on an app that's already open switches to its old window (decision 62), which has the old PATH too.
+
+| # | Decision | Source |
+|---|----------|--------|
+| 164 | **Fresh Environment**: right before starting anything, Glare rebuilds its environment from Windows (`CreateEnvironmentBlock`: machine + user + session variables, PATH merged), so every app, `command:` and a restarted Explorer get today's PATH. Also when the bar opens (`env path`). Variables that Windows never gave are left alone | user + decided by Claude |
+| 165 | **Terminals always open a new window** on Enter (PowerShell, Command Prompt, Windows Terminal, WSL, Git Bash, …); every other app still switches to its open window (narrows decision 62) | Q1 |
+| 166 | Goes into the open 0.13 branch, not straight to main | Q2 |
+
+### 0.12.1 Local App Link (2026-12-12, asked while grilling IELTS Studio)
+
+Owner wants his IELTS Studio (a local web app on the same PC) to use Glare's AI setup instead of asking for an API key,
+and to let Glare start the local model for it. (Numbered 158–160 on main until 0.13 was merged with it.)
+
+| # | Decision | Source |
+|---|----------|--------|
+| 167 | **Local App Link**: another program on the same PC can ask Glare to start its local AI with a `WM_COPYDATA` window message (`ai.ensure`, `ai.status`). No port, no network; same model choice and idle stop as `ai:`. Glare on OpenRouter answers "AI is off" and the caller uses OpenRouter itself | IELTS Studio grilling |
+| 168 | Opening IELTS Studio from the bar needs no Glare code: IELTS Studio installs a Start-menu shortcut, which Glare's app index already finds | IELTS Studio grilling |
+| 169 | Pushed straight to main as 0.12.1 (owner's choice), separate from the open 0.13 branch | IELTS Studio grilling |
 
 Version E2 (integrations) gets its own grilling round before it is built.
 
@@ -320,6 +351,10 @@ reset, accent + glow colour (HSV + swatches), blur, refraction, frost/tint, rim 
 dark mode, AMOLED pure black, smoothness (Auto/Full/Balanced/Light), slider outlines, "everything changes live".
 
 ## Versions after the first three builds
+
+- **0.13 — sharp logo & screenshots** — vector master logo + generated ICO with every DPI size, exact-size icons in
+  tray/taskbar/Alt+Tab/notifications, vector logo on About; the bar is in screenshots (frozen refracting glass) and
+  stays open for screenshot tools; the settings window gets optimized live glass, shown to captures while snipping.
 
 - **0.11 — stability, startup, display auto-fit & speed** — Task Manager–synced Startup Registration (Settings + tray),
   Section Header highlight fix, silent Committed Enter (Smart Wait), plain-GDI Emergency Fallback (ADR 0008) & hung-instance

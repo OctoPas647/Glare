@@ -49,8 +49,10 @@ pub fn resolve_known_path(p: &str) -> Option<String> {
     None
 }
 
-/// ShellExecute. `verb` = Some("runas") for admin.
+/// ShellExecute. `verb` = Some("runas") for admin. The program gets today's PATH and variables
+/// (decision 164).
 pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>) -> bool {
+    super::environ::refresh();
     let t = HSTRING::from(target);
     let a = args.map(HSTRING::from);
     let v = verb.map(HSTRING::from);
@@ -68,6 +70,7 @@ pub fn shell_open(target: &str, args: Option<&str>, verb: Option<&str>) -> bool 
 
 /// Open a shell namespace item (e.g. a Control Panel task) by its absolute parsing name.
 pub fn open_shell_item(parsing: &str) -> bool {
+    super::environ::refresh();
     unsafe {
         let mut pidl: *mut windows::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
         if SHParseDisplayName(&HSTRING::from(parsing), None, &mut pidl, 0, None).is_err() || pidl.is_null() {

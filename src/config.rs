@@ -175,9 +175,7 @@ impl Config {
             if let Some(v) = self.show_borders {
                 l.show_borders = v;
             }
-            if let Some(v) = self.live_backdrop {
-                l.live_backdrop = v;
-            }
+            // live_backdrop: the bar has no live glass since 0.13 (decision 160), nothing to carry over
             if let Some(v) = &self.performance {
                 l.smoothness = v.to_lowercase();
             }

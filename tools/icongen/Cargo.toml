@@ -1,0 +1,11 @@
+[package]
+name = "glare-icongen"
+version = "0.1.0"
+edition = "2021"
+description = "Turns assets/glare.svg (+ glare-small.svg for tiny sizes) into assets/glare.ico with a frame for every Windows DPI size"
+publish = false
+
+[workspace]
+
+[dependencies]
+resvg = "0.45"

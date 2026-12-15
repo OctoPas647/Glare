@@ -1,6 +1,7 @@
 //! Open windows of running apps, so Enter on an app that's already open brings its most recently
 //! used window to the front instead of starting it again (decision 62). Shift+Enter still opens a
-//! new one.
+//! new one. Terminals always open a new one: an open terminal keeps the PATH it was started with
+//! (decision 165).
 //!
 //! Fast path (decision 69): when the bar opens, a background thread takes a snapshot of every
 //! window Alt+Tab would show (which app it belongs to); while you type, the exe behind each app
@@ -73,11 +74,15 @@ pub fn start(own: HWND) {
         .spawn(move || {
             com_init_sta();
             super::qos::interactive();
+            // what Windows gives now, so a variable deleted later is noticed (decision 164)
+            super::environ::refresh();
             while let Ok(req) = rx.recv() {
                 crate::catch::guarded("windows", || match req {
                     Req::Snapshot => {
                         let v = scan();
                         *SNAP.lock() = Some((Instant::now(), v));
+                        // `env path` shows today's variables
+                        super::environ::refresh();
                     }
                     Req::Resolve(p) => {
                         if !cached(&p) {
@@ -113,7 +118,7 @@ fn cached(p: &str) -> bool {
     EXES.lock().as_ref().map(|m| m.contains_key(p)).unwrap_or(false)
 }
 
-/// The window to switch to for this app, if it has one open.
+/// The window to switch to for this app, if it has one open. Never one for a terminal.
 pub fn find(parsing: &str, exe: Option<&str>) -> Option<HWND> {
     let p = parsing.to_lowercase();
     let exe = match exe {
@@ -130,6 +135,9 @@ pub fn find(parsing: &str, exe: Option<&str>) -> Option<HWND> {
             }
         }
     };
+    if is_terminal(&p, exe.as_deref()) {
+        return None;
+    }
     let snap = {
         let g = SNAP.lock();
         g.as_ref().filter(|(t, _)| t.elapsed() < FRESH).map(|(_, v)| v.clone())
@@ -153,6 +161,22 @@ pub fn pick(wins: &[Win], parsing_lower: &str, exe_lower: Option<&str>) -> Optio
         w.ids.iter().any(|id| id == parsing_lower) || exe_lower.map(|e| !e.is_empty() && w.exe == e).unwrap_or(false) || (explorer && w.class == "cabinetwclass")
     };
     wins.iter().filter(|w| matches(w) && !w.iconic).map(|w| w.hwnd).next().or_else(|| wins.iter().filter(|w| matches(w)).map(|w| w.hwnd).next())
+}
+
+/// PowerShell, Command Prompt, Windows Terminal, WSL distros, Git Bash and other terminals: by the
+/// Start entry's path or AUMID, or by the exe its shortcut points to.
+pub fn is_terminal(parsing_lower: &str, exe_lower: Option<&str>) -> bool {
+    const EXES: [&str; 12] = [
+        "powershell.exe", "pwsh.exe", "cmd.exe", "wt.exe", "windowsterminal.exe", "wsl.exe", "bash.exe", "git-bash.exe", "git-cmd.exe", "mintty.exe", "alacritty.exe",
+        "wezterm-gui.exe",
+    ];
+    /// Store apps: the start of the AUMID
+    const IDS: [&str; 8] = [
+        "microsoft.windowsterminal", "microsoft.powershell_", "microsoft.powershellpreview_", "microsoftcorporationii.windowssubsystemforlinux_", "canonicalgrouplimited.ubuntu",
+        "thedebianproject.debian", "kalilinux.", "gitforwindows.",
+    ];
+    let name = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_string();
+    EXES.contains(&name(parsing_lower).as_str()) || exe_lower.map(|e| EXES.contains(&name(e).as_str())).unwrap_or(false) || IDS.iter().any(|i| parsing_lower.starts_with(i))
 }
 
 /// Bring the window forward (restoring it if minimised). Never blocks on a hung app.
@@ -256,6 +280,15 @@ fn pid_of(h: HWND) -> u32 {
     pid
 }
 
+/// Lower-case exe path of the process that owns a window ("" when it can't be read).
+pub fn exe_of_window(h: HWND) -> String {
+    let pid = pid_of(h);
+    if pid == 0 {
+        return String::new();
+    }
+    process_info(pid).0
+}
+
 /// (lower-case exe path, lower-case AUMID if the process is packaged)
 fn process_info(pid: u32) -> (String, Option<String>) {
     unsafe {
@@ -326,5 +359,41 @@ fn resolve_exe(parsing_lower: &str) -> Option<String> {
         CoTaskMemFree(Some(p.0 as _));
         let s = s.to_lowercase();
         (s.ends_with(".exe")).then_some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_terminal;
+
+    #[test]
+    fn terminals_always_open_new() {
+        for p in [
+            r"{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\windowspowershell\v1.0\powershell.exe",
+            r"{6d809377-6af0-444b-8957-a3773f02200e}\powershell\7\pwsh.exe",
+            r"{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\cmd.exe",
+            "microsoft.windowsterminal_8wekyb3d8bbwe!app",
+            "microsoft.windowsterminalpreview_8wekyb3d8bbwe!app",
+            "microsoft.powershell_8wekyb3d8bbwe!app",
+            "canonicalgrouplimited.ubuntu24.04lts_79rhkp1fndgsc!ubuntu",
+            r"{6d809377-6af0-444b-8957-a3773f02200e}\git\git-bash.exe",
+        ] {
+            assert!(is_terminal(p, None), "{p}");
+        }
+        // a shortcut with an AUMID of its own: known by the exe behind it
+        assert!(is_terminal("microsoft.autogenerated.{923dd477}", Some(r"c:\windows\system32\cmd.exe")));
+    }
+
+    #[test]
+    fn other_apps_still_switch() {
+        for (p, e) in [
+            ("chrome", Some(r"c:\program files\google\chrome\application\chrome.exe")),
+            ("microsoft.windows.explorer", None),
+            ("microsoft.windowsnotepad_8wekyb3d8bbwe!app", None),
+            ("microsoft.visualstudiocode", Some(r"c:\users\me\appdata\local\programs\microsoft vs code\code.exe")),
+            (r"{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\windowspowershell\v1.0\powershell_ise.exe", None),
+        ] {
+            assert!(!is_terminal(p, e), "{p}");
+        }
     }
 }

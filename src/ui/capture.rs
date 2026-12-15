@@ -1,8 +1,10 @@
 //! What's behind the glass.
-//! - `snapshot`: instant GDI grab of the screen region (used on open, before the window is visible).
-//! - `Live`: Windows.Graphics.Capture of the monitor while Glare is open; Glare's own window is
-//!   excluded from capture, so the glass refracts live content without seeing itself. No frames
-//!   arrive while the screen is static, and capture is stopped entirely when hidden.
+//! - `Snap`: instant GDI grab of the screen region. The bar's only glass since 0.13: taken while it
+//!   is hidden (open) or briefly hidden from captures (`set_excluded` around a drag or a resize),
+//!   so it never sees itself while staying visible to screenshots (decision 160).
+//! - `Live`: Windows.Graphics.Capture of a monitor, for the settings window's live glass. That
+//!   window is excluded from capture (except while snipping), so its glass refracts live content
+//!   without seeing itself. No frames arrive while the screen is static (decision 162).
 
 use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
@@ -11,6 +13,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::WinRT::Direct3D11::*;
@@ -112,9 +115,23 @@ impl Drop for Snap {
     }
 }
 
+/// Hide a window from screen captures (`true`) or show it in them again. With `flush`, waits for
+/// the compositor to apply it (one frame at most) so an immediate `Snap::grab` already misses it.
+pub fn set_excluded(hwnd: HWND, on: bool, flush: bool) {
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        if flush {
+            let _ = DwmFlush();
+        }
+    }
+}
+
 pub struct Live {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    /// set by the capture thread when a frame arrives, cleared when `latest` takes it (one
+    /// WM_APP_FRAME in flight at most)
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// monitor origin in screen coordinates
     pub origin: (i32, i32),
     /// Windows reports dirty regions (24H2+): frames that don't touch the bar are skipped
@@ -155,21 +172,16 @@ impl Live {
                 // UI thread clears the flag when it consumes the frame
                 Ok(())
             }))?;
-            PENDING.with(|p| *p.borrow_mut() = Some(pending));
             session.StartCapture()?;
             super::guard::live_running(true);
-            Ok(Live { pool, session, origin, dirty })
+            Ok(Live { pool, session, pending, origin, dirty })
         }
     }
 
     /// Newest frame as a D3D texture (drops older ones), or None when no waiting frame changed
     /// anything inside `behind` (monitor coordinates: the part of the screen under the window).
     pub fn latest(&self, behind: &RECT) -> Option<ID3D11Texture2D> {
-        PENDING.with(|p| {
-            if let Some(f) = p.borrow().as_ref() {
-                f.store(false, std::sync::atomic::Ordering::Release);
-            }
-        });
+        self.pending.store(false, std::sync::atomic::Ordering::Release);
         let mut last = None;
         let mut touched = false;
         while let Ok(f) = self.pool.TryGetNextFrame() {
@@ -208,10 +220,6 @@ impl Drop for Live {
         let _ = self.pool.Close();
         super::guard::live_running(false);
     }
-}
-
-thread_local! {
-    static PENDING: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Ask once for borderless capture (Windows 11). Harmless if unsupported.

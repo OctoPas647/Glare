@@ -120,6 +120,8 @@ impl Runner {
             cwd = ps_quote(&cwd),
             mark = CWD_MARK,
         );
+        // a tool installed a minute ago is found (decision 164)
+        super::environ::refresh();
         let child = Command::new(shell_exe())
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded(&script)])
             .current_dir(&cwd)

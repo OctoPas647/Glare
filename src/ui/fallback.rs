@@ -44,7 +44,8 @@ pub fn create_fallback_window(wndproc: WNDPROC) -> Option<HWND> {
             hInstance: hinst.into(),
             lpszClassName: CLASS_FALLBACK,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).unwrap_or_default(),
+            hIcon: crate::win::appicon::class_icons().0,
+            hIconSm: crate::win::appicon::class_icons().1,
             ..Default::default()
         };
         RegisterClassExW(&wc);
