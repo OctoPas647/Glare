@@ -899,7 +899,7 @@ fn fresh_path_launch_test(engine: &Engine, cancel: &AtomicBool) -> (bool, String
         return (false, "a PowerShell profile is already there".into());
     }
     let _ = std::fs::create_dir_all(profile.parent().unwrap());
-    let script = format!("$c = Get-Command glarefresh -ErrorAction SilentlyContinue\r\n\"found=$($c.Source)\" | Set-Content -LiteralPath '{}'\r\nexit\r\n", out.display());
+    let script = format!("$c = Get-Command glarefresh -ErrorAction SilentlyContinue\r\n\"found=$($c.Source) end\" | Set-Content -LiteralPath '{}'\r\n[Environment]::Exit(0)\r\n", out.display());
     let _ = std::fs::write(&profile, script);
 
     let set = ps(&format!("[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';{d}', 'User')"));
@@ -911,12 +911,14 @@ fn fresh_path_launch_test(engine: &Engine, cancel: &AtomicBool) -> (bool, String
     let mut found = String::new();
     while launched && t.elapsed() < Duration::from_secs(45) {
         found = std::fs::read_to_string(&out).unwrap_or_default();
-        if found.contains("found=") {
+        if found.contains(" end") {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     let took = t.elapsed();
+    // never leave its window open: CI waits for every process the self-test started
+    ps(&format!("Get-CimInstance Win32_Process -Filter \"ParentProcessId={} AND Name='powershell.exe'\" | Where-Object ProcessId -ne $PID | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}", std::process::id()));
 
     let _ = std::fs::remove_file(&profile);
     ps(&format!("[Environment]::SetEnvironmentVariable('Path', ([Environment]::GetEnvironmentVariable('Path','User') -replace [regex]::Escape(';{d}'), ''), 'User')"));
